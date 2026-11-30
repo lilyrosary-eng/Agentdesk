@@ -60,6 +60,14 @@ fn pip_size() -> (i32, i32) {
     })
 }
 
+/// 每个实例的任务目录根：`%TEMP%\agentdesk\tasks\<pid>`。
+/// 多实例并发是核心用途，绝不能共用一个根（否则两实例的任务 0 互相覆盖临时目录）。
+pub(crate) fn task_root() -> std::path::PathBuf {
+    util::dir()
+        .join("tasks")
+        .join(std::process::id().to_string())
+}
+
 /// 多实例级联：数一下桌面上已存在的自家 PiP 窗口，把新窗口按序号错开，
 /// 否则开第三个实例时它们完全重叠，用户只看得到一个（还会以为没起作用）。
 unsafe fn cascade_pos(base_x: i32, base_y: i32) -> (i32, i32) {
@@ -564,7 +572,9 @@ fn spawn_task(id: usize) -> Option<()> {
     // ---- 共享底座 + 每任务可写层（用户态近似）----
     // 程序本体来自同一份安装目录（只读共享），但每个任务有自己的 LOCALAPPDATA/APPDATA/TEMP，
     // 所以配置、缓存、临时文件互不污染。真镜像层要 minifilter，这里先用环境块做到等价效果。
-    let base = util::dir().join("tasks").join(format!("task{id}"));
+    // 多实例并发时 `tasks/task<N>` 会互相踩（两个实例的任务 0 写同一份 local/temp），
+    // 所以路径按实例 pid 分层：`tasks/<pid>/task<N>`。
+    let base = task_root().join(format!("task{id}"));
     let dirs = [
         ("LOCALAPPDATA", base.join("local")),
         ("APPDATA", base.join("roaming")),
@@ -932,7 +942,7 @@ fn envtest_thread() {
     let mut locals: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
     for id in 0..n {
-        let f = util::dir().join("tasks").join(format!("task{id}")).join("env.txt");
+        let f = task_root().join(format!("task{id}")).join("env.txt");
         match std::fs::read(&f) {
             Ok(bytes) => {
                 // cmd 的 set 输出是 OEM 码页；键名是 ASCII，按行前缀取就够用
@@ -996,10 +1006,7 @@ fn hivetest_thread(count: usize) {
 
     let mut hives = Vec::new();
     for id in 0..count {
-        let dest = util::dir()
-            .join("tasks")
-            .join(format!("task{id}"))
-            .join("ntuser.dat");
+        let dest = task_root().join(format!("task{id}")).join("ntuser.dat");
         match registry::load_from_template(&template, &dest) {
             Some(h) => {
                 registry::set_str(h.key, r"Software\AgentDeskProbe", "task", &id.to_string());

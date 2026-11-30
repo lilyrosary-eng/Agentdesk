@@ -94,6 +94,49 @@ fn build_env(extra: &[(String, String)]) -> Vec<u16> {
     out
 }
 
+/// 按 Windows 命令行规则给单个参数加引号。
+/// 之前是"用空格硬拼"，只要任务命令里带空格（powershell -Command 基本都是）
+/// 就会被拆成多个参数，子进程收到半截命令 —— 这是多任务真正跑起来的拦路虎。
+fn quote_arg(s: &str) -> String {
+    if s.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs = s.contains(' ')
+        || s.contains('\t')
+        || s.contains('\n')
+        || s.contains('\u{0b}')
+        || s.contains('"');
+    if !needs {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut bs = 0usize;
+    for c in s.chars() {
+        match c {
+            '\\' => {
+                bs += 1;
+                out.push('\\');
+            }
+            '"' => {
+                out.push_str(&"\\".repeat(bs + 1));
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                bs = 0;
+                out.push(c);
+            }
+        }
+    }
+    // 结尾的反斜杠要加倍，否则会被外层引号吃掉
+    if bs > 0 {
+        out.push_str(&"\\".repeat(bs));
+    }
+    out.push('"');
+    out
+}
+
 /// `env_extra` 用来给每个任务挂独立可写目录（LOCALAPPDATA/TEMP…），
 /// 程序本体仍来自同一份只读安装目录 —— 就是"共享底座 + 每任务写时复制"的用户态近似。
 pub fn launch(
@@ -107,7 +150,7 @@ pub fn launch(
     cmd.push('"');
     for a in extra {
         cmd.push(' ');
-        cmd.push_str(a);
+        cmd.push_str(&quote_arg(a));
     }
     let mut cmdline = wide(&cmd);
     let desktop = wide(&format!("WinSta0\\{desk_name}"));
