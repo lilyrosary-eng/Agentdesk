@@ -205,15 +205,54 @@ fn main() {
                 unsafe { Sleep(50) };
             }
             unsafe { Sleep(1500) };
-            if let Some((eh, _, _)) = desktop::children(h)
+            let edit = desktop::children(h)
                 .iter()
                 .find(|(_, c, _)| c.contains("Edit") || c.contains("RICHEDIT"))
-            {
-                let n = unsafe { SendMessageW(*eh as HWND, WM_GETTEXTLENGTH, 0, 0) };
+                .map(|(eh, _, _)| *eh);
+            if let Some(eh) = edit {
+                let n = unsafe { SendMessageW(eh as HWND, WM_GETTEXTLENGTH, 0, 0) };
                 util::log(&format!(
-                    "[selftest] 文本控件 0x{:x} 当前长度={} （投了 15 个字符）",
-                    eh, n
+                    "[selftest] 文本控件 0x{:x} 当前长度={n} （投了 15 个字符）",
+                    eh
                 ));
+            }
+
+            // ---- 鼠标自检：点进 Edit 中部，再打一个字符，看它插在"中间"而不是末尾 ----
+            // 状态栏的列号读不到（状态栏文本要走 SB_GETTEXT，WM_GETTEXT 只返回窗口标题），
+            // 所以改用行为验证：光标被点击挪走后，新字符会插在文本中间。
+            if let Some(eh) = edit {
+                let before = get_text(eh).unwrap_or_default();
+                util::log(&format!("[mousetest] 点击前文本='{before}'"));
+
+                // Edit 客户端坐标 → 桌面屏幕坐标（注入线程按屏幕坐标做 WindowFromPoint）
+                let mut pt = POINT { x: 60, y: 30 };
+                let c2s = unsafe { ClientToScreen(eh as HWND, &mut pt) };
+                util::log(&format!(
+                    "[mousetest] 点击屏幕坐标 ({}, {}) ClientToScreen={c2s}",
+                    pt.x, pt.y
+                ));
+                let _ = tx3.send(Action::Move(pt.x, pt.y));
+                unsafe { Sleep(150) };
+                let _ = tx3.send(Action::Button { right: false, down: true });
+                unsafe { Sleep(80) };
+                let _ = tx3.send(Action::Button { right: false, down: false });
+                unsafe { Sleep(400) };
+
+                // 点完再打一个标记字符
+                let _ = tx3.send(Action::Key { vk: 'Z' as u16, scan: 0, ext: false, up: false });
+                unsafe { Sleep(600) };
+
+                let after = get_text(eh).unwrap_or_default();
+                util::log(&format!("[mousetest] 点击后文本='{after}'"));
+                // vk_to_char 不处理 Shift，VK_Z 投下去是小写 'z'
+                let mid = after.contains('z') && !after.ends_with('z') && after.len() == before.len() + 1;
+                if mid {
+                    util::log("[mousetest] 通过：点击把光标挪到了文本中间，'Z' 插在中段");
+                } else {
+                    util::log(&format!(
+                        "[mousetest] 未通过：'Z' 没有插在中间（文本='{after}'），点击可能没落到 Edit 上"
+                    ));
+                }
             }
             frame::dump_bmp("selftest");
             util::log("[selftest] 落帧完成");
@@ -464,4 +503,25 @@ fn paint(hwnd: HWND) {
         }
         EndPaint(hwnd, &ps);
     }
+}
+
+/// 跨进程读控件文本：WM_GETTEXT / WM_GETTEXTLENGTH 是系统特批会做跨进程编组的两个消息，
+/// 直接传本进程缓冲区即可（其它带指针的消息不行，必须 VirtualAllocEx）。
+fn get_text(h: usize) -> Option<String> {
+    if h == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let n = unsafe {
+        SendMessageW(
+            h as HWND,
+            WM_GETTEXT,
+            buf.len() - 1,
+            buf.as_mut_ptr() as isize,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n as usize]))
 }
