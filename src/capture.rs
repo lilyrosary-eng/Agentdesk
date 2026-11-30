@@ -26,6 +26,8 @@ impl DeskPtr {
 
 /// 抓帧宽度上限：超过就等比缩小再取像素（4K 窗口下能省掉大半的内存拷贝）
 const MAX_CAPTURE_W: i32 = 1280;
+/// 一块桌面最多同时挂几张缩略图（再多就看不清了，也没必要）
+const MAX_VIEWS: usize = 8;
 
 /// 有人操作的时间窗（毫秒时间戳）：窗口内用快帧率，空闲时降到慢帧率。
 /// 这是"多任务/长时间挂着也只占一点点"的关键——抓帧成本几乎全在 PrintWindow + GetDIBits。
@@ -107,7 +109,8 @@ fn capture_loop(
         }
         let mut memdc: HDC = std::ptr::null_mut();
         // 缩略图模式下每个任务最多持有一个 DWM 缩略图句柄
-        let mut thumb: Option<(usize, crate::thumb::Thumb)> = None;
+        // 缩略图模式下每个任务持有**一组**缩略图（每个可见窗口一张）
+        let mut thumbs: Vec<(usize, crate::thumb::Thumb)> = Vec::new();
         let mut bmp: HBITMAP = std::ptr::null_mut();
         let mut sdc: HDC = std::ptr::null_mut();
         let mut sbmp: HBITMAP = std::ptr::null_mut();
@@ -125,9 +128,9 @@ fn capture_loop(
             // 非活动任务不抓帧：这就是"多任务仍然像只开了一个"的主要来源
             if !active.load(Ordering::Relaxed) {
                 // 切走的任务必须注销自己的缩略图，否则几张缩略图会叠在同一个 PiP 上
-                if thumb.is_some() {
-                    thumb = None;
-                    log(&format!("[capture#{task_id}] 切走，注销缩略图"));
+                if !thumbs.is_empty() {
+                    thumbs.clear();
+                    log(&format!("[capture#{task_id}] 切走，注销全部缩略图"));
                 }
                 if n % 400 == 1 {
                     log(&format!("[capture#{task_id}] 非活动，暂停抓帧"));
@@ -164,26 +167,68 @@ fn capture_loop(
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
             if crate::thumb::mode() {
                 // 帧内容和映射必须同源：DWM 合成的是**可见表面**，而 GetWindowRect 带着
-                // Win10 起那圈不可见缩放边框（250% 下每边 16~20 物理像素），拿它做映射就是
+                // Win10 起那圈不可见缩放边框（250% 下 16~20 物理像素），拿它做映射就是
                 // "点哪儿都偏一点、越靠边越偏"。这里统一改成可见矩形。
-                let vr = crate::thumb::visible_rect(hwnd);
-                ensure_thumb(&mut thumb, pip, hwnd, vr, task_id);
+                //
+                // 多窗口：一块桌面里的**每个可见窗口**各挂一张缩略图，按它们在桌面上的
+                // 相对位置缩进画面区 —— 这就是"窗口能堆叠"。以前只挂一个，等于桌面里
+                // 只显示一个窗口，第二个程序白开。
+                let wins = crate::desktop::window_list(desk);
+                let mut items: Vec<(usize, RECT)> = Vec::new();
+                for (h, _t, _r) in wins.iter().take(MAX_VIEWS) {
+                    let vr = crate::thumb::visible_rect(*h as HWND);
+                    if vr.width() >= 120 && vr.height() >= 80 {
+                        items.push((*h, vr));
+                    }
+                }
+                if items.is_empty() {
+                    // 没有可用窗口：把旧缩略图全部撤掉，别留残影
+                    thumbs.clear();
+                    empty_streak += 1;
+                    if empty_streak % 20 == 1 {
+                        log(&format!(
+                            "[capture#{task_id}] 桌面有窗口但都被过滤（太小），等下一轮"
+                        ));
+                    }
+                    Sleep(120);
+                    continue;
+                }
+                let union = match crate::thumb::union_of(&items.iter().map(|(_, r)| *r).collect::<Vec<_>>()) {
+                    Some(u) => u,
+                    None => continue,
+                };
+                let mut cr = RECT::default();
+                unsafe { GetClientRect(pip, &mut cr) };
+                let (scale, _ox, _oy, dests) =
+                    crate::thumb::layout_views(&items, union, cr.width(), cr.height());
+                sync_thumbs(&mut thumbs, pip, &items, &dests, task_id, scale);
+
                 // 标题必须在锁外取：window_title 是跨进程 GetWindowTextW，目标线程一忙就把锁拖住，
                 // 而 UI 线程拿着 APP 锁等这把锁 → 整个程序假死（实测踩到过一次）。
                 let title = crate::desktop::window_title(hwnd);
+                let views: Vec<crate::frame::View> = items
+                    .iter()
+                    .zip(dests.iter())
+                    .map(|((h, r), d)| crate::frame::View {
+                        hwnd: *h,
+                        rect: *r,
+                        dest: *d,
+                    })
+                    .collect();
                 if let Ok(mut s) = shared.lock() {
                     s.hwnd = hwnd as usize;
-                    s.rect = vr;
+                    s.rect = union;
                     s.title = title;
-                    s.w = vr.width().max(1) as u32;
-                    s.h = vr.height().max(1) as u32;
+                    s.w = union.width().max(1) as u32;
+                    s.h = union.height().max(1) as u32;
+                    s.views = views;
                     s.data.clear();
                     // 只在"光标还不知道在哪儿"时给个初值；之后一律交给 cursor_track 线程，
                     // 否则每 250ms 就把真光标位置覆盖成窗口中心，看起来就是"光标一秒动一次"。
                     if s.cursor.x < 0 || s.cursor.y < 0 {
                         s.cursor = POINT {
-                            x: vr.left + vr.width() / 2,
-                            y: vr.top + vr.height() / 2,
+                            x: union.left + union.width() / 2,
+                            y: union.top + union.height() / 2,
                         };
                     }
                 }
@@ -404,8 +449,57 @@ pub fn start_cursor_track(
     });
 }
 
-/// 保证当前窗口有一张 DWM 缩略图挂在 PiP 上（换窗口/换任务就重挂）。
-/// 挂不上就整体回退 PrintWindow，不能出现"黑着的空窗"。
+/// 把一组缩略图同步到目标状态：新窗口挂上、消失的注销、位置的更新 dest。
+///
+/// **注册顺序 = Z 序的逆序**（最底下的先注册），因为 DWM 里后注册的缩略图压在先注册的
+/// 上面；而 `EnumDesktopWindows` 是从上往下给的，反过来注册才能让"最上面的窗口真的
+/// 显示在最上面"。
+fn sync_thumbs(
+    slots: &mut Vec<(usize, crate::thumb::Thumb)>,
+    pip: HWND,
+    wins: &[(usize, RECT)],
+    dests: &[RECT],
+    task_id: usize,
+    scale: f64,
+) {
+    // 先判断"要不要重建"：窗口集合变了 / Z 序最上面的那扇变了 / 第一次
+    let same_set = slots.len() == wins.len()
+        && wins
+            .iter()
+            .all(|(h, _)| slots.iter().any(|(s, _)| *s == *h));
+    // slots 是**逆序**注册的，所以最后一个 push 的就是"压在最上面"的那张
+    let order_same = slots.last().map(|(h, _)| *h) == wins.first().map(|(h, _)| *h);
+    if !same_set || !order_same {
+        slots.clear();
+        for (i, (h, _)) in wins.iter().enumerate().rev() {
+            match crate::thumb::attach(*h as HWND, pip, dests[i]) {
+                Some(t) => slots.push((*h, t)),
+                None => {
+                    log(&format!(
+                        "[capture#{task_id}] 挂缩略图失败 hwnd=0x{h:x}，回退 PrintWindow"
+                    ));
+                    crate::thumb::set_mode(false);
+                    slots.clear();
+                    return;
+                }
+            }
+        }
+        log(&format!(
+            "[capture#{task_id}] 缩略图 {} 个窗口已挂（scale={scale:.3}）",
+            slots.len()
+        ));
+        return;
+    }
+    // 集合与 Z 序都没变：只更新各自的目标矩形（窗口移动/缩放时）
+    for ((h, _), d) in wins.iter().zip(dests.iter()) {
+        if let Some(slot) = slots.iter_mut().find(|(s, _)| *s == *h) {
+            slot.1.set(*d, true);
+        }
+    }
+}
+
+/// 旧版单窗口挂载（PrintWindow 回退路径之外不再使用，保留给 --thumbtest 探针）
+#[allow(dead_code)]
 fn ensure_thumb(
     slot: &mut Option<(usize, crate::thumb::Thumb)>,
     pip: HWND,

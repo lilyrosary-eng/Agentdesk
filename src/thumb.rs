@@ -300,10 +300,7 @@ pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
     }
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
-    let mut pt = POINT {
-        x: 0,
-        y: crate::tab_h(),
-    };
+    let mut pt = POINT { x: 0, y: 0 };
     unsafe { ClientToScreen(hwnd, &mut pt) };
     let w = rc.width();
     let h = (rc.height() - crate::tab_h()).max(1);
@@ -345,7 +342,7 @@ pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
 }
 
 /// BGRA（自上而下）→ 24 位 BMP（自下而上）
-fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Result<()> {
     let row = (w * 3 + 3) & !3;
     let size = (row * h) as u32;
     let mut out = Vec::with_capacity((54 + size) as usize);
@@ -380,18 +377,63 @@ fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Res
     std::fs::write(path, out)
 }
 
-/// 缩略图目标矩形：在客户区（标签栏以下）里按源窗口宽高比居中留边，避免变形。
+/// 缩略图目标矩形：在客户区里按源窗口宽高比居中留边，避免变形。
+///
+/// 坐标空间约定（改过一版，别再混）：**画面从 y=0 开始，底部 `tab_h()` 让给任务栏**。
+/// 以前标签条在顶部，画面从 `tab_h()` 开始；现在任务栏在底部，顶部不再扣。
 /// 两个地方要用同一份计算——挂缩略图时，和鼠标坐标反算时。
+/// 多窗口堆叠：把"所有窗口的并集矩形"整体等比缩进画面区，再按每个窗口在并集里的
+/// 相对位置算出它自己的 dest。这样两个窗口的遮挡关系和真实桌面一致。
+///
+/// 返回 (scale, 并集在客户区里的左上角, 每个窗口的 dest)。
+/// 只用并集做取景，窗口不会被裁掉；代价是窗口越分散、单个越小（真实桌面也是这样）。
+pub fn layout_views(
+    wins: &[(usize, RECT)],
+    union: RECT,
+    cw: i32,
+    ch: i32,
+) -> (f64, i32, i32, Vec<RECT>) {
+    let area_h = (ch - crate::tab_h()).max(1);
+    let uw = union.width().max(1);
+    let uh = union.height().max(1);
+    let scale = (cw as f64 / uw as f64).min(area_h as f64 / uh as f64);
+    let ox = (cw - (uw as f64 * scale) as i32) / 2;
+    let oy = (area_h - (uh as f64 * scale) as i32) / 2;
+    let mut out = Vec::with_capacity(wins.len());
+    for (_, r) in wins {
+        let l = ox + ((r.left - union.left) as f64 * scale).round() as i32;
+        let t = oy + ((r.top - union.top) as f64 * scale).round() as i32;
+        let w = ((r.width() as f64 * scale).round() as i32).max(1);
+        let h = ((r.height() as f64 * scale).round() as i32).max(1);
+        out.push(RECT { left: l, top: t, right: l + w, bottom: t + h });
+    }
+    (scale, ox, oy, out)
+}
+
+/// 取一组矩形的并集。空返回 None。
+pub fn union_of(rs: &[RECT]) -> Option<RECT> {
+    let mut it = rs.iter();
+    let first = it.next()?;
+    let mut u = *first;
+    for r in it {
+        u.left = u.left.min(r.left);
+        u.top = u.top.min(r.top);
+        u.right = u.right.max(r.right);
+        u.bottom = u.bottom.max(r.bottom);
+    }
+    Some(u)
+}
+
 pub fn dst_rect(cw: i32, ch: i32, src_w: i32, src_h: i32) -> RECT {
     let area_h = (ch - crate::tab_h()).max(1);
     if src_w <= 0 || src_h <= 0 || cw <= 0 {
-        return RECT { left: 0, top: crate::tab_h(), right: cw, bottom: ch };
+        return RECT { left: 0, top: 0, right: cw, bottom: ch - crate::tab_h() };
     }
     let scale = (cw as f64 / src_w as f64).min(area_h as f64 / src_h as f64);
     let dw = (src_w as f64 * scale) as i32;
     let dh = (src_h as f64 * scale) as i32;
     let ox = (cw - dw) / 2;
-    let oy = crate::tab_h() + (area_h - dh) / 2;
+    let oy = (area_h - dh) / 2;
     RECT { left: ox, top: oy, right: ox + dw.max(1), bottom: oy + dh.max(1) }
 }
 /// 从屏幕 DC 读一块矩形（物理像素），返回 BGRA（自上而下）与是否成功。

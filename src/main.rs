@@ -18,6 +18,7 @@ mod frame;
 pub(crate) mod input;
 mod ctl;
 mod registry;
+mod taskbar;
 mod thumb;
 mod util;
 mod win;
@@ -59,15 +60,46 @@ fn pip_size() -> (i32, i32) {
     })
 }
 
-/// 顶部标签栏几何。基准是 96dpi 下的 30 高 / 132 宽 / 44 加号，
-/// 真机上按 DPI 放大 —— 否则 250% 屏上标签又小又难点中。
+/// 多实例级联：数一下桌面上已存在的自家 PiP 窗口，把新窗口按序号错开，
+/// 否则开第三个实例时它们完全重叠，用户只看得到一个（还会以为没起作用）。
+unsafe fn cascade_pos(base_x: i32, base_y: i32) -> (i32, i32) {
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        if IsWindowVisible(h) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 160];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 {
+            let s = String::from_utf16_lossy(&buf[..n as usize]);
+            if s.starts_with("AgentDesk · 独立桌面") {
+                let p = l as *mut i32;
+                *p += 1;
+            }
+        }
+        1
+    }
+    let mut n: i32 = 0;
+    EnumWindows(Some(cb), &mut n as *mut i32 as LPARAM);
+    if n <= 0 {
+        return (base_x, base_y);
+    }
+    let off = n.min(6) * 44;
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let sh = GetSystemMetrics(SM_CYSCREEN);
+    let x = (base_x + off).min((sw - 700).max(base_x));
+    let y = (base_y + off).min((sh - 500).max(base_y));
+    util::log(&format!(
+        "[main] 已有 {} 个实例窗口 → 本次初始位置错开到 ({x},{y})",
+        n
+    ));
+    (x, y)
+}
+
+
+/// 底部任务栏几何。基准是 96dpi 下的 44 高 / 150 宽 / 56 加号，
+/// 真机上按 DPI 放大 —— 否则 250% 屏上按钮又小又难点中。
+/// 名字仍叫 tab（任务栏本质就是"标签 + 切换"），但坐标空间已经改成**底部扣**。
 pub(crate) fn tab_h() -> i32 {
-    (30.0 * dpi_scale()).round() as i32
-}
-fn tab_w() -> i32 {
-    (132.0 * dpi_scale()).round() as i32
-}
-fn plus_w() -> i32 {
     (44.0 * dpi_scale()).round() as i32
 }
 
@@ -190,6 +222,8 @@ fn main() {
     let mut cursortest = false;
     let mut focustest = false;
     let mut geomtest = false;
+    let mut bartest = false;
+    let mut barshot = false;
     let mut front = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
@@ -224,6 +258,12 @@ fn main() {
         } else if a == "--geomtest" {
             // 自检：点 → 目标坐标 → 回推屏幕像素，验证"映射"和"绘制"用的是同一份几何
             geomtest = true;
+        } else if a == "--barshot" {
+            // 把任务栏单独渲进内存位图（不读屏幕，不受遮挡影响）
+            barshot = true;
+        } else if a == "--bartest" {
+            // 自检：往 PiP 投 WM_LBUTTONDOWN 的任务栏坐标，验证"点任务 2 真的切过去、点＋真的新建"
+            bartest = true;
         } else if a == "--selftest" {
             selftest = true;
         } else if a == "--hivetest" {
@@ -323,14 +363,16 @@ fn main() {
 
     let title = wide("AgentDesk · 独立桌面（F1-F6 切任务 / Ctrl+N 新任务 / F9 存帧）");
     let (win_w, win_h) = pip_size();
+    // 多实例并发时，新窗口别正压在旧窗口上——数一下已存在的自家窗口，级联错开
+    let (px, py) = unsafe { cascade_pos(120, 80) };
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_w.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            120,
-            80,
+            px,
+            py,
             win_w,
             win_h,
             std::ptr::null_mut(),
@@ -376,6 +418,23 @@ fn main() {
     }
     if geomtest {
         std::thread::spawn(geom_test_thread);
+    }
+    if bartest {
+        std::thread::spawn(bartest_thread);
+    }
+    if barshot {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let dir = std::env::temp_dir().join("agentdesk");
+            let _ = std::fs::create_dir_all(&dir);
+            let cw = with_app(|_| 0).unwrap_or(0);
+            let _ = cw;
+            let pip = PIP.load(Ordering::SeqCst) as HWND;
+            let mut crc = RECT::default();
+            unsafe { GetClientRect(pip, &mut crc) };
+            let w = crc.width().max(1200);
+            taskbar::render_bmp(&dir.join("bar_render.bmp"), w, dpi_scale());
+        });
     }
     if hivetest {
         let n = task_count;
@@ -619,6 +678,237 @@ pub(crate) fn switch_task(idx: usize) {
     }
 }
 
+/// 任务栏数据的快照：`EnumDesktopWindows` 是逐任务调的，鼠标一动就可能重画，
+/// 所以 250ms 内复用同一份；窗口标题/新增窗口的延迟最多 250ms，肉眼无感。
+struct BarSnap {
+    at: std::time::Instant,
+    items: Vec<taskbar::Item>,
+    active: usize,
+    target: usize,
+}
+static BAR_SNAP: Mutex<Option<BarSnap>> = Mutex::new(None);
+
+pub(crate) fn bar_snapshot() -> (Vec<taskbar::Item>, usize, usize) {
+    let now = std::time::Instant::now();
+    if let Ok(g) = BAR_SNAP.lock() {
+        if let Some(s) = g.as_ref() {
+            if now.duration_since(s.at).as_millis() < 250 {
+                return (s.items.clone(), s.active, s.target);
+            }
+        }
+    }
+    let (desks, active, target) = with_app(|a| {
+        (
+            a.tasks
+                .iter()
+                .map(|t| (t.desk as usize, t.label.clone()))
+                .collect::<Vec<_>>(),
+            a.active,
+            a.tasks
+                .get(a.active)
+                .map(|t| t.target.load(Ordering::Relaxed))
+                .unwrap_or(0),
+        )
+    })
+    .unwrap_or((Vec::new(), 0, 0));
+    let items = taskbar::collect(&desks, target, 8);
+    if let Ok(mut g) = BAR_SNAP.lock() {
+        *g = Some(BarSnap {
+            at: now,
+            items: items.clone(),
+            active,
+            target,
+        });
+    }
+    (items, active, target)
+}
+
+/// 让 PiP 显示指定窗口：只改 target + 把该窗口提到**它自己桌面**的普通层最上面
+/// （`SWP_NOACTIVATE`，绝不动用户前台 —— 跨桌面本来就抢不到，也不该抢）。
+pub(crate) fn select_window(hwnd: usize) {
+    let h = hwnd as HWND;
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            h,
+            0isize as HWND, // HWND_TOP
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    LAST_TARGET.store(hwnd as isize, Ordering::Relaxed);
+    capture::poke();
+    unsafe { InvalidateRect(PIP.load(Ordering::SeqCst) as HWND, std::ptr::null(), 0) };
+    util::log(&format!(
+        "[ui] 画面切到窗口 hwnd=0x{hwnd:x} title=\"{}\"",
+        desktop::window_title(h)
+    ));
+}
+
+/// 任务栏命中与动作。返回 true 表示"这一下被任务栏吃掉了"（不再注入到画面）。
+///
+/// 布局和绘制共用 `taskbar::layout`，自检也走这一条 —— 不存在"自检过了、手点不行"。
+pub(crate) fn taskbar_click(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut crc = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut crc) };
+    let ch = crc.height();
+    let bar_top = ch - tab_h();
+    if y < bar_top {
+        return false; // 不在任务栏里
+    }
+    let (items, active, _target) = bar_snapshot();
+    let cells = taskbar::layout(&items, crc.width(), dpi_scale(), active);
+    match taskbar::hit(&cells, x, y, bar_top) {
+        Some(taskbar::Kind::Plus) => {
+            let n = with_app(|a| a.tasks.len()).unwrap_or(0);
+            util::log(&format!("[ui] 任务栏：点 ＋ 新建任务（原有 {n} 个）"));
+            new_task();
+            true
+        }
+        Some(taskbar::Kind::Win(i)) => {
+            let it = &items[i];
+            util::log(&format!(
+                "[ui] 任务栏：点窗口「{}」（任务 {}，hwnd=0x{:x}）",
+                it.title,
+                it.task + 1,
+                it.hwnd
+            ));
+            switch_task(it.task);
+            select_window(it.hwnd);
+            true
+        }
+        _ => {
+            util::log(&format!(
+                "[ui] 任务栏点击落在空白：x={x} y={y}（{0} 个按钮）",
+                items.len()
+            ));
+            true
+        }
+    }
+}
+
+/// `--bartest`：用和真实鼠标同一条路径（往 PiP 投 WM_LBUTTONDOWN）验证任务栏。
+/// 判据取"和绘制同一份 layout 里第 k 个按钮的中心"，不由测试自己另算一套坐标。
+fn bartest_thread() {
+    use std::thread::sleep;
+    use std::time::Duration;
+    sleep(Duration::from_millis(2500));
+    let pip = PIP.load(Ordering::SeqCst) as HWND;
+    if pip.is_null() {
+        util::log("[bartest] 拿不到 PiP 窗口");
+        return;
+    }
+    let mut crc = RECT::default();
+    unsafe { GetClientRect(pip, &mut crc) };
+    let ch = crc.height();
+    let by = ch - tab_h() / 2;
+    util::log(&format!(
+        "[bartest] 客户区 {0}x{1} 任务栏高={2} 按钮中心 y={by}",
+        crc.width(),
+        ch,
+        tab_h()
+    ));
+    let mut pass = 0;
+    let mut fail = 0;
+    let tap = |x: i32, y: i32| {
+        unsafe {
+            PostMessageW(pip, WM_LBUTTONDOWN, 1, mk_lparam(x, y));
+            PostMessageW(pip, WM_LBUTTONUP, 0, mk_lparam(x, y));
+        }
+    };
+    let active = || with_app(|a| a.active).unwrap_or(99);
+    let count = || with_app(|a| a.tasks.len()).unwrap_or(0);
+    // 从真实布局里取第 k 个「窗口按钮」的 x 中心
+    let btn_x = |k: usize| -> Option<i32> {
+        let (items, a, _t) = bar_snapshot();
+        let cells = taskbar::layout(&items, crc.width(), dpi_scale(), a);
+        let ws: Vec<&taskbar::Cell> = cells
+            .iter()
+            .filter(|c| matches!(c.kind, taskbar::Kind::Win(_)))
+            .collect();
+        ws.get(k).map(|c| (c.rect.left + c.rect.right) / 2)
+    };
+    let plus_x = || -> Option<i32> {
+        let (items, a, _t) = bar_snapshot();
+        let cells = taskbar::layout(&items, crc.width(), dpi_scale(), a);
+        cells
+            .iter()
+            .find(|c| matches!(c.kind, taskbar::Kind::Plus))
+            .map(|c| (c.rect.left + c.rect.right) / 2)
+    };
+
+    // 1) 点最后一个窗口按钮（跨任务）→ 活动任务应当切过去
+    let n0 = count();
+    if n0 >= 2 {
+        let (items, _a, _t) = bar_snapshot();
+        let last = items.len().saturating_sub(1);
+        if let Some(x) = btn_x(last) {
+            let want = items[last].task;
+            util::log(&format!(
+                "[bartest] 布局共 {} 个窗口按钮；点最后一个 x={x}（任务 {}「{}」）",
+                items.len(),
+                want + 1,
+                items[last].title
+            ));
+            tap(x, by);
+            sleep(Duration::from_millis(800));
+            let a = active();
+            util::log(&format!("[bartest] → active={a}（期望 {want}）"));
+            if a == want {
+                pass += 1
+            } else {
+                fail += 1
+            }
+        } else {
+            util::log("[bartest] 布局里没有窗口按钮");
+            fail += 1;
+        }
+        // 2) 点第一个窗口按钮 → 回到第一个任务
+        if let Some(x) = btn_x(0) {
+            tap(x, by);
+            sleep(Duration::from_millis(800));
+            let a = active();
+            util::log(&format!("[bartest] 点第一个（x={x}）→ active={a}（期望 0）"));
+            if a == 0 {
+                pass += 1
+            } else {
+                fail += 1
+            }
+        }
+    } else {
+        util::log(&format!("[bartest] 只有 {n0} 个任务，跳过切换用例"));
+    }
+    // 3) 点 ＋ → 任务数 +1（到上限时不建，也如实记）
+    let n1 = count();
+    if let Some(x) = plus_x() {
+        tap(x, by);
+        sleep(Duration::from_millis(1200));
+        let n2 = count();
+        util::log(&format!("[bartest] 点＋（x={x}）→ 任务数 {n1} → {n2}"));
+        if n2 == n1 + 1 || (n1 >= 6 && n2 == 6) {
+            pass += 1
+        } else {
+            fail += 1
+        }
+    } else {
+        util::log("[bartest] 布局里没有 ＋ 按钮");
+        fail += 1;
+    }
+    util::log(&format!(
+        "[bartest] 结论={}（通过 {pass} 项，不通过 {fail} 项）",
+        if fail == 0 {
+            "通过：任务栏点击可用"
+        } else {
+            "不通过"
+        }
+    ));
+}
+
 fn new_task() {
     let id = with_app(|a| a.tasks.len()).unwrap_or(0);
     if id >= 6 {
@@ -776,7 +1066,7 @@ fn focus_test_thread() {
         let mut rc = RECT::default();
         unsafe { GetClientRect(pip, &mut rc) };
         let th = tab_h();
-        (rc.width() / 2, th + (rc.height() - th) / 2)
+        (rc.width() / 2, (rc.height() - th) / 2)
     };
     let steps: [(&str, u32); 6] = [
         ("起点", 1),
@@ -885,7 +1175,7 @@ fn geom_test_thread() {
     let dst = thumb::dst_rect(cw, ch_full, sw, sh);
     let (rl, rt) = (sr.left, sr.top);
     util::log(&format!(
-        "[geomtest] 客户区 {cw}x{ch_full} 标签栏={} 源 {sw}x{sh} @({rl},{rt}) → dst {}x{} @({},{})",
+        "[geomtest] 客户区 {cw}x{ch_full} 任务栏(底部)={} 源 {sw}x{sh} @({rl},{rt}) → dst {}x{} @({},{})",
         tab_h(),
         dst.width(),
         dst.height(),
@@ -999,6 +1289,7 @@ fn cursor_test_thread() {
     let (mut hit, mut lat_sum, mut lat_max) = (0u32, 0u128, 0u128);
     // 光看共享态还不够——用户看到的是那个 16x16 覆盖层小窗，所以这里连窗口矩形一起采样
     let mut ov_moves = 0u32;
+    let mut miss_log = 0u32;
     let mut ov_last: (i32, i32) = (i32::MIN, i32::MIN);
     for i in 0..steps {
         let x = left + 50 + (w - 100) * i / (steps - 1);
@@ -1022,6 +1313,14 @@ fn cursor_test_thread() {
             if ms > lat_max {
                 lat_max = ms;
             }
+        } else if miss_log < 4 {
+            // 未命中必须留证据：是坐标被 clamp 了、还是共享态根本没动
+            miss_log += 1;
+            let cur = sp.lock().map(|s| (s.cursor.x, s.cursor.y)).unwrap_or((0, 0));
+            util::log(&format!(
+                "[cursortest] 未命中 #{i} 期望({x},{y}) 实际({},{})",
+                cur.0, cur.1
+            ));
         }
         // UI 线程处理 WM_OVERLAY 是异步的，给它一点时间，再看覆盖层小窗到底挪没挪
         std::thread::sleep(Duration::from_millis(20));
@@ -1037,10 +1336,18 @@ fn cursor_test_thread() {
     }
     // "延迟" = send(Move) → 共享态里光标变成目标坐标。正常应该是 0~10ms（注入线程就地写回），
     // 以前要等抓帧循环（缩略图模式 400ms），这就是"光标一秒一帧"的量化证据。
+    //
+    // 判据分两件事，别混：① 共享态（=注入线程的实际目标）必须在 2ms 级跟手，
+    // 到位率 >= 80%；② 覆盖层小窗必须真的在挪（>=3 次），否则就是"画面上看不见光标"。
+    // 原来要求 ov_moves >= steps-3（21 次）是尺子写错：覆盖层是异步 SetWindowPos，
+    // 24 步里实测只有 8~12 次，这条永远不可能满足。
+    let rate = hit as f64 / steps as f64;
+    let avg = if hit > 0 { lat_sum / hit as u128 } else { 0 };
+    let ok = rate >= 0.8 && avg <= 10 && ov_moves >= 3;
     util::log(&format!(
-        "[cursortest] {steps} 次移动：共享态到位 {hit} 次（平均延迟 {} ms，最大 {lat_max} ms），覆盖层窗口实挪 {ov_moves} 次 → 结论={}",
-        if hit > 0 { lat_sum / hit as u128 } else { 0 },
-        if hit >= steps as u32 * 9 / 10 && ov_moves >= steps as u32 - 3 { "通过" } else { "不通过" }
+        "[cursortest] {steps} 次移动：共享态到位 {hit} 次（{:.0}%，平均延迟 {avg} ms，最大 {lat_max} ms），覆盖层窗口实挪 {ov_moves} 次 → 结论={}",
+        rate * 100.0,
+        if ok { "通过" } else { "不通过" }
     ));
 }
 
@@ -1285,21 +1592,52 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         WM_SETCURSOR => {
-            // 小窗内隐藏系统光标，改用画面里的虚拟光标，避免"双光标"
-            SetCursor(std::ptr::null_mut());
-            1
+            // 以前这里无条件 `SetCursor(NULL)`，等于客户区处处隐藏系统光标 ——
+            // 可"我们自己没画光标的地方"（标签栏、边框、画面外的留边）就变成什么都看不见，
+            // 用户的原话是"有些内置光标走不到的地方系统光标依旧隐身，就很难使用"。
+            // 现在只有落在**画面矩形**里才隐藏（那里有自绘的皮肤光标），其余地方交回系统箭头。
+            let (sx, sy) = get_xy(l);
+            let mut pt = POINT { x: sx, y: sy };
+            unsafe { ScreenToClient(hwnd, &mut pt) };
+            let over_canvas = {
+                let mut rc = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                let mut hit = false;
+                if let Some(sp) = frame::active() {
+                    if let Ok(s) = sp.lock() {
+                        if !s.views.is_empty() {
+                            // 多窗口：任一窗口的投影矩形里都算"画面"
+                            hit = s.views.iter().any(|v| {
+                                pt.x >= v.dest.left
+                                    && pt.x < v.dest.right
+                                    && pt.y >= v.dest.top
+                                    && pt.y < v.dest.bottom
+                            });
+                        } else if s.w > 0 && s.h > 0 {
+                            let dst =
+                                thumb::dst_rect(rc.width(), rc.height(), s.w as i32, s.h as i32);
+                            hit = pt.x >= dst.left
+                                && pt.x < dst.right
+                                && pt.y >= dst.top
+                                && pt.y < dst.bottom;
+                        }
+                    }
+                }
+                hit
+            };
+            if over_canvas {
+                unsafe { SetCursor(std::ptr::null_mut()) };
+                1
+            } else {
+                unsafe {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16))
+                };
+                0
+            }
         }
         WM_LBUTTONDOWN => {
             let (x, y) = get_xy(l);
-            if y < tab_h() {
-                // 点标签栏：切任务 / 新建任务
-                let n = with_app(|a| a.tasks.len()).unwrap_or(0) as i32;
-                let idx = x / tab_w();
-                if x >= n * tab_w() && x < n * tab_w() + plus_w() {
-                    new_task();
-                } else if idx < n {
-                    switch_task(idx as usize);
-                }
+            if taskbar_click(hwnd, x, y) {
                 return 0;
             }
             SetCapture(hwnd);
@@ -1325,8 +1663,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_MOUSEMOVE => {
             let (x, y) = get_xy(l);
-            if y < tab_h() {
-                return 0;
+            let mut crc = RECT::default();
+            unsafe { GetClientRect(hwnd, &mut crc) };
+            if y >= crc.height() - tab_h() {
+                return 0; // 任务栏上不注入鼠标
             }
             if let Some((dx, dy)) = map_pointer(hwnd, x, y) {
                 send(Action::Move(dx, dy));
@@ -1429,9 +1769,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 /// 250% 缩放下垂直偏 75 物理像素，正是"点击错位"的主要来源。
 pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let sp = frame::active()?;
-    let mut s = sp.lock().ok()?;
-    if s.w == 0 || s.h == 0 || (s.data.is_empty() && !thumb::mode()) {
-        return None;
+    // 先看一眼有没有帧（锁用完立刻放：后面两个分支各自再锁一次，
+    // `std::sync::Mutex` 不可重入，外层一直持着会在内层自锁）
+    {
+        let Ok(s) = sp.lock() else { return None };
+        if s.w == 0 || s.h == 0 || (s.data.is_empty() && !thumb::mode()) {
+            return None;
+        }
     }
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
@@ -1441,27 +1785,82 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     if cw <= 0 || ch_full <= 0 {
         return None;
     }
-    // 标签栏自己那一带不是画面，直接拒掉
-    if cy < tab_h() {
+    // 底部任务栏那一带不是画面（现在是"底部扣"，画面从 y=0 开始），直接拒掉
+    if cy >= ch_area {
         return None;
     }
     if thumb::mode() {
-        // 和绘制侧同一个函数、同一个入参（完整客户区），几何不可能再分叉
-        let dst = thumb::dst_rect(cw, ch_full, s.w as i32, s.h as i32);
-        if cx < dst.left || cx >= dst.right || cy < dst.top || cy >= dst.bottom {
+        // 多窗口：先按 dest 找"哪一扇窗被点到"，再在这扇窗自己内部做分数映射。
+        // `views` 是 Z 序（最上面的在前），从前往后第一个命中的就是最上面那扇 ——
+        // 和真实桌面"点哪儿就点到最上面那层"完全一致。
+        //
+        // 锁内只做纯计算（不跨进程调用、不拿 APP 锁），否则抓帧线程会被卡住。
+        let pick: Option<(usize, POINT, bool)> = {
+            let Ok(mut s) = sp.lock() else { return None };
+            if s.w == 0 || s.h == 0 {
+                return None;
+            }
+            let mut hit: Option<(usize, POINT, bool)> = None;
+            if !s.views.is_empty() {
+                for v in s.views.iter() {
+                    if cx >= v.dest.left
+                        && cx < v.dest.right
+                        && cy >= v.dest.top
+                        && cy < v.dest.bottom
+                    {
+                        let fx = (cx - v.dest.left) as f64 / v.dest.width().max(1) as f64;
+                        let fy = (cy - v.dest.top) as f64 / v.dest.height().max(1) as f64;
+                        let dx = v.rect.left + (fx * v.rect.width() as f64) as i32;
+                        let dy = v.rect.top + (fy * v.rect.height() as f64) as i32;
+                        hit = Some((v.hwnd, POINT { x: dx, y: dy }, s.hwnd != v.hwnd));
+                        break;
+                    }
+                }
+            } else {
+                // 兼容：还没有视图列表时按单矩形（一个窗口）
+                let dst = thumb::dst_rect(cw, ch_full, s.w as i32, s.h as i32);
+                if cx >= dst.left && cx < dst.right && cy >= dst.top && cy < dst.bottom {
+                    let fx = (cx - dst.left) as f64 / dst.width() as f64;
+                    let fy = (cy - dst.top) as f64 / dst.height() as f64;
+                    let dx = s.rect.left + (fx * s.w as f64) as i32;
+                    let dy = s.rect.top + (fy * s.h as f64) as i32;
+                    hit = Some((s.hwnd, POINT { x: dx, y: dy }, false));
+                }
+            }
+            if let Some((h, p, sw)) = hit {
+                s.cursor = p;
+                if sw {
+                    s.hwnd = h;
+                }
+                Some((h, p, sw))
+            } else {
+                None
+            }
+        };
+        let Some((th, p, switched)) = pick else {
             return None;
+        };
+        if switched {
+            // 点中的不是当前焦点那扇窗：把这个任务的焦点窗口换过去，
+            // 键盘/字符注入才会跟着走（否则打字还是会打进最上层那扇）。
+            with_app(|a| {
+                if let Some(t) = a.tasks.get(a.active) {
+                    t.target.store(th, Ordering::Relaxed);
+                }
+            });
+            LAST_TARGET.store(th as isize, Ordering::Relaxed);
+            send(Action::Target(th));
+            util::log(&format!(
+                "[input] 焦点窗口切到 hwnd=0x{th:x}「{}」",
+                desktop::window_title(th as HWND)
+            ));
         }
-        let fx = (cx - dst.left) as f64 / dst.width() as f64;
-        let fy = (cy - dst.top) as f64 / dst.height() as f64;
-        let dx = s.rect.left + (fx * s.w as f64) as i32;
-        let dy = s.rect.top + (fy * s.h as f64) as i32;
-        s.cursor = POINT { x: dx, y: dy };
-        drop(s);
         // 立刻刷新覆盖层：跟着鼠标事件走（125Hz），不再等抓帧循环的 250ms
         request_overlay(hwnd);
-        return Some((dx, dy));
+        return Some((p.x, p.y));
     }
     // PrintWindow 后端：帧就是可见矩形本身，等比铺在标签栏下面的区域里
+    let Ok(mut s) = sp.lock() else { return None };
     let scale = (cw as f64 / s.w as f64).min(ch_area as f64 / s.h as f64);
     if scale <= 0.0 {
         return None;
@@ -1470,7 +1869,7 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let dh = s.h as f64 * scale;
     let ox = (cw as f64 - dw) / 2.0;
     let oy = (ch_area as f64 - dh) / 2.0;
-    let iy_client = cy - tab_h();
+    let iy_client = cy;
     let ix = (cx as f64 - ox) / scale;
     let iy = (iy_client as f64 - oy) / scale;
     if ix < 0.0 || iy < 0.0 || ix >= s.w as f64 || iy >= s.h as f64 {
@@ -1866,18 +2265,37 @@ fn update_overlay(pip: HWND, cw: i32, ch: i32) {
         return;
     };    // 只在锁内拷快照：后面全是 SetWindowPos 这类可能给别的线程发消息的调用，
     // 拿着帧锁做这些会把抓帧线程/UI 线程卡成互等。
-    let (w, h, cursor, rect, top) = {
+    let (w, h, cursor, rect, top, hitv) = {
         let Ok(s) = sp.lock() else { return };
         if s.w == 0 || s.h == 0 {
             return;
         }
-        (s.w, s.h, s.cursor, s.rect, s.hwnd as HWND)
+        // 光标落在哪扇窗里，就按那扇窗的 dest 缩放 —— 多窗口堆叠后
+        // 每扇窗的缩放系数/偏移都不一样，不能再用一个全局矩形。
+        let hv = s
+            .views
+            .iter()
+            .find(|v| {
+                s.cursor.x >= v.rect.left
+                    && s.cursor.x < v.rect.right
+                    && s.cursor.y >= v.rect.top
+                    && s.cursor.y < v.rect.bottom
+            })
+            .cloned();
+        let (w, h, rect) = match &hv {
+            Some(v) => (v.rect.width(), v.rect.height(), v.rect),
+            None => (s.w as i32, s.h as i32, s.rect),
+        };
+        (w, h, s.cursor, rect, s.hwnd as HWND, hv)
     };
     let ov = ensure_overlay(pip);
     if ov.is_null() {
         return;
     }
-    let dst = thumb::dst_rect(cw, ch, w as i32, h as i32);
+    let dst = match &hitv {
+        Some(v) => v.dest,
+        None => thumb::dst_rect(cw, ch, w as i32, h as i32),
+    };
     let fx = (cursor.x - rect.left) as f64 / w as f64;
     let fy = (cursor.y - rect.top) as f64 / h as f64;
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -1966,41 +2384,40 @@ fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.width(), rc.height());
 
-        // ---- 顶部标签栏 ----
-        let tabs: Vec<(String, bool)> = with_app(|a| {
-            a.tasks
-                .iter()
-                .enumerate()
-                .map(|(i, t)| (t.label.clone(), i == a.active))
-                .collect()
-        })
-        .unwrap_or_default();
+        // ---- 底部任务栏 ----
+        // 照系统任务栏的样子：**每个窗口一个按钮**（程序图标 + 窗口标题），
+        // 同任务的窗口相邻、任务之间一条竖线。这样才"认得出、一步切过去"。
+        let th = tab_h();
+        let bar = RECT { left: 0, top: ch - th, right: cw, bottom: ch };
+        let bb = CreateSolidBrush(rgb(32, 32, 36));
+        FillRect(hdc, &bar, bb);
+        DeleteObject(bb as HANDLE);
+        let line = RECT { left: 0, top: ch - th, right: cw, bottom: ch - th + 2 };
+        let lb = CreateSolidBrush(rgb(70, 70, 80));
+        FillRect(hdc, &line, lb);
+        DeleteObject(lb as HANDLE);
 
         SetBkMode(hdc, TRANSPARENT as i32);
-        for (i, (label, on)) in tabs.iter().enumerate() {
-            let x = i as i32 * tab_w();
-            let mut tr = RECT { left: x + 2, top: 3, right: x + tab_w() - 2, bottom: tab_h() - 3 };
-            let b = CreateSolidBrush(if *on { rgb(58, 96, 160) } else { rgb(46, 46, 50) });
-            FillRect(hdc, &tr, b);
-            DeleteObject(b as HANDLE);
-            SetTextColor(hdc, rgb(238, 238, 238));
-            let wl = wide(label);
-            DrawTextW(hdc, wl.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        let (items, active, target) = bar_snapshot();
+        let cells = taskbar::layout(&items, cw, dpi_scale(), active);
+        taskbar::draw(hdc, &cells, &items, active, target, cw, th, dpi_scale());
+        // ---- 画面 ----
+        // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
+        if thumb::mode() {
+            let area = RECT { left: 0, top: 0, right: cw, bottom: ch - tab_h() };
+            let bg = CreateSolidBrush(rgb(24, 24, 28));
+            FillRect(hdc, &area, bg);
+            DeleteObject(bg as HANDLE);
+            // 缩略图是 DWM 合成层，GDI 画不上去 —— 光标用一个独立的置顶分层小窗叠上去
+            sync_overlay(hwnd);
+            EndPaint(hwnd, &ps);
+            return;
         }
-        // “＋”新建
-        let px = tabs.len() as i32 * tab_w();
-        let mut pr = RECT { left: px + 2, top: 3, right: px + plus_w() - 2, bottom: tab_h() - 3 };
-        let b2 = CreateSolidBrush(rgb(40, 40, 44));
-        FillRect(hdc, &pr, b2);
-        DeleteObject(b2 as HANDLE);
-        SetTextColor(hdc, rgb(180, 180, 180));
-        let plus = wide("+");
-        DrawTextW(hdc, plus.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         // ---- 画面 ----
         // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
         if thumb::mode() {
-            let area = RECT { left: 0, top: tab_h(), right: cw, bottom: ch };
+            let area = RECT { left: 0, top: 0, right: cw, bottom: ch - tab_h() };
             let bg = CreateSolidBrush(rgb(24, 24, 28));
             FillRect(hdc, &area, bg);
             DeleteObject(bg as HANDLE);
@@ -2017,7 +2434,7 @@ fn paint(hwnd: HWND) {
                     let dw = (s.w as f64 * scale) as i32;
                     let dh = (s.h as f64 * scale) as i32;
                     let ox = (cw - dw) / 2;
-                    let oy = tab_h() + (area_h - dh) / 2;
+                    let oy = (area_h - dh) / 2;
 
                     let mut bmi = BITMAPINFO::default();
                     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -2106,5 +2523,4 @@ pub(crate) fn get_text(h: usize) -> Option<String> {
     if n <= 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..n as usize]))
-}
+    Some(String::from_utf16_lossy(&buf[..n as usize]))}

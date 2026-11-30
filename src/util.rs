@@ -16,7 +16,16 @@ pub fn dir() -> PathBuf {
 
 pub fn init() {
     START.get_or_init(Instant::now);
-    let path = dir().join("agentdesk.log");
+    // 多实例并发是这套方案的核心用途，日志必须按实例分开写，否则两个进程
+    // 交叉追加会把排查信息搅成一团。默认 `agentdesk_<pid>.log`；
+    // `AGENTDESK_LOG` 可显式指定（自检/回归时固定路径用）。
+    let path = match std::env::var("AGENTDESK_LOG") {
+        Ok(v) if !v.is_empty() => PathBuf::from(v),
+        _ => dir().join(format!("agentdesk_{}.log", std::process::id())),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         Ok(f) => {
             *LOG.lock().unwrap() = Some(f);

@@ -114,6 +114,7 @@ pub const VK_CONTROL: u32 = 0x11;
 // ---- GDI 文本 ----
 pub const TRANSPARENT: i32 = 1;
 pub const DT_CENTER: u32 = 0x0000_0001;
+pub const DT_RIGHT: u32 = 0x0000_0002;
 pub const DT_VCENTER: u32 = 0x0000_0004;
 pub const DT_SINGLELINE: u32 = 0x0000_0020;
 
@@ -223,6 +224,7 @@ pub const AC_SRC_ALPHA: u8 = 1;
 pub const ULW_ALPHA: u32 = 0x2;
 pub const DI_NORMAL: u32 = 0x3;
 pub const GCLP_HCURSOR: i32 = -12;
+pub const GCLP_HICONSM: i32 = -34;
 pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 
 #[repr(C)]
@@ -450,6 +452,10 @@ extern "system" {
         lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
         lParam: LPARAM,
     ) -> BOOL;
+    pub fn EnumWindows(
+        lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lParam: LPARAM,
+    ) -> BOOL;
     pub fn EnumChildWindows(
         hWndParent: HWND,
         lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
@@ -501,6 +507,15 @@ extern "system" {
     pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> isize;
+    /// 取窗口进程的 exe 名字（任务栏上"这是什么程序"最直接的信息）
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> BOOL;
+    pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
+
     pub fn SendMessageTimeoutW(
         hWnd: HWND,
         Msg: u32,
@@ -660,6 +675,7 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 /// `ChildWindowFromPointEx` 的跳过标志
+pub const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 pub const SKIPINVISIBLE: u32 = 0x0001;
 pub const SKIPDISABLED: u32 = 0x0002;
 
@@ -739,6 +755,9 @@ pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 // ---------------- 注册表（每任务私有 hive 探针）----------------
 pub type HKEY = *mut c_void;
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as isize as HKEY;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const WM_GETICON: u32 = 0x0007;
+pub const ICON_SMALL2: usize = 2;
 pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub const REG_SZ: u32 = 1;
 

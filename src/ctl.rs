@@ -31,15 +31,54 @@ pub fn port() -> u16 {
 }
 
 pub fn serve() {
-    let addr = format!("127.0.0.1:{}", port());
-    let listener = match TcpListener::bind(&addr) {
-        Ok(l) => l,
-        Err(e) => {
-            log(&format!("[ctl] 监听 {addr} 失败：{e}（端口被占？可用 AGENTDESK_PORT 换一个）"));
+    // 多实例并发是这套方案的核心卖点（豆包自带虚拟桌面一次只能开一个），
+    // 所以端口被占时不要放弃，而是按 AGENTDESK_PORT 起往后顺延找空位。
+    let base = port();
+    let mut listener = None;
+    let mut used = base;
+    for off in 0u16..80 {
+        let p = match base.checked_add(off) {
+            Some(v) => v,
+            None => break,
+        };
+        match TcpListener::bind(("127.0.0.1", p)) {
+            Ok(l) => {
+                used = p;
+                listener = Some(l);
+                if off > 0 {
+                    log(&format!(
+                        "[ctl] 默认端口 {base} 被占（多半是另一个实例），顺延到 {p}"
+                    ));
+                }
+                break;
+            }
+            Err(e) => {
+                if off == 0 {
+                    log(&format!("[ctl] 端口 {p} 被占：{e}，继续顺延查找"));
+                }
+            }
+        }
+    }
+    let listener = match listener {
+        Some(l) => l,
+        None => {
+            log(&format!(
+                "[ctl] {base}..{} 全部占用，本次不提供控制接口（GUI 仍可用）",
+                base.saturating_add(79)
+            ));
             return;
         }
     };
-    log(&format!("[ctl] 控制接口就绪 tcp://{addr}（行协议，命令见 README 第 9 节）"));
+    let addr = format!("127.0.0.1:{used}");
+    // 落盘一份实际端口，方便多实例时脚本找到自己那一个
+    let dir = std::env::temp_dir().join("agentdesk");
+    let _ = std::fs::create_dir_all(&dir);
+    let who = format!("{}", std::process::id());
+    let _ = std::fs::write(dir.join(format!("ctl_port_{who}.txt")), addr.as_bytes());
+    log(&format!(
+        "[ctl] 控制接口就绪 tcp://{addr}（行协议，命令见 README 第 9 节；端口记录在 {}\\ctl_port_{who}.txt）",
+        dir.display()
+    ));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {

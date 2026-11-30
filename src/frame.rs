@@ -10,6 +10,19 @@ use crate::win::*;
 /// 抓帧线程 → UI 线程的"有新帧"消息；wParam = 任务编号
 pub const WM_FRAME: u32 = WM_APP + 1;
 
+/// 一个窗口在 PiP 里的"投影"：源矩形（屏幕坐标）+ 目标矩形（PiP 客户区坐标）。
+///
+/// 一个任务桌面里可以有多个窗口，它们各自一张缩略图、按桌面里的相对位置缩放排布 ——
+/// 这就是"窗口能堆叠"的实现基础。以前只有一个 `rect`，等于桌面里只显示一个窗口。
+#[derive(Clone)]
+pub struct View {
+    pub hwnd: usize,
+    /// 窗口可见矩形（**屏幕坐标**，和注入用的是同一套）
+    pub rect: RECT,
+    /// 该窗口在 PiP 客户区里的矩形（绘制、命中、光标都用它）
+    pub dest: RECT,
+}
+
 pub struct Shared {
     pub w: u32,
     pub h: u32,
@@ -23,6 +36,9 @@ pub struct Shared {
     pub cursor: POINT,
     /// PrintWindow 是否成功（false 时画面上可能全黑）
     pub last_ok: bool,
+    /// 这块桌面上的全部可见窗口（**按 Z 序，最上面的在前**）。
+    /// 空 = 还没采到 / 只有 PrintWindow 单窗口模式。
+    pub views: Vec<View>,
 }
 
 impl Default for Shared {
@@ -37,6 +53,7 @@ impl Default for Shared {
             seq: 0,
             cursor: POINT { x: -1, y: -1 },
             last_ok: false,
+            views: Vec::new(),
         }
     }
 }
