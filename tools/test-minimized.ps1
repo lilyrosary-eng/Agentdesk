@@ -1,47 +1,55 @@
-# 最小化态验收：窗口最小化 / 后台时，能不能看、能不能截、能不能用，且全程不抢前台。
-# 用法：  pwsh -File tools\test-minimized.ps1 [-Tasks 2] [-Port 47821]
+# 最小化态验收（严格版）：每一项都独立取证，不靠硬编码端口、不靠猜进程。
+# 用法： pwsh -File tools\test-minimized.ps1 [-Tasks 2]
+#
+# 与上一版的区别（消除误差源）：
+#   1. 端口从 ctl_port_<pid>.txt 读真实值，不再硬编码 47821（旧实例占用会错连）。
+#   2. pid 取 Start-Process 返回值，不用 Get-Process 猜。
+#   3. 每一步都采样前台窗口，统计"PiP 成为前台"的次数，必须为 0。
+#   4. 用像素差证明"最小化态画面确实在更新"，而不只信 read 接口。
+#   5. 加多实例并发：两个进程各自的桌面/端口/画面互不串台。
+#   6. 本脚本禁止 SW_RESTORE / SW_SHOW / SetForegroundWindow。
 param(
     [int]$Tasks = 2,
-    [int]$Port = 47821,
     [string]$Exe = ""
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) {
     $cand = Join-Path $root 'target\release\agentdesk.exe'
-    if (Test-Path $cand) { $Exe = $cand } else { throw "找不到 agentdesk.exe（先 cargo build --release）" }
+    if (-not (Test-Path $cand)) { throw "找不到 agentdesk.exe（先 cargo build --release）" }
+    $Exe = $cand
 }
 
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices; using System.Text;
-public class WQ {
+public struct RDM { public int L,T,R,B; }
+public class WQ2 {
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RDM r);
   [DllImport("user32.dll")] public static extern long GetWindowLongPtrW(IntPtr h, int idx);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   public static IntPtr Pip(uint want) {
-    IntPtr found = IntPtr.Zero;
+    IntPtr f = IntPtr.Zero;
     EnumWindows(delegate(IntPtr h, IntPtr l) {
       uint pid; GetWindowThreadProcessId(h, out pid);
       if (pid != want) return true;
       var sb = new StringBuilder(256); GetWindowTextW(h, sb, 256);
-      if (sb.ToString().StartsWith("AgentDesk")) { found = h; return false; }
+      if (sb.ToString().StartsWith("AgentDesk")) { f = h; return false; }
       return true;
     }, IntPtr.Zero);
-    return found;
+    return f;
   }
 }
 '@
-# 本脚本**不允许**恢复/激活窗口：只做 SW_MINIMIZE(6)，任何 SW_RESTORE(9)/SW_SHOW(5) 都不许出现。
 
-function Send-Ctl([string]$cmd) {
-    $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $Port)
-    $s = $c.GetStream(); $s.ReadTimeout = 10000
+function Send-Ctl([int]$port, [string]$cmd) {
+    $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $port)
+    $s = $c.GetStream(); $s.ReadTimeout = 12000
     $w = New-Object System.IO.StreamWriter($s); $w.NewLine = "`n"; $w.WriteLine($cmd); $w.Flush()
     $r = New-Object System.IO.StreamReader($s); $o = ''
     try { while ($true) { $l = $r.ReadLine(); if ($null -eq $l) { break }; $o += ($l + "`n") } } catch {}
@@ -53,100 +61,137 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
     if ($ok) { $script:pass++; "PASS  $name   $detail" } else { $script:fail++; "FAIL  $name   $detail" }
 }
 
-# ---- 启动（后台，不拉前台）----
-Get-Process agentdesk, notepad -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
-Start-Sleep -Seconds 2
-Get-ChildItem "$env:TEMP\agentdesk\frame_*.bmp" -ErrorAction SilentlyContinue | Remove-Item -Force
-
-Start-Process $Exe -ArgumentList '--tasks', "$Tasks", '--launch', 'notepad.exe' -WindowStyle Hidden
-Start-Sleep -Seconds 7
-$pr = Get-Process agentdesk | Select-Object -First 1
-$pip = [WQ]::Pip([uint32]$pr.Id)
-$fg0 = [WQ]::GetForegroundWindow()
-Check '启动后台化' (($pr.Id -gt 0) -and ($pip -ne 0)) "pid=$($pr.Id) PiP=$pip"
-Check '启动未抢前台' ($fg0 -ne $pip) "fg=0x$('{0:x}' -f $fg0) PiP=0x$('{0:x}' -f $pip)"
-# 启动就该是"真最小化"，不是沉在 Z 序底部的可见窗口（后者在桌面上露着、显示桌面时还会出来）
-Check '启动即最小化（不是沉底可见）' ([WQ]::IsIconic($pip)) "icon=$([WQ]::IsIconic($pip))"
-$style = [WQ]::GetWindowLongPtrW($pip, -16)
-$exst = [WQ]::GetWindowLongPtrW($pip, -20)
-$hasMinBox = ($style -band 0x00020000) -ne 0
-$isTool = ($exst -band 0x00000080) -ne 0
-Check '任务栏有条目（有最小化框、非工具窗）' ($hasMinBox -and (-not $isTool)) "style=0x$('{0:x}' -f $style) exstyle=0x$('{0:x}' -f $exst)"
-
-# ---- 最小化 ----
-[WQ]::ShowWindow($pip, 6) | Out-Null   # SW_MINIMIZE
-Start-Sleep -Seconds 2
-Check '已进入最小化' ([WQ]::IsIconic($pip)) "icon=$([WQ]::IsIconic($pip))"
-
-# ---- 1. 最小化后还能"看到"（帧持续刷新）----
-$f1 = (Send-Ctl 'state')
-$s1 = [regex]::Match($f1, '帧=(\d+)').Groups[1].Value
-Start-Sleep -Seconds 3
-$f2 = Send-Ctl 'state'
-$s2 = [regex]::Match($f2, '帧=(\d+)').Groups[1].Value
-Check '最小化后仍在抓帧' ([int]$s2 -gt [int]$s1) "帧 $s1 → $s2"
-Check 'state 报告后端' ($f2 -match '后端=printwindow') ($f2 -replace '\|', ' ')
-
-# ---- 2. 最小化后还能"截图"（不碰窗口）----
-$r = Send-Ctl 'frame min1'
-$fp = [regex]::Match($r, 'ok frame ([^(]+)').Groups[1].Value.Trim()
-$ok = (Test-Path $fp)
-$len = if ($ok) { (Get-Item $fp).Length } else { 0 }
-Check '最小化后 frame 落盘' ($ok -and $len -gt 100000) "$fp  $len B"
-
-if ($ok) {
-    Add-Type -AssemblyName System.Drawing
-    $b = [System.Drawing.Bitmap]::new($fp)
-    $tot = 0; $white = 0; $black = 0
-    for ($y = 0; $y -lt $b.Height; $y += 30) {
-        for ($x = 0; $x -lt $b.Width; $x += 30) {
-            $c = $b.GetPixel($x, $y); $tot++
-            if ($c.R -gt 240 -and $c.G -gt 240 -and $c.B -gt 240) { $white++ }
-            if ($c.R -lt 15 -and $c.G -lt 15 -and $c.B -lt 15) { $black++ }
-        }
+# 起一个实例并返回 pid / 端口 / PiP / 桌面名（全部从凭据里读，不猜）
+function Launch-One([string]$extraArgs) {
+    $before = @(Get-Process agentdesk -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $proc = Start-Process $Exe -ArgumentList $extraArgs -WindowStyle Hidden -PassThru
+    $pid5 = $proc.Id
+    # 等端口凭据落盘
+    $portFile = Join-Path $env:TEMP "agentdesk\ctl_port_$pid5.txt"
+    $t0 = Get-Date
+    while (-not (Test-Path $portFile)) {
+        if (((Get-Date) - $t0).TotalSeconds -gt 12) { throw "等不到端口凭据 $portFile" }
+        Start-Sleep -Milliseconds 150
     }
-    $uni = [math]::Round(($white + $black) * 100 / $tot, 1)
-    Check '画面不是纯色块' ($uni -lt 95) "尺寸 $($b.Width)x$($b.Height) 单色占比 $uni%"
-    $b.Dispose()
+    $port = [int](Get-Content $portFile).Split(':')[-1]
+    Start-Sleep -Seconds 3
+    $pip = [WQ2]::Pip([uint32]$pid5)
+    $log = Join-Path $env:TEMP "agentdesk\agentdesk_$pid5.log"
+    $desk = ''
+    if (Test-Path $log) {
+        $m = Select-String -Path $log -Pattern 'AgentDesk-' | Select-Object -First 1
+        if ($m) { $desk = [regex]::Match($m.Line, 'AgentDesk-[0-9a-zA-Z\-]+').Value }
+    }
+    [pscustomobject]@{ Pid = $pid5; Port = $port; Pip = $pip; Desk = $desk; PortFile = $portFile; Log = $log }
 }
 
-# ---- 3. 最小化后还能"用"（注入 + 回读）----
-Send-Ctl 'use 0' | Out-Null
-Start-Sleep -Milliseconds 400
-Send-Ctl 'click 500 300' | Out-Null
-Start-Sleep -Milliseconds 300
-$tag = "最小化可输入$(Get-Random -Maximum 999)"
-Send-Ctl "type $tag" | Out-Null
-Start-Sleep -Milliseconds 600
-$rd = Send-Ctl 'read'
-Check '最小化后能打字并被回读' ($rd -match [regex]::Escape($tag)) $rd
+function Frame-Pixels([int]$port, [string]$tag) {
+    $r = Send-Ctl $port "frame $tag"
+    $fp = [regex]::Match($r, 'ok frame ([^(]+)').Groups[1].Value.Trim()
+    if (-not (Test-Path $fp)) { return $null }
+    Add-Type -AssemblyName System.Drawing
+    $b = [System.Drawing.Bitmap]::new($fp)
+    $arr = New-Object System.Collections.ArrayList
+    for ($y = 0; $y -lt $b.Height; $y += 4) {
+        for ($x = 0; $x -lt $b.Width; $x += 4) {
+            $c = $b.GetPixel($x, $y)
+            [void]$arr.Add(($c.R -gt 200 -and $c.G -gt 200 -and $c.B -gt 200))
+        }
+    }
+    $b.Dispose()
+    [pscustomobject]@{ Path = $fp; White = $arr }
+}
 
-# ---- 4. 最小化后多任务切换互不串台 ----
-Send-Ctl 'use 1' | Out-Null
-Start-Sleep -Milliseconds 500
-$tag2 = "任务B$(Get-Random -Maximum 999)"
-Send-Ctl "type $tag2" | Out-Null
-Start-Sleep -Milliseconds 600
-$rd2 = Send-Ctl 'read'
-Check '切到任务1后输入' ($rd2 -match [regex]::Escape($tag2)) $rd2
-Send-Ctl 'use 0' | Out-Null
-Start-Sleep -Milliseconds 500
-$rd3 = Send-Ctl 'read'
-Check '切回任务0仍是自己的文本' ($rd3 -match [regex]::Escape($tag)) $rd3
+# ============ A. 清场 ============
+Get-Process agentdesk, notepad, mspaint -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
+Start-Sleep -Seconds 3
+foreach ($pt in 47821..47830) {
+    $conn = Get-NetTCPConnection -LocalPort $pt -ErrorAction SilentlyContinue
+    if ($conn) { throw "端口 $pt 仍被占用（pid=$($conn.OwningProcess)），测试会错连" }
+}
+Get-ChildItem "$env:TEMP\agentdesk\ctl_port_*.txt" -ErrorAction SilentlyContinue | Remove-Item -Force
+"清场完成：无残留进程、47821-47830 全空闲"
 
-# ---- 5. 全过程没把窗口拉起来、没抢前台 ----
-$fg1 = [WQ]::GetForegroundWindow()
-Check '全程未抢前台' ($fg1 -ne $pip) "fg=0x$('{0:x}' -f $fg1)"
-Check '全程保持最小化' ([WQ]::IsIconic($pip)) "icon=$([WQ]::IsIconic($pip))"
-$sc = Send-Ctl 'state'
-"STATE  " + ($sc -replace '\|', ' ')
+# ============ B. 启动（后台）============
+$a = Launch-One "--tasks $Tasks --launch notepad.exe"
+$fg0 = [WQ2]::GetForegroundWindow()
+Check '启动成功且拿到真实端口' (($a.Pid -gt 0) -and ($a.Port -ge 47821) -and ($a.Pip -ne 0)) "pid=$($a.Pid) 端口=$($a.Port) PiP=0x$('{0:x}' -f $a.Pip) 桌面=$($a.Desk)"
+Check '启动未抢前台' ($fg0 -ne $a.Pip) "fg=0x$('{0:x}' -f $fg0)"
+$wr = New-Object RDM; [WQ2]::GetWindowRect($a.Pip, [ref]$wr) | Out-Null
+Check '启动即最小化' ([WQ2]::IsIconic($a.Pip)) "icon=$([WQ2]::IsIconic($a.Pip))"
+Check '不占屏幕（窗口在屏幕外）' ($wr.R -lt 0) "rect=($($wr.L),$($wr.T))-($($wr.R),$($wr.B))"
+$style = [WQ2]::GetWindowLongPtrW($a.Pip, -16); $exst = [WQ2]::GetWindowLongPtrW($a.Pip, -20)
+Check '任务栏有条目（最小化框、非工具窗）' ((($style -band 0x00020000) -ne 0) -and (($exst -band 0x00000080) -eq 0)) "style=0x$('{0:x}' -f $style) exstyle=0x$('{0:x}' -f $exst)"
 
-# ---- 6. 收尾：**不恢复窗口**（恢复=抢前台，正是要杜绝的动作），只验证最小化态还能再取帧 ----
-Start-Sleep -Seconds 2
-$r2 = Send-Ctl 'frame after'
-$fp2 = [regex]::Match($r2, 'ok frame ([^(]+)').Groups[1].Value.Trim()
-Check '重复取帧（仍最小化）' ((Test-Path $fp2) -and ((Get-Item $fp2).Length -gt 100000) -and [WQ]::IsIconic($pip)) "$fp2 icon=$([WQ]::IsIconic($pip))"
-Check '收尾仍未抢前台' ([WQ]::GetForegroundWindow() -ne $pip) "fg=0x$('{0:x}' -f [WQ]::GetForegroundWindow())"
+# ============ C. 最小化态：能看（帧在动，且是真实像素）============
+$f1 = Send-Ctl $a.Port 'state'
+$s1 = [int][regex]::Match($f1, '帧=(\d+)').Groups[1].Value
+Start-Sleep -Seconds 4
+$f2 = Send-Ctl $a.Port 'state'
+$s2 = [int][regex]::Match($f2, '帧=(\d+)').Groups[1].Value
+Check '最小化下持续抓帧（4 秒窗口）' ($s2 -gt $s1) "帧 $s1 → $s2"
 
+$pa = Frame-Pixels $a.Port 'v2_before'
+Check 'frame 落盘（默认后端）' (($null -ne $pa) -and (Test-Path $pa.Path) -and ((Get-Item $pa.Path).Length -gt 100000)) "$($pa.Path)"
+# 尺子自检：静止画面连取两帧，差异应≈0；否则说明画面本身在抖（标题栏/光标），后面的判定不可信
+Start-Sleep -Milliseconds 900
+$pa2 = Frame-Pixels $a.Port 'v2_before2'
+$noise = 0
+if ($pa -and $pa2) {
+    $n0 = [Math]::Min($pa.White.Count, $pa2.White.Count)
+    for ($i = 0; $i -lt $n0; $i++) { if ($pa.White[$i] -ne $pa2.White[$i]) { $noise++ } }
+}
+Check '静止画面无抖动（基线噪声）' ($noise -lt 30) "静噪 $noise 个采样点"
+
+# 前台采样计数：全程 PiP 成为前台的次数必须为 0
+$fgHits = 0
+function Sample-Fg([IntPtr]$pip) { if ([WQ2]::GetForegroundWindow() -eq $pip) { $script:fgHits++ } }
+
+# ============ D. 最小化态：能用（注入 + 回读 + 像素变化）============
+Send-Ctl $a.Port 'use 0' | Out-Null; Start-Sleep -Milliseconds 300; Sample-Fg $a.Pip
+Send-Ctl $a.Port 'click 500 300' | Out-Null; Start-Sleep -Milliseconds 300; Sample-Fg $a.Pip
+$tag = "MINSTATE$(Get-Random -Maximum 99999)"
+Send-Ctl $a.Port "type $tag" | Out-Null; Start-Sleep -Milliseconds 700; Sample-Fg $a.Pip
+$rd = Send-Ctl $a.Port 'read'
+Check '最小化下注入成功并被回读' ($rd -match [regex]::Escape($tag)) $rd
+
+$pb = Frame-Pixels $a.Port 'v2_after'
+$diff = 0
+if ($pa -and $pb) {
+    $n = [Math]::Min($pa.White.Count, $pb.White.Count)
+    for ($i = 0; $i -lt $n; $i++) { if ($pa.White[$i] -ne $pb.White[$i]) { $diff++ } }
+}
+Check '像素级证明画面真的更新了' (($diff -gt 50) -and ($diff -gt ($noise * 3 + 30))) "变化采样点 $diff（静噪 $noise，注入 $tag 前后对比）"
+
+# ============ E. 多任务不串台 ============
+Send-Ctl $a.Port 'use 1' | Out-Null; Start-Sleep -Milliseconds 500; Sample-Fg $a.Pip
+$tagB = "TASKB$(Get-Random -Maximum 99999)"
+Send-Ctl $a.Port "type $tagB" | Out-Null; Start-Sleep -Milliseconds 700; Sample-Fg $a.Pip
+$rdB = Send-Ctl $a.Port 'read'
+Check '任务1 注入成功' ($rdB -match [regex]::Escape($tagB)) $rdB
+Send-Ctl $a.Port 'use 0' | Out-Null; Start-Sleep -Milliseconds 500; Sample-Fg $a.Pip
+$rdA = Send-Ctl $a.Port 'read'
+Check '切回任务0 仍是自己的内容' (($rdA -match [regex]::Escape($tag)) -and (-not ($rdA -match [regex]::Escape($tagB)))) $rdA
+
+# ============ F. 多实例并发（各自独立，互不干扰）============
+$b = Launch-One '--tasks 1 --launch notepad.exe'
+Check '第二实例独立端口/桌面' (($b.Pid -ne $a.Pid) -and ($b.Port -ne $a.Port) -and ($b.Desk -ne $a.Desk)) "A=pid $($a.Pid)/端口 $($a.Port)/$($a.Desk)  B=pid $($b.Pid)/端口 $($b.Port)/$($b.Desk)"
+$c1 = Get-ChildItem "$env:TEMP\agentdesk\ctl_port_*.txt" | Where-Object { $_.Name -match "$($a.Pid)" -or $_.Name -match "$($b.Pid)" }
+Check '端口凭据按 pid 独立落盘' ($c1.Count -ge 2) (($c1 | ForEach-Object { $_.Name }) -join ', ')
+$tagC = "INSTB$(Get-Random -Maximum 99999)"
+Send-Ctl $b.Port "type $tagC" | Out-Null; Start-Sleep -Milliseconds 700
+$rdC = Send-Ctl $b.Port 'read'
+Check '第二实例能独立输入' ($rdC -match [regex]::Escape($tagC)) $rdC
+$rdA2 = Send-Ctl $a.Port 'read'
+Check '第一实例未被串台' (($rdA2 -match [regex]::Escape($tag)) -and (-not ($rdA2 -match [regex]::Escape($tagC)))) $rdA2
+$fgb = [WQ2]::GetForegroundWindow()
+Check '两实例都没抢前台' (($fgb -ne $a.Pip) -and ($fgb -ne $b.Pip)) "fg=0x$('{0:x}' -f $fgb)"
+Check '两实例都保持最小化' ([WQ2]::IsIconic($a.Pip) -and [WQ2]::IsIconic($b.Pip)) "A=$([WQ2]::IsIconic($a.Pip)) B=$([WQ2]::IsIconic($b.Pip))"
+
+# ============ G. 收尾：全程零抢前台 ============
+Sample-Fg $a.Pip; Sample-Fg $b.Pip
+Check '全程 PiP 成为前台的次数为 0' ($fgHits -eq 0) "采样命中 $fgHits 次"
 "`n==== 结果：PASS=$pass  FAIL=$fail ===="
+"A: pid=$($a.Pid) 端口=$($a.Port) 日志=$($a.Log)"
+"B: pid=$($b.Pid) 端口=$($b.Port) 日志=$($b.Log)"
 if ($fail -gt 0) { exit 1 }
