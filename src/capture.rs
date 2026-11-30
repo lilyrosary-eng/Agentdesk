@@ -106,6 +106,8 @@ fn capture_loop(
             return;
         }
         let mut memdc: HDC = std::ptr::null_mut();
+        // 缩略图模式下每个任务最多持有一个 DWM 缩略图句柄
+        let mut thumb: Option<(usize, crate::thumb::Thumb)> = None;
         let mut bmp: HBITMAP = std::ptr::null_mut();
         let mut sdc: HDC = std::ptr::null_mut();
         let mut sbmp: HBITMAP = std::ptr::null_mut();
@@ -122,6 +124,11 @@ fn capture_loop(
             n += 1;
             // 非活动任务不抓帧：这就是"多任务仍然像只开了一个"的主要来源
             if !active.load(Ordering::Relaxed) {
+                // 切走的任务必须注销自己的缩略图，否则几张缩略图会叠在同一个 PiP 上
+                if thumb.is_some() {
+                    thumb = None;
+                    log(&format!("[capture#{task_id}] 切走，注销缩略图"));
+                }
                 if n % 400 == 1 {
                     log(&format!("[capture#{task_id}] 非活动，暂停抓帧"));
                 }
@@ -153,6 +160,21 @@ fn capture_loop(
                 continue;
             };
             empty_streak = 0;
+
+            // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
+            if crate::thumb::mode() {
+                ensure_thumb(&mut thumb, pip, hwnd, task_id);
+                if let Ok(mut s) = shared.lock() {
+                    s.hwnd = hwnd as usize;
+                    s.rect = rc;
+                    s.title = crate::desktop::window_title(hwnd);
+                    s.w = rc.width().max(1) as u32;
+                    s.h = rc.height().max(1) as u32;
+                    s.data.clear();
+                }
+                Sleep(400);
+                continue;
+            }
 
             let w = rc.width().clamp(1, 4096);
             let h = rc.height().clamp(1, 4096);
@@ -290,6 +312,45 @@ fn capture_loop(
             let now = GetTickCount64();
             let hot = now < WAKE_UNTIL.load(Ordering::Relaxed);
             Sleep(if hot { frame_ms } else { idle_ms });
+        }
+    }
+}
+
+/// 保证当前窗口有一张 DWM 缩略图挂在 PiP 上（换窗口/换任务就重挂）。
+/// 挂不上就整体回退 PrintWindow，不能出现"黑着的空窗"。
+fn ensure_thumb(
+    slot: &mut Option<(usize, crate::thumb::Thumb)>,
+    pip: HWND,
+    hwnd: HWND,
+    task_id: usize,
+) {
+    if let Some((src, _)) = slot {
+        if *src == hwnd as usize {
+            return;
+        }
+    }
+    *slot = None; // 先注销旧的
+    let mut cr = RECT::default();
+    unsafe { GetClientRect(pip, &mut cr) };
+    let dst = RECT {
+        left: 0,
+        top: crate::TAB_H,
+        right: cr.right,
+        bottom: cr.bottom,
+    };
+    match crate::thumb::attach(hwnd, pip, dst) {
+        Some(t) => {
+            log(&format!(
+                "[capture#{task_id}] 缩略图模式：DWM 直接合成 hwnd=0x{:x} → {}x{}（PrintWindow 已停）",
+                hwnd as usize,
+                dst.width(),
+                dst.height()
+            ));
+            *slot = Some((hwnd as usize, t));
+        }
+        None => {
+            log(&format!("[capture#{task_id}] 挂缩略图失败，回退 PrintWindow"));
+            crate::thumb::set_mode(false);
         }
     }
 }

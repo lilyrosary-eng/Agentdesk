@@ -14,6 +14,7 @@ mod capture;
 mod desktop;
 mod frame;
 mod input;
+mod thumb;
 mod util;
 mod win;
 
@@ -31,11 +32,17 @@ const WIN_W: i32 = 1100;
 const WIN_H: i32 = 760;
 
 /// 顶部标签栏高度（客户端坐标）
-const TAB_H: i32 = 30;
+pub const TAB_H: i32 = 30;
 const TAB_W: i32 = 132;
 const PLUS_W: i32 = 44;
 
 static PIP: AtomicIsize = AtomicIsize::new(0);
+
+static THUMBTEST: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pip_hwnd() -> HWND {
+    PIP.load(Ordering::SeqCst) as HWND
+}
 static LAST_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 struct Task {
@@ -99,6 +106,7 @@ fn main() {
     let mut selftest = false;
     let mut envtest = false;
     let mut extra_win: Option<String> = None;
+    let mut thumbtest = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -114,6 +122,18 @@ fn main() {
             util::log("[main] --launch 后面缺少程序路径，忽略");
         } else if a == "--selftest" {
             selftest = true;
+        } else if a == "--thumb" {
+            // 缩略图后端：画面由 DWM 合成，本进程不做 PrintWindow（CPU 从 ~10% 降到 ~0）
+            thumb::set_mode(true);
+            util::log("[main] 抓帧后端 = DWM 缩略图（PrintWindow 关闭）");
+            i += 1;
+            continue;
+        } else if a == "--thumbtest" {
+            // 探针：用 DWM 缩略图当抓帧后端，看隐藏桌面上的窗口能不能被合成出来
+            thumbtest = true;
+            THUMBTEST.store(true, Ordering::SeqCst);
+            i += 1;
+            continue;
         } else if a == "--extra-win" {
             if i + 1 < argv.len() {
                 extra_win = Some(argv[i + 1].clone());
@@ -218,6 +238,9 @@ fn main() {
     }
     if envtest {
         std::thread::spawn(envtest_thread);
+    }
+    if thumbtest {
+        std::thread::spawn(thumbtest_thread);
     }
 
     // ---- 4) 显示 + 消息循环 ----
@@ -342,7 +365,12 @@ fn spawn_task(id: usize) -> Option<()> {
     // 先默认 inactive，switch_task 时再打开
     let active = Arc::new(AtomicBool::new(false));
     let target = Arc::new(AtomicUsize::new(0));
-    capture::start(desk, hwnd, id, shared.clone(), active.clone(), target.clone());
+    if THUMBTEST.load(Ordering::SeqCst) {
+        // 探针模式：不跑 PrintWindow，保证基线画面只有背景（否则测出来的是旧帧）
+        util::log(&format!("[task{id}] thumbtest：跳过 PrintWindow 抓帧线程"));
+    } else {
+        capture::start(desk, hwnd, id, shared.clone(), active.clone(), target.clone());
+    }
     util::log(&format!("[task{id}] 就绪 桌面={desk_name} pid={}", pi.dwProcessId));
 
     with_app(|a| {
@@ -451,6 +479,75 @@ fn envtest_thread() {
 }
 
 /// 多任务自检：逐个任务打字，最后回读每个任务自己的文本，确认互不串台。
+/// 探针：DWM 缩略图能不能把「隐藏桌面上的窗口」合成进 PiP。
+/// 这一步决定抓帧能不能从 PrintWindow（整窗重画、单核 ~10%）换成 GPU 合成（CPU ≈ 0）。
+fn thumbtest_thread() {
+    use std::thread::sleep;
+    use std::time::Duration;
+    sleep(Duration::from_millis(2500));
+    let snap = with_app(|a| a.tasks.first().map(|t| (t.id, t.desk))).flatten();
+    let Some((id, desk)) = snap else {
+        util::log("[thumb] thumbtest：没有任务，退出探针");
+        return;
+    };
+    let Some((h, _rc)) = desktop::top_window(desk) else {
+        util::log("[thumb] thumbtest：桌面没有可见窗口，退出探针");
+        return;
+    };
+    let title = desktop::window_title(h);
+    util::log(&format!(
+        "[thumb] thumbtest 任务{id} 目标 hwnd=0x{:x} 标题='{title}'",
+        h as usize
+    ));
+
+    let pip = pip_hwnd();
+    // 探针要读屏幕采样，PiP 必须置顶且挪到空白区，否则读到的是被别的窗口盖住的部分
+    unsafe {
+        SetWindowPos(pip, HWND_TOPMOST as HWND, 1500, 120, 940, 660, SWP_SHOWWINDOW);
+        SetForegroundWindow(pip);
+    }
+    sleep(Duration::from_millis(600));
+    let mut cr = RECT::default();
+    let _ = unsafe { GetClientRect(pip, &mut cr) };
+    let dst = RECT {
+        left: 0,
+        top: TAB_H,
+        right: cr.right,
+        bottom: cr.bottom,
+    };
+    util::log(&format!(
+        "[thumb] PiP 客户区 {}x{}，缩略图目标区 y={}..{}",
+        cr.right,
+        cr.bottom,
+        dst.top,
+        dst.bottom
+    ));
+
+    let base = thumb::probe("baseline");
+    let attached = thumb::attach(h, pip, dst);
+    if attached.is_none() {
+        util::log("[thumb] 注册失败，DWM 缩略图这条路在本机不可用");
+        return;
+    }
+    sleep(Duration::from_millis(1800));
+    let with = thumb::probe("with_thumb");
+    drop(attached);
+    sleep(Duration::from_millis(1200));
+    let after = thumb::probe("after_unreg");
+
+    let r = |x: Option<(usize, usize, f32, usize)>| x.map(|t| t.2).unwrap_or(-1.0);
+    let (b, w2, a) = (r(base), r(with), r(after));
+    let usable = w2 > b + 0.05 && a <= w2 - 0.05;
+    util::log(&format!(
+        "[thumb] 结论：基线非主色={:.1}% 注册后={:.1}% 注销后={:.1}% → 隐藏桌面窗口可被 DWM 合成={}",
+        b * 100.0,
+        w2 * 100.0,
+        a * 100.0,
+        usable
+    ));
+    sleep(Duration::from_millis(400));
+    std::process::exit(0);
+}
 fn selftest_thread() {    use std::thread::sleep;
     use std::time::Duration;
 
@@ -734,7 +831,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let sp = frame::active()?;
     let mut s = sp.lock().ok()?;
-    if s.w == 0 || s.h == 0 || s.data.is_empty() {
+    if s.w == 0 || s.h == 0 || (s.data.is_empty() && !thumb::mode()) {
         return None;
     }
     let mut rc = RECT::default();
@@ -745,6 +842,16 @@ fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
         return None;
     }
     let cy = cy - TAB_H;
+    if thumb::mode() {
+        // 缩略图把整窗铺满目标区，没有 letterbox
+        if cx as f64 > cw || cy as f64 > ch || cx < 0 || cy < 0 {
+            return None;
+        }
+        let dx = s.rect.left + (cx as f64 / cw * s.w as f64) as i32;
+        let dy = s.rect.top + (cy as f64 / ch * s.h as f64) as i32;
+        s.cursor = POINT { x: dx, y: dy };
+        return Some((dx, dy));
+    }
     let scale = (cw / s.w as f64).min(ch / s.h as f64);
     if scale <= 0.0 {
         return None;
@@ -830,6 +937,15 @@ fn paint(hwnd: HWND) {
         DrawTextW(hdc, plus.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
         // ---- 画面 ----
+        // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
+        if thumb::mode() {
+            let area = RECT { left: 0, top: TAB_H, right: cw, bottom: ch };
+            let bg = CreateSolidBrush(rgb(24, 24, 28));
+            FillRect(hdc, &area, bg);
+            DeleteObject(bg as HANDLE);
+            EndPaint(hwnd, &ps);
+            return;
+        }
         if let Some(sp) = frame::active() {
             if let Ok(s) = sp.lock() {
                 if s.w > 0 && s.h > 0 && !s.data.is_empty() {

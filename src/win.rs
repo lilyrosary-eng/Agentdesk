@@ -20,6 +20,7 @@ pub type HWND = *mut c_void;
 pub type HDESK = *mut c_void;
 pub type HDC = *mut c_void;
 pub type HBITMAP = *mut c_void;
+pub type HGDIOBJ = *mut c_void;
 pub type HBRUSH = *mut c_void;
 pub type HICON = *mut c_void;
 pub type HCURSOR = *mut c_void;
@@ -75,6 +76,9 @@ pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F5: u32 = 0x74;
 pub const VK_F6: u32 = 0x75;
+pub const HWND_TOPMOST: isize = -1;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+
 pub const VK_F7: u32 = 0x76;
 pub const VK_F8: u32 = 0x77;
 pub const VK_F9: u32 = 0x78;
@@ -113,6 +117,7 @@ pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 pub const KEYEVENTF_SCANCODE: u32 = 0x0008;
 
 // ---- GDI ----
+pub const CAPTUREBLT: u32 = 0x4000_0000;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const HALFTONE: i32 = 4;
 pub const DIB_RGB_COLORS: u32 = 0;
@@ -413,6 +418,7 @@ extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: BOOL) -> BOOL;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn SetWindowPos(hWnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
     pub fn SetFocus(hWnd: HWND) -> HWND;
     pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     pub fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
@@ -527,4 +533,29 @@ pub fn vk_to_char(vk: u16) -> Option<u16> {
         0x09 => Some(0x09),
         _ => None,
     }
+}
+
+// ---------------- DWM 缩略图（省 CPU 的候选后端）----------------
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct DWM_THUMBNAIL_PROPERTIES {
+    pub dwFlags: u32,
+    pub rcDestination: RECT,
+    pub rcSource: RECT,
+    pub opacity: u8,
+    pub fVisible: BOOL,
+    pub fSourceClientAreaOnly: BOOL,
+}
+
+pub const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
+pub const DWM_TNP_RECTSOURCE: u32 = 0x0000_0002;
+pub const DWM_TNP_OPACITY: u32 = 0x0000_0004;
+pub const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
+pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x0000_0010;
+
+#[link(name = "dwmapi")]
+extern "system" {
+    pub fn DwmRegisterThumbnail(dest: HWND, src: HWND, out: *mut isize) -> i32;
+    pub fn DwmUnregisterThumbnail(thumb: isize) -> i32;
+    pub fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DWM_THUMBNAIL_PROPERTIES) -> i32;
 }
