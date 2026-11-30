@@ -507,20 +507,21 @@ fn main() {
     }
 
     // ---- 4) 显示 + 消息循环 ----
-    // 默认**不抢前台**：这是常驻的"后台小桌面"，一启动就把用户正在用的窗口挤下去很烦。
-    // 用 SW_SHOWNOACTIVATE 显示，用户点它才激活；需要主动弹到前面时加 --front。
+    // 默认状态是**真正最小化**（不是"沉到 Z 序底部"——那个窗口仍算可见，桌面上一眼就看到，
+    // 用户最小化全部窗口时还会露出来，"看不见"是假的）。最小化才是诚实的后台：
+    //   · 屏幕上不占一个像素，不遮挡任何窗口；
+    //   · 任务栏里有条目（用户明确要求保留），点它就能看；
+    //   · 不激活、不抢前台（SW_SHOWMINNOACTIVE 明确要求不激活）；
+    //   · 抓帧完全不受影响（走 PrintWindow 合成 / frame，跟窗口可见性无关）。
+    // 需要主动弹到前面时加 --front。
     unsafe {
         if front {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             util::log("[main] --front：窗口已显示并激活");
         } else {
-            // Windows 既定行为：进程**第一次** ShowWindow 会忽略 nCmdShow，改用
-            // STARTUPINFO 里的显示方式。从脚本/启动器拉起时那个值常是 SW_HIDE 或
-            // SW_SHOWMINNOACTIVE，于是窗口一出来就缩在任务栏里（客户区 0x0、画面空），
-            // 看起来就是"必须抢前台才看得到"。
-            // 解法：先用 SW_HIDE 把这一次"浪费掉"，再用 SW_SHOWNOACTIVATE 真正显示 ——
-            // 可见、但不激活，用户的工作窗口不会掉焦点。
+            // Windows 对进程**第一次** ShowWindow 会忽略参数、改用 STARTUPINFO 的显示方式，
+            // 先用 SW_HIDE 把这一次吃掉，再用 SW_SHOWMINNOACTIVE 真正生效。
             util::log(&format!(
                 "[probe] 显示前：fg=0x{:x} 本窗口icon={} vis={}",
                 GetForegroundWindow() as usize,
@@ -528,25 +529,12 @@ fn main() {
                 IsWindowVisible(hwnd)
             ));
             ShowWindow(hwnd, SW_HIDE);
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            // 光"不激活"还不够：SW_SHOWNOACTIVATE 仍把窗口放到 Z 序顶部，视觉上就是
-            // "弹到我面前挡着"。真正的后台常驻要连 Z 序也沉底 —— 其他窗口都能盖住它，
-            // 用户不点它就永远看不到，点了才拿到焦点。
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             util::log(&format!(
-                "[probe] 显示后：fg=0x{:x} 本窗口icon={} vis={} 客户区w={}",
+                "[probe] 显示后：fg=0x{:x} 本窗口icon={} vis={}（最小化=后台，抓帧照跑）",
                 GetForegroundWindow() as usize,
                 IsIconic(hwnd),
-                IsWindowVisible(hwnd),
-                { let mut r = RECT::default(); GetClientRect(hwnd, &mut r); r.width() }
+                IsWindowVisible(hwnd)
             ));
         }
         UpdateWindow(hwnd);

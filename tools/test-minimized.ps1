@@ -22,6 +22,7 @@ public class WQ {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern long GetWindowLongPtrW(IntPtr h, int idx);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   public static IntPtr Pip(uint want) {
     IntPtr found = IntPtr.Zero;
@@ -36,6 +37,7 @@ public class WQ {
   }
 }
 '@
+# 本脚本**不允许**恢复/激活窗口：只做 SW_MINIMIZE(6)，任何 SW_RESTORE(9)/SW_SHOW(5) 都不许出现。
 
 function Send-Ctl([string]$cmd) {
     $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $Port)
@@ -63,7 +65,13 @@ $pip = [WQ]::Pip([uint32]$pr.Id)
 $fg0 = [WQ]::GetForegroundWindow()
 Check '启动后台化' (($pr.Id -gt 0) -and ($pip -ne 0)) "pid=$($pr.Id) PiP=$pip"
 Check '启动未抢前台' ($fg0 -ne $pip) "fg=0x$('{0:x}' -f $fg0) PiP=0x$('{0:x}' -f $pip)"
-Check '启动后可见未最小化' ((-not [WQ]::IsIconic($pip)) -and [WQ]::IsWindowVisible($pip)) "icon=$([WQ]::IsIconic($pip)) vis=$([WQ]::IsWindowVisible($pip))"
+# 启动就该是"真最小化"，不是沉在 Z 序底部的可见窗口（后者在桌面上露着、显示桌面时还会出来）
+Check '启动即最小化（不是沉底可见）' ([WQ]::IsIconic($pip)) "icon=$([WQ]::IsIconic($pip))"
+$style = [WQ]::GetWindowLongPtrW($pip, -16)
+$exst = [WQ]::GetWindowLongPtrW($pip, -20)
+$hasMinBox = ($style -band 0x00020000) -ne 0
+$isTool = ($exst -band 0x00000080) -ne 0
+Check '任务栏有条目（有最小化框、非工具窗）' ($hasMinBox -and (-not $isTool)) "style=0x$('{0:x}' -f $style) exstyle=0x$('{0:x}' -f $exst)"
 
 # ---- 最小化 ----
 [WQ]::ShowWindow($pip, 6) | Out-Null   # SW_MINIMIZE
@@ -133,12 +141,12 @@ Check '全程保持最小化' ([WQ]::IsIconic($pip)) "icon=$([WQ]::IsIconic($pip
 $sc = Send-Ctl 'state'
 "STATE  " + ($sc -replace '\|', ' ')
 
-# ---- 6. 收尾：恢复窗口，画面仍在 ----
-[WQ]::ShowWindow($pip, 9) | Out-Null
+# ---- 6. 收尾：**不恢复窗口**（恢复=抢前台，正是要杜绝的动作），只验证最小化态还能再取帧 ----
 Start-Sleep -Seconds 2
 $r2 = Send-Ctl 'frame after'
 $fp2 = [regex]::Match($r2, 'ok frame ([^(]+)').Groups[1].Value.Trim()
-Check '恢复后仍能取帧' ((Test-Path $fp2) -and ((Get-Item $fp2).Length -gt 100000)) "$fp2"
+Check '重复取帧（仍最小化）' ((Test-Path $fp2) -and ((Get-Item $fp2).Length -gt 100000) -and [WQ]::IsIconic($pip)) "$fp2 icon=$([WQ]::IsIconic($pip))"
+Check '收尾仍未抢前台' ([WQ]::GetForegroundWindow() -ne $pip) "fg=0x$('{0:x}' -f [WQ]::GetForegroundWindow())"
 
 "`n==== 结果：PASS=$pass  FAIL=$fail ===="
 if ($fail -gt 0) { exit 1 }

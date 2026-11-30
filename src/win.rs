@@ -147,6 +147,8 @@ pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_SHOW: i32 = 5;
 /// 显示但不激活：常驻后台窗口用这个，别把用户正在用的窗口挤下去
 pub const SW_SHOWNOACTIVATE: i32 = 4;
+/// 最小化显示且不激活：任务栏有条目、屏幕上不占位、也不抢前台
+pub const SW_SHOWMINNOACTIVE: i32 = 7;
 
 // ---- ShowWindow / process ----
 pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;

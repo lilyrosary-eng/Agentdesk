@@ -28,28 +28,30 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --pw                                # 强制回到 PrintWindow 后端（默认已是 DWM 缩略图）
 ```
 
-### 1.1 后台启动：不占前台、不挡视线
+### 1.1 后台启动：不在屏幕上、不抢前台、不挡视线
 
-默认启动等价于「静默常驻」：窗口**可见但不激活、连 Z 序也压在最底**，其他窗口都能盖住它，
-不点它就永远看不到；抓帧一直在跑（`hide` 之后 `state` 的 `帧=` 仍会增长）。
+默认启动状态是**真正最小化**（任务栏有条目，屏幕上零占位），不是"沉到 Z 序底部的可见窗口"
+—— 那种窗口在桌面上一直露着，用户最小化全部窗口时还会冒出来，"看不见"是假的。
 
 ```powershell
-# 推荐启动方式（启动器侧也别抢前台）
+# 推荐启动方式
 Start-Process .\target\release\agentdesk.exe -ArgumentList '--tasks','1','--launch','notepad.exe' -WindowStyle Hidden
 ```
 
-为什么以前会"一启动就挡在我面前"（已查明的机制，别再踩）：
+实现要点（踩过的坑，别再改回去）：
 
-1. `SW_SHOWNOACTIVATE` 只保证**不激活**，Z 序仍在顶部 —— 视觉上就是弹到前台。
-2. Windows 对进程**第一次** `ShowWindow` 会忽略参数、改用 STARTUPINFO 的显示方式，
-   带 `-WindowStyle Hidden` 拉起时那个值是"隐藏/最小化"，于是窗口缩成客户区 0x0。
-3. 修法：`ShowWindow(SW_HIDE)` 吃掉第一次 → `ShowWindow(SW_SHOWNOACTIVATE)` 真正显示 →
-   `SetWindowPos(HWND_BOTTOM, …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)` 压到 Z 序底部。
-4. 想真看它：`ctl` 的 `show` 命令（恢复 + 置顶 + 激活），`hide` 命令退回后台。
-5. `--front` 是显式要前台的开关，仅调试用。
+1. Windows 对进程**第一次** `ShowWindow` 会忽略参数、改用 STARTUPINFO 的显示方式 ——
+   带 `-WindowStyle Hidden` 拉起时那个值是"隐藏/最小化"，所以显示状态一开始就是错的。
+   修法：`ShowWindow(SW_HIDE)` 吃掉第一次，再 `ShowWindow(SW_SHOWMINNOACTIVE)` 真正生效。
+2. `SW_SHOWNOACTIVATE` 只保证"不激活"，Z 序仍在顶部 —— 视觉上就是弹到用户面前挡着，
+   这不是后台。`SetWindowPos(HWND_BOTTOM)` 也只是"被别的窗口盖住"，窗口依然可见。
+3. 最小化不影响任何功能：抓帧走 PrintWindow 合成 / `frame`，注入走 `PostMessage` 到目标窗口。
+4. **测试与自动化脚本里不许出现 `SW_RESTORE` / `SW_SHOW` / `SetForegroundWindow`** —— 那就是抢前台。
+   唯一允许的抬窗入口是用户显式的 `ctl show` 和调试用的 `--front`。
 
-诊断开关：窗口状态变化会打 `[probe]` 日志（`WM_ACTIVATE`/`WM_SHOWWINDOW`/`WM_WINDOWPOSCHANGED`/
+诊断开关：窗口状态变化打 `[probe]` 日志（`WM_ACTIVATE`/`WM_SHOWWINDOW`/`WM_WINDOWPOSCHANGED`/
 `WM_SIZE=SIZE_MINIMIZED`/`SC_MINIMIZE`），用来判断"是我抢的还是用户点的"。
+
 
 界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F7` 在**同一任务内轮换窗口**
 （一个应用常开好几个窗口，不能只认最上层）、`F8` 重新聚焦目标、`F9` 存一帧、`Alt+F4` 退出。
@@ -541,31 +543,35 @@ ok 3 个窗口（任务 0）
 ### 9.1 最小化态可用性（硬约束：任何 ctl 命令都不许把窗口拉起来）
 
 Agent 侧所有操作都走"注入目标桌面 / 读共享帧"，**与 PiP 窗口的可见性完全无关**。验收脚本
-`tools\test-minimized.ps1`（一条命令跑完全套，14 项判定）：
+`tools\test-minimized.ps1`（一条命令跑完全套，16 项判定）：
 
 ```powershell
 pwsh -File tools\test-minimized.ps1 -Tasks 2
 ```
 
-实测（窗口 `SW_MINIMIZE` 之后，全程 `-WindowStyle Hidden`）：
+实测（启动即最小化，全程 `-WindowStyle Hidden`，脚本内不出现任何 restore/show）：
 
 ```
-PASS  启动未抢前台            fg=0x202e8 PiP=0x36051a
-PASS  最小化后仍在抓帧        帧 23 → 47
+PASS  启动未抢前台            fg=0x40692 PiP=0x5801e4
+PASS  启动即最小化（不是沉底可见） icon=True
+PASS  任务栏有条目（有最小化框、非工具窗） style=0x36cf0000 exstyle=0x100
+PASS  最小化后仍在抓帧        帧 25 → 47
 PASS  最小化后 frame 落盘      frame_min1.bmp  5,120,694 B  (1920x889)
 PASS  画面不是纯色块          单色占比 91.7%（记事本白底，正常）
-PASS  最小化后能打字并被回读   ok 最小化可输入470.
-PASS  切到任务1后输入         ok 任务B461.
-PASS  切回任务0仍是自己的文本 ok 最小化可输入470.
+PASS  最小化后能打字并被回读   ok 最小化可输入122.
+PASS  切到任务1后输入         ok 任务B468.
+PASS  切回任务0仍是自己的文本 ok 最小化可输入122.
 PASS  全程未抢前台 / 全程保持最小化
-==== 结果：PASS=14  FAIL=0 ====
+PASS  重复取帧（仍最小化） / 收尾仍未抢前台
+==== 结果：PASS=16  FAIL=0 ====
 ```
 
 三条设计约束（别再破坏）：
 
 1. **抓帧入口**：`frame` 读共享帧，不经过屏幕、不经过窗口；最小化时画面上连标题栏都有（比 PiP 窗口 DC 更完整）。
 2. **注入入口**：`click/move/type/key` 全走 `PostMessage`/`SendMessage` 到目标窗口与控件，窗口最小化不影响命中链。
-3 . **没有"必须抬窗"的路径**：`shot` 在最小化时直接拒绝；`AGENTDESK_SHOT_TOP=1` 只用于人工排查，默认关闭。
+3. **没有"必须抬窗"的路径**：`shot` 在最小化时直接拒绝；`AGENTDESK_SHOT_TOP=1` 只用于人工排查，默认关闭；
+   验收脚本与自动化流程里**禁止** `SW_RESTORE`/`SW_SHOW`/`SetForegroundWindow`（那就是抢前台）。
 
 
 自检：`--ctltest` 让程序自己跑一遍 `tabs → use 0 → state → type → read → click → key enter → type Z → read`，
