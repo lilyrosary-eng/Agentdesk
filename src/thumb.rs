@@ -207,8 +207,15 @@ pub fn shot_printwindow(tag: &str) -> Option<std::path::PathBuf> {
     let mem = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
     let bmp = unsafe { CreateCompatibleBitmap(mem, cw, ch) };
     let old = unsafe { SelectObject(mem, bmp as HANDLE) };
-    // PW_RENDERFULLCONTENT = 0x00000002：让窗口按完整内容（含 DWM 重定向表面）重绘
-    let ok = unsafe { PrintWindow(hwnd, mem, 0x0000_0002) };
+    // 先用 flag=0：它会走 WM_PRINT / WM_PRINTCLIENT，落到本窗口自己的绘制代码上
+    // （我们实现了 WM_PRINTCLIENT），所以自绘的画面能原样拿到。
+    // PW_RENDERFULLCONTENT(0x2) 走的是 DWM 重定向表面，对"GDI 自绘"反而可能拿不到，
+    // 只在前者失败时兜底。
+    let mut ok = unsafe { PrintWindow(hwnd, mem, 0) };
+    if ok == 0 {
+        log("[shotpw] flag=0 失败，改用 PW_RENDERFULLCONTENT 兜底");
+        ok = unsafe { PrintWindow(hwnd, mem, 0x0000_0002) };
+    }
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = cw;
@@ -239,7 +246,48 @@ pub fn shot_printwindow(tag: &str) -> Option<std::path::PathBuf> {
         ratio * 100.0
     ));
     if ratio < 0.02 {
-        log("[shotpw] 基本全黑 → 这条通道抓不到缩略图（合成层内容）。改用 ctl `shot`（屏幕法）");
+        // 兜底：直接读窗口自己的 DC（GDI 表面，包含本进程自绘的全部内容）。
+        // 这条路不看屏幕、不看遮挡、也不需要 PrintWindow 配合 —— 是本程序自己的画面。
+        log("[shotpw] PrintWindow 拿不到内容 → 改读窗口 DC（GetDC + BitBlt）");
+        let wdc = unsafe { GetDC(hwnd) };
+        if !wdc.is_null() {
+            let mem2 = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+            let bmp2 = unsafe { CreateCompatibleBitmap(mem2, cw, ch) };
+            let old2 = unsafe { SelectObject(mem2, bmp2 as HANDLE) };
+            let b = unsafe { BitBlt(mem2, 0, 0, cw, ch, wdc, 0, 0, SRCCOPY) };
+            unsafe { ReleaseDC(hwnd, wdc) };
+            let lines2 = unsafe {
+                GetDIBits(mem2, bmp2, 0, ch as u32, buf.as_mut_ptr() as *mut _, &mut bmi, 0)
+            };
+            unsafe {
+                SelectObject(mem2, old2);
+                DeleteObject(bmp2 as HGDIOBJ);
+                DeleteDC(mem2);
+            }
+            let mut nb = 0u32;
+            for i in 0..(cw * ch) as usize {
+                let o = i * 4;
+                if buf[o] as u32 + buf[o + 1] as u32 + buf[o + 2] as u32 > 12 {
+                    nb += 1;
+                }
+            }
+            let r2 = nb as f64 / total;
+            log(&format!(
+                "[shotpw] 窗口DC BitBlt={b} lines={lines2} 非黑占比={:.1}%",
+                r2 * 100.0
+            ));
+            if r2 >= 0.02 {
+                let path = dir().join(format!("shotpw_{tag}.bmp"));
+                match save_bmp(&path, cw, ch, &buf) {
+                    Ok(_) => {
+                        log(&format!("[shotpw] 已存 {} ({cw}x{ch}, 窗口DC)", path.display()));
+                        return Some(path);
+                    }
+                    Err(e) => log(&format!("[shotpw] 存图失败 {e}")),
+                }
+            }
+        }
+        log("[shotpw] 两条通道都没拿到内容（ctl `shot` 屏幕法可作最后兜底）");
         return None;
     }
     let path = dir().join(format!("shotpw_{tag}.bmp"));

@@ -9,6 +9,9 @@
 //! 快捷键：F1..F6 切任务 / Ctrl+N 新任务 / F8 重新聚焦目标 / F9 存帧 / Alt+F4 退出。
 
 #![allow(non_snake_case)]
+// 不要控制台窗口：本程序是 GUI 常驻的，弹一个黑框既难看也多余。
+// 日志一律写 `%TEMP%\agentdesk\agentdesk_<pid>.log`（util::log 本来就是可失败写入）。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
 mod conin;
@@ -280,9 +283,11 @@ fn main() {
             i += 1;
             continue;
         } else if a == "--thumb" {
-            // 缩略图后端：画面由 DWM 合成，本进程不做 PrintWindow（CPU 从 ~10% 降到 ~0）
+            // 缩略图后端：画面由 DWM 合成，本进程不做 PrintWindow（CPU 从 ~10% 降到 ~0）。
+            // 代价：DWM 缩略图要求"目的窗口（PiP）可见"才渲染 —— 最小化/被完全遮挡时画面停住。
+            // 所以它现在是**可选的省 CPU 模式**，默认后端换成了 PrintWindow。
             thumb::set_mode(true);
-            util::log("[main] 抓帧后端 = DWM 缩略图（PrintWindow 关闭）");
+            util::log("[main] 抓帧后端 = DWM 缩略图（省 CPU，但要求 PiP 可见才刷新）");
             i += 1;
             continue;
         } else if a == "--thumbtest" {
@@ -329,14 +334,19 @@ fn main() {
         }
         i += 1;
     }
-    // 抓帧后端：默认就用 DWM 缩略图（CPU≈0、画面实时）。PrintWindow 只在挂不上缩略图时兜底，
-    // 或者用 --pw 强制（排查"缩略图不出画"时用）。
+    // 抓帧后端：**默认 PrintWindow 合成**。
+    // 原因：DWM 缩略图要求 PiP 可见才渲染，于是"最小化/被遮挡就看不到虚拟桌面"，
+    // 想要看到就得把 PiP 拉到前台 —— 这正是不能接受的地方。PrintWindow 抓的是目标窗口
+    // 自己的绘制内容，与 PiP 是否可见、是否最小化、主桌面截不截图完全无关。
+    // 要省 CPU 可以显式加 --thumb（画面由 DWM 合成，PiP 可见时几乎是零成本）。
     if pw_force {
         thumb::set_mode(false);
         util::log("[main] 抓帧后端 = PrintWindow（--pw 强制）");
-    } else {
-        thumb::set_mode(true);
-        util::log("[main] 抓帧后端 = DWM 缩略图（默认；--pw 可切回 PrintWindow）");
+    } else if !thumb::mode() {
+        util::log("[main] 抓帧后端 = PrintWindow 合成（默认；与 PiP 可见性无关，最小化也照抓）");
+    }
+    if thumb::mode() {
+        util::log("[main] 提示：--thumb 模式在 PiP 最小化/被完全遮挡时画面会停（DWM 语义），要后台可见请用默认后端");
     }
     util::log(&format!(
         "[main] 目标程序 = {exe} {extra:?} tasks={task_count} selftest={selftest}"
@@ -505,8 +515,39 @@ fn main() {
             SetForegroundWindow(hwnd);
             util::log("[main] --front：窗口已显示并激活");
         } else {
+            // Windows 既定行为：进程**第一次** ShowWindow 会忽略 nCmdShow，改用
+            // STARTUPINFO 里的显示方式。从脚本/启动器拉起时那个值常是 SW_HIDE 或
+            // SW_SHOWMINNOACTIVE，于是窗口一出来就缩在任务栏里（客户区 0x0、画面空），
+            // 看起来就是"必须抢前台才看得到"。
+            // 解法：先用 SW_HIDE 把这一次"浪费掉"，再用 SW_SHOWNOACTIVATE 真正显示 ——
+            // 可见、但不激活，用户的工作窗口不会掉焦点。
+            util::log(&format!(
+                "[probe] 显示前：fg=0x{:x} 本窗口icon={} vis={}",
+                GetForegroundWindow() as usize,
+                IsIconic(hwnd),
+                IsWindowVisible(hwnd)
+            ));
+            ShowWindow(hwnd, SW_HIDE);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            util::log("[main] 窗口已显示（不抢前台；点了才激活，--front 可强制激活）");
+            // 光"不激活"还不够：SW_SHOWNOACTIVATE 仍把窗口放到 Z 序顶部，视觉上就是
+            // "弹到我面前挡着"。真正的后台常驻要连 Z 序也沉底 —— 其他窗口都能盖住它，
+            // 用户不点它就永远看不到，点了才拿到焦点。
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            util::log(&format!(
+                "[probe] 显示后：fg=0x{:x} 本窗口icon={} vis={} 客户区w={}",
+                GetForegroundWindow() as usize,
+                IsIconic(hwnd),
+                IsWindowVisible(hwnd),
+                { let mut r = RECT::default(); GetClientRect(hwnd, &mut r); r.width() }
+            ));
         }
         UpdateWindow(hwnd);
     }
@@ -1572,11 +1613,67 @@ fn selftest_thread() {    use std::thread::sleep;
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // ---- 探针：谁在最小化/显示/激活这个窗口，必须先看清再改（只记日志，不改行为）----
+    match msg {
+        WM_SYSCOMMAND => {
+            if w & 0xFFF0 == 0xF020 {
+                util::log("[probe] 收到系统命令：最小化（SC_MINIMIZE）");
+            }
+        }
+        WM_ACTIVATE => {
+            util::log(&format!(
+                "[probe] WM_ACTIVATE {} fg=0x{:x}",
+                if w == 0 { "取消激活" } else { "被激活" },
+                GetForegroundWindow() as usize
+            ));
+        }
+        WM_SHOWWINDOW => {
+            util::log(&format!(
+                "[probe] WM_SHOWWINDOW show={} reason=0x{l:x}",
+                w
+            ));
+        }
+        WM_WINDOWPOSCHANGED => {
+            let wps = &*(l as *const WINDOWPOS);
+            if wps.flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW) != 0 {
+                util::log(&format!(
+                    "[probe] WM_WINDOWPOSCHANGED flags=0x{:x} ({} {}) pos=({},{}) {}x{}",
+                    wps.flags,
+                    if wps.flags & SWP_SHOWWINDOW != 0 { "SHOW" } else { "-" },
+                    if wps.flags & SWP_HIDEWINDOW != 0 { "HIDE" } else { "-" },
+                    wps.x,
+                    wps.y,
+                    wps.cx,
+                    wps.cy
+                ));
+            }
+        }
+        WM_SIZE => {
+            if w == 1 {
+                util::log("[probe] WM_SIZE=SIZE_MINIMIZED（窗口被最小化）");
+            }
+        }
+        _ => {}
+    }
+
     match msg {
         WM_PAINT => {
             paint(hwnd);
             0
         }
+        WM_PRINT => {
+            // PrintWindow(flag=0) 走这条：wParam 就是要画进去的 HDC。
+            // 必须自己处理 —— DefWindowProc 对 WM_PRINT 只画背景/边框，不调 WM_PRINTCLIENT。
+            paint_into(hwnd, w as HDC);
+            0
+        }
+        WM_PRINTCLIENT => {
+            // 外部要求"把你画到我的 DC 里"：截图工具、Alt-Tab/任务栏预览、PrintWindow 都走这里。
+            // 不实现的话这些地方看到的是一块空白。
+            paint_into(hwnd, w as HDC);
+            0
+        }
+        WM_ERASEBKGND => 1,
         WM_OVERLAY => {
             // 抓帧线程只投消息，真正的 Win32 调用在这里（UI 线程）做
             sync_overlay(hwnd);
@@ -1796,7 +1893,7 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     if cy >= ch_area {
         return None;
     }
-    if thumb::mode() {
+    {
         // 多窗口：先按 dest 找"哪一扇窗被点到"，再在这扇窗自己内部做分数映射。
         // `views` 是 Z 序（最上面的在前），从前往后第一个命中的就是最上面那扇 ——
         // 和真实桌面"点哪儿就点到最上面那层"完全一致。
@@ -1866,28 +1963,6 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
         request_overlay(hwnd);
         return Some((p.x, p.y));
     }
-    // PrintWindow 后端：帧就是可见矩形本身，等比铺在标签栏下面的区域里
-    let Ok(mut s) = sp.lock() else { return None };
-    let scale = (cw as f64 / s.w as f64).min(ch_area as f64 / s.h as f64);
-    if scale <= 0.0 {
-        return None;
-    }
-    let dw = s.w as f64 * scale;
-    let dh = s.h as f64 * scale;
-    let ox = (cw as f64 - dw) / 2.0;
-    let oy = (ch_area as f64 - dh) / 2.0;
-    let iy_client = cy;
-    let ix = (cx as f64 - ox) / scale;
-    let iy = (iy_client as f64 - oy) / scale;
-    if ix < 0.0 || iy < 0.0 || ix >= s.w as f64 || iy >= s.h as f64 {
-        return None;
-    }
-    let dx = s.rect.left + ix as i32;
-    let dy = s.rect.top + iy as i32;
-    s.cursor = POINT { x: dx, y: dy };
-    drop(s);
-    request_overlay(hwnd);
-    Some((dx, dy))
 }
 
 /// 缩略图模式下 GDI 画不到合成层上，所以光标单独开一个分层小窗。
@@ -2299,6 +2374,14 @@ fn update_overlay(pip: HWND, cw: i32, ch: i32) {
     if ov.is_null() {
         return;
     }
+    // PiP 被最小化时，覆盖层是 owned popup —— 不主动隐藏的话，它会被 SWP_SHOWWINDOW
+    // 强行拉起来，变成一个飘在别人窗口上的小光标（用户已经明确否过一次"置顶光标"）。
+    unsafe {
+        if IsIconic(pip) != 0 || IsWindowVisible(pip) == 0 {
+            ShowWindow(ov, SW_HIDE);
+            return;
+        }
+    }
     let dst = match &hitv {
         Some(v) => v.dest,
         None => thumb::dst_rect(cw, ch, w as i32, h as i32),
@@ -2387,6 +2470,17 @@ fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
+        paint_into(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// 真正的绘制体：`WM_PAINT`（自己重画）和 `WM_PRINTCLIENT`（别人让画进它的 DC）共用。
+///
+/// 必须处理 WM_PRINTCLIENT —— 否则 `PrintWindow` 只能拿到背景色（实测一片白），
+/// 于是 Alt-Tab 预览、任务栏预览、外部截图工具看这个窗口全是空白。
+unsafe fn paint_into(hwnd: HWND, hdc: HDC) {
+    {
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.width(), rc.height());
@@ -2417,20 +2511,6 @@ fn paint(hwnd: HWND) {
             DeleteObject(bg as HANDLE);
             // 缩略图是 DWM 合成层，GDI 画不上去 —— 光标用一个独立的置顶分层小窗叠上去
             sync_overlay(hwnd);
-            EndPaint(hwnd, &ps);
-            return;
-        }
-
-        // ---- 画面 ----
-        // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
-        if thumb::mode() {
-            let area = RECT { left: 0, top: 0, right: cw, bottom: ch - tab_h() };
-            let bg = CreateSolidBrush(rgb(24, 24, 28));
-            FillRect(hdc, &area, bg);
-            DeleteObject(bg as HANDLE);
-            // 缩略图是 DWM 合成层，GDI 画不上去 —— 光标用一个独立的置顶分层小窗叠上去
-            sync_overlay(hwnd);
-            EndPaint(hwnd, &ps);
             return;
         }
         if let Some(sp) = frame::active() {
@@ -2494,7 +2574,6 @@ fn paint(hwnd: HWND) {
                 }
             }
         }
-        EndPaint(hwnd, &ps);
     }
 }
 

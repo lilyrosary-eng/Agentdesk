@@ -28,6 +28,29 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --pw                                # 强制回到 PrintWindow 后端（默认已是 DWM 缩略图）
 ```
 
+### 1.1 后台启动：不占前台、不挡视线
+
+默认启动等价于「静默常驻」：窗口**可见但不激活、连 Z 序也压在最底**，其他窗口都能盖住它，
+不点它就永远看不到；抓帧一直在跑（`hide` 之后 `state` 的 `帧=` 仍会增长）。
+
+```powershell
+# 推荐启动方式（启动器侧也别抢前台）
+Start-Process .\target\release\agentdesk.exe -ArgumentList '--tasks','1','--launch','notepad.exe' -WindowStyle Hidden
+```
+
+为什么以前会"一启动就挡在我面前"（已查明的机制，别再踩）：
+
+1. `SW_SHOWNOACTIVATE` 只保证**不激活**，Z 序仍在顶部 —— 视觉上就是弹到前台。
+2. Windows 对进程**第一次** `ShowWindow` 会忽略参数、改用 STARTUPINFO 的显示方式，
+   带 `-WindowStyle Hidden` 拉起时那个值是"隐藏/最小化"，于是窗口缩成客户区 0x0。
+3. 修法：`ShowWindow(SW_HIDE)` 吃掉第一次 → `ShowWindow(SW_SHOWNOACTIVATE)` 真正显示 →
+   `SetWindowPos(HWND_BOTTOM, …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)` 压到 Z 序底部。
+4. 想真看它：`ctl` 的 `show` 命令（恢复 + 置顶 + 激活），`hide` 命令退回后台。
+5. `--front` 是显式要前台的开关，仅调试用。
+
+诊断开关：窗口状态变化会打 `[probe]` 日志（`WM_ACTIVATE`/`WM_SHOWWINDOW`/`WM_WINDOWPOSCHANGED`/
+`WM_SIZE=SIZE_MINIMIZED`/`SC_MINIMIZE`），用来判断"是我抢的还是用户点的"。
+
 界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F7` 在**同一任务内轮换窗口**
 （一个应用常开好几个窗口，不能只认最上层）、`F8` 重新聚焦目标、`F9` 存一帧、`Alt+F4` 退出。
 日志与落帧在 `%TEMP%\agentdesk\`：`agentdesk.log`、`frame_selftest.bmp`、`frame_auto20.bmp`…

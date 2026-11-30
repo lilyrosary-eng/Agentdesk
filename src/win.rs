@@ -55,7 +55,27 @@ pub const WM_SIZE: u32 = 0x0005;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ERASEBKGND: u32 = 0x0014;
+/// 外部要求"把窗口内容画到我的 DC"：PrintWindow 发它，wParam=HDC、lParam=PRF_*
+pub const WM_PRINT: u32 = 0x0317;
+pub const WM_PRINTCLIENT: u32 = 0x0318;
 pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_SHOWWINDOW: u32 = 0x0018;
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+pub const WM_SYSCOMMAND: u32 = 0x0112;
+
+/// WM_WINDOWPOSCHANGED 带的 lParam 结构（只用前 6 个字段）
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WINDOWPOS {
+    pub hwnd: HWND,
+    pub hwnd_insert_after: HWND,
+    pub x: i32,
+    pub y: i32,
+    pub cx: i32,
+    pub cy: i32,
+    pub flags: u32,
+}
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
@@ -101,7 +121,10 @@ pub const LWA_COLORKEY: u32 = 0x1;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
+/// SetWindowPos 的 hWndInsertAfter 特殊值：压到所有窗口下面
+pub const HWND_BOTTOM: HWND = 1 as HWND;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const SWP_HIDEWINDOW: u32 = 0x0080;
 /// 只挪位置/尺寸，不动 z 序（owned 窗口靠这个待在 owner 那一层，不往上爬）
 pub const SWP_NOZORDER: u32 = 0x0004;
 
@@ -149,6 +172,8 @@ pub const KEYEVENTF_SCANCODE: u32 = 0x0008;
 pub const CAPTUREBLT: u32 = 0x4000_0000;
 pub const SRCCOPY: u32 = 0x00CC_0020;
 pub const HALFTONE: i32 = 4;
+/// 逐像素覆盖的伸展模式（不抖动、不插值）—— 窗口画面同尺寸搬运用它
+pub const COLORONCOLOR: i32 = 3;
 pub const DIB_RGB_COLORS: u32 = 0;
 pub const BI_RGB: u32 = 0;
 pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;

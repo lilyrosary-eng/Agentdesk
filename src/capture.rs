@@ -16,6 +16,9 @@ use crate::win::*;
 pub struct DeskPtr(pub HDESK);
 unsafe impl Send for DeskPtr {}
 
+/// 画面空隙的底色（深灰），热重载式微调没必要，先写死
+const COLORREF_BG: u32 = 0x0018_1C1C;
+
 impl DeskPtr {
     // 注意：必须通过方法取值。Rust 2021 的闭包按字段精确捕获，
     // 直接写 `d.0` 会把裸指针捕获进闭包，编译期就报 `*mut c_void cannot be sent`。
@@ -24,9 +27,27 @@ impl DeskPtr {
     }
 }
 
-/// 抓帧宽度上限：超过就等比缩小再取像素（4K 窗口下能省掉大半的内存拷贝）
-const MAX_CAPTURE_W: i32 = 1280;
-/// 一块桌面最多同时挂几张缩略图（再多就看不清了，也没必要）
+/// 抓帧宽度上限：超过就等比缩小再取像素（4K 窗口下能省掉大半的内存拷贝）。
+/// 1280 在 4K/250% 屏上太糊（并集常有 2854 宽），1920 是清晰度与拷贝量的折中；
+/// AGENTDESK_CAP_W 可现场调。
+const MAX_CAPTURE_W_DEFAULT: i32 = 1920;
+/// 抓帧宽度上限（`AGENTDESK_CAP_W` 覆盖，8..4096）
+fn max_capture_w() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("AGENTDESK_CAP_W").ok().and_then(|s| s.parse::<i32>().ok()) {
+        Some(n) if (320..=4096).contains(&n) => {
+            log(&format!("[capture] AGENTDESK_CAP_W={n}（覆盖默认 {MAX_CAPTURE_W_DEFAULT}）"));
+            n
+        }
+        Some(n) => {
+            log(&format!("[capture] AGENTDESK_CAP_W={n} 越界（320..4096），用默认"));
+            MAX_CAPTURE_W_DEFAULT
+        }
+        None => MAX_CAPTURE_W_DEFAULT,
+    })
+}
+
+/// 一块桌面最多同时参与合成/挂缩略图的窗口数（再多就看不清，也没必要）
 const MAX_VIEWS: usize = 8;
 
 /// 有人操作的时间窗（毫秒时间戳）：窗口内用快帧率，空闲时降到慢帧率。
@@ -114,6 +135,11 @@ fn capture_loop(
         let mut bmp: HBITMAP = std::ptr::null_mut();
         let mut sdc: HDC = std::ptr::null_mut();
         let mut sbmp: HBITMAP = std::ptr::null_mut();
+        // PrintWindow 多窗口合成：一张活页（并集尺寸）+ 一张单窗口临时位图
+        let mut pdc: HDC = std::ptr::null_mut();
+        let mut pbmp: HBITMAP = std::ptr::null_mut();
+        let mut pw_w = 0i32;
+        let mut pw_h = 0i32;
         let mut scaled_w = 0i32;
         let mut scaled_h = 0i32;
         let mut cur_w = 0i32;
@@ -154,7 +180,7 @@ fn capture_loop(
                 slot
             };
 
-            let Some((hwnd, rc)) = slot else {
+            let Some((hwnd, _rc)) = slot else {
                 empty_streak += 1;
                 if empty_streak % 20 == 1 {
                     log(&format!("[capture] 目标桌面暂无可见窗口（第 {empty_streak} 次）"));
@@ -198,7 +224,7 @@ fn capture_loop(
                     None => continue,
                 };
                 let mut cr = RECT::default();
-                unsafe { GetClientRect(pip, &mut cr) };
+                GetClientRect(pip, &mut cr);
                 let (scale, _ox, _oy, dests) =
                     crate::thumb::layout_views(&items, union, cr.width(), cr.height());
                 sync_thumbs(&mut thumbs, pip, &items, &dests, task_id, scale);
@@ -237,12 +263,48 @@ fn capture_loop(
                 continue;
             }
 
-            let w = rc.width().clamp(1, 4096);
-            let h = rc.height().clamp(1, 4096);
-            // 抓帧后再缩一档（窗口比 cap_w 宽就缩到 cap_w）。
+            // ---- PrintWindow 模式：把多个窗口自己合成到一张画布 ----
+            // 这是"不抢前台、最小化也照样看得到"的关键：画面来自本进程内存位图，
+            // 与 PiP 是否可见/最小化/被遮挡完全无关。DWM 缩略图必须"目的窗口可见"才渲染，
+            // 所以缩略图模式天生做不到这一点（它只在 PiP 露出来的时候才刷新）。
+            let wins = crate::desktop::window_list(desk);
+            let mut items: Vec<(usize, RECT, POINT)> = Vec::new();
+            for (h, _t, _r) in wins.iter().take(MAX_VIEWS) {
+                let vr = crate::thumb::visible_rect(*h as HWND);
+                if vr.width() >= 120 && vr.height() >= 80 {
+                    let mut gr = RECT::default();
+                    if GetWindowRect(*h as HWND, &mut gr) == 0 {
+                        gr = vr;
+                    }
+                    let off = POINT {
+                        x: vr.left - gr.left,
+                        y: vr.top - gr.top,
+                    };
+                    items.push((*h, vr, off));
+                }
+            }
+            // 兜底：枚举结果为空但当前目标还在，就用它自己，别让画面直接黑
+            if items.is_empty() {
+                let vr = crate::thumb::visible_rect(hwnd);
+                if vr.width() >= 8 && vr.height() >= 8 {
+                    items.push((hwnd as usize, vr, POINT { x: 0, y: 0 }));
+                }
+            }
+            let union = match crate::thumb::union_of(&items.iter().map(|(_, r, _)| *r).collect::<Vec<_>>()) {
+                Some(u) => u,
+                None => {
+                    empty_streak += 1;
+                    Sleep(50);
+                    continue;
+                }
+            };
+
+            let w = union.width().clamp(1, 4096);
+            let h = union.height().clamp(1, 4096);
+            // 抓帧后再缩一档（并集比 cap_w 宽就缩到 cap_w）。
             // PrintWindow 必须按原尺寸画，但 GetDIBits 的内存拷贝和后续绘制都按缩小后的尺寸走，
             // 4K 屏上这一项能省掉大半的拷贝量。
-            let cap_w = MAX_CAPTURE_W.min(w).max(1);
+            let cap_w = max_capture_w().min(w).max(1);
             let tw = cap_w;
             let th = ((h as i64 * cap_w as i64) / w as i64).clamp(1, 4096) as i32;
             let need_scale = tw != w || th != h;
@@ -259,7 +321,7 @@ fn capture_loop(
                 SelectObject(memdc, bmp as HANDLE);
                 cur_w = w;
                 cur_h = h;
-                log(&format!("[capture] 重建帧缓冲 {w}x{h}"));
+                log(&format!("[capture] 重建合成画布 {w}x{h}"));
             }
             if need_scale && (tw != scaled_w || th != scaled_h) {
                 if !sbmp.is_null() {
@@ -273,43 +335,83 @@ fn capture_loop(
                 SelectObject(sdc, sbmp as HANDLE);
                 scaled_w = tw;
                 scaled_h = th;
-                log(&format!("[capture] 抓帧尺寸 {w}x{h} → 缩到 {tw}x{th}"));
+                log(&format!("[capture] 合成画布 {w}x{h} → 缩到 {tw}x{th}"));
             }
             buf.resize((tw * th * 4) as usize, 0);
 
-            // PW_RENDERFULLCONTENT 会走 DWM 重定向表面，抓到得全但贵；
-            // 普通 PrintWindow 走 WM_PRINT，便宜但部分程序画不全。
-            // AGENTDESK_PW_FULL=0 可以先试便宜的那条（失败再退回 FULL）。
-            let mut ok = if pw_full {
-                PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)
-            } else {
-                PrintWindow(hwnd, memdc, 0)
-            };
-            if ok == 0 {
-                let e = GetLastError();
-                log(&format!(
-                    "[capture] PrintWindow({}) 失败 err={e}，换另一种模式",
-                    if pw_full { "FULL" } else { "普通" }
-                ));
-                ok = if pw_full {
-                    PrintWindow(hwnd, memdc, 0)
-                } else {
-                    PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)
-                };
+            // 画布先铺底色：窗口之间的空隙不能留上一帧残影
+            {
+                let bg = CreateSolidBrush(COLORREF_BG);
+                let full = RECT { left: 0, top: 0, right: w, bottom: h };
+                FillRect(memdc, &full, bg);
+                DeleteObject(bg as HANDLE);
             }
-            if ok == 0 {
-                fail_streak += 1;
-                if fail_streak % 20 == 1 {
-                    log(&format!(
-                        "[capture] PrintWindow 连续失败 {fail_streak} 次 err={}（窗口可能不支持 WM_PRINT）",
-                        GetLastError()
-                    ));
-                }
-            } else {
-                fail_streak = 0;
+            if pdc.is_null() {
+                pdc = CreateCompatibleDC(screen);
             }
 
-            // 缩小：整窗 → 小 DC
+            // 逐窗口抓 → 贴到画布上它自己的位置（位置差 = 可见矩形相对并集）
+            let mut any_ok = false;
+            for (wh, vr, off) in items.iter() {
+                let gw = (vr.width() + off.x * 2).clamp(1, 4096);
+                let gh = (vr.height() + off.y * 2).clamp(1, 4096);
+                if gw > pw_w || gh > pw_h {
+                    let nw = pw_w.max(gw);
+                    let nh = pw_h.max(gh);
+                    if !pbmp.is_null() {
+                        DeleteObject(pbmp as HANDLE);
+                    }
+                    pbmp = CreateCompatibleBitmap(screen, nw, nh);
+                    SelectObject(pdc, pbmp as HANDLE);
+                    pw_w = nw;
+                    pw_h = nh;
+                    log(&format!("[capture] 重建单窗位图 {nw}x{nh}"));
+                }
+                // PW_RENDERFULLCONTENT 会走 DWM 重定向表面，抓到得全但贵；
+                // 普通 PrintWindow 走 WM_PRINT，便宜但部分程序画不全。
+                // AGENTDESK_PW_FULL=0 可以先试便宜的那条（失败再退回 FULL）。
+                let mut ok = if pw_full {
+                    PrintWindow(*wh as HWND, pdc, PW_RENDERFULLCONTENT)
+                } else {
+                    PrintWindow(*wh as HWND, pdc, 0)
+                };
+                if ok == 0 {
+                    ok = if pw_full {
+                        PrintWindow(*wh as HWND, pdc, 0)
+                    } else {
+                        PrintWindow(*wh as HWND, pdc, PW_RENDERFULLCONTENT)
+                    };
+                }
+                if ok == 0 {
+                    fail_streak += 1;
+                    if fail_streak % 20 == 1 {
+                        log(&format!(
+                            "[capture] PrintWindow(0x{wh:x}) 连续失败 {fail_streak} 次 err={}（可能不支持 WM_PRINT）",
+                            GetLastError()
+                        ));
+                    }
+                    continue;
+                }
+                fail_streak = 0;
+                any_ok = true;
+                SetStretchBltMode(memdc, COLORONCOLOR);
+                SetStretchBltMode(pdc, COLORONCOLOR);
+                // 源取"可见矩形在整窗里的偏移"，避免 Win10 起那圈不可见缩放边框被画进画面
+                StretchBlt(
+                    memdc,
+                    vr.left - union.left,
+                    vr.top - union.top,
+                    vr.width(),
+                    vr.height(),
+                    pdc,
+                    off.x,
+                    off.y,
+                    vr.width(),
+                    vr.height(),
+                    SRCCOPY,
+                );
+            }
+
             let (src_dc, src_bmp) = if need_scale {
                 SetStretchBltMode(sdc, HALFTONE);
                 SetBrushOrgEx(sdc, 0, 0, std::ptr::null_mut());
@@ -345,15 +447,33 @@ fn capture_loop(
             }
 
             let title = crate::desktop::window_title(hwnd);
+            // 点击/光标映射要用"每扇窗在客户区里的位置"，和缩略图模式同一套算法，
+            // 否则换后端以后点哪儿都偏
+            let mut cr = RECT::default();
+            GetClientRect(pip, &mut cr);
+            let vr_items: Vec<(usize, RECT)> = items.iter().map(|(h, r, _)| (*h, *r)).collect();
+            let (scale, _ox, _oy, dests) =
+                crate::thumb::layout_views(&vr_items, union, cr.width(), cr.height());
+            let views: Vec<crate::frame::View> = vr_items
+                .iter()
+                .zip(dests.iter())
+                .map(|((h, r), d)| crate::frame::View {
+                    hwnd: *h,
+                    rect: *r,
+                    dest: *d,
+                })
+                .collect();
+            let _ = scale;
             {
                 let mut s = shared.lock().unwrap();
                 s.w = tw as u32;
                 s.h = th as u32;
-                s.rect = rc;
+                s.rect = union;
                 s.hwnd = hwnd as usize;
                 s.title = title.clone();
                 s.seq += 1;
-                s.last_ok = ok != 0;
+                s.last_ok = any_ok;
+                s.views = views;
                 s.data.clear();
                 s.data.extend_from_slice(&buf);
             }

@@ -212,6 +212,42 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             Some(s) => (format!("ok {s}"), false),
             None => ("err 没有活动任务".into(), false),
         },
+        // 窗口默认沉在 Z 序底部（启动零打扰），用户/Agent 要真看它时才主动叫出来。
+        // 这两条命令就是"叫出来"的唯一入口 —— 不做，用户就只能自己去 Alt-Tab 里找。
+        "show" => {
+            let pip = pip_hwnd();
+            if pip.is_null() {
+                ("err 没有窗口".into(), false)
+            } else {
+                unsafe {
+                    if IsIconic(pip) != 0 {
+                        ShowWindow(pip, 9); // SW_RESTORE
+                    } else {
+                        ShowWindow(pip, 5); // SW_SHOW
+                    }
+                    SetWindowPos(
+                        pip,
+                        0 as HWND, // HWND_TOP
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    SetForegroundWindow(pip);
+                }
+                ("ok show（窗口已叫到前面）".into(), false)
+            }
+        }
+        "hide" => {
+            let pip = pip_hwnd();
+            if pip.is_null() {
+                ("err 没有窗口".into(), false)
+            } else {
+                unsafe { ShowWindow(pip, 0) }; // SW_HIDE
+                ("ok hide（窗口退回后台，抓帧不受影响）".into(), false)
+            }
+        }
         "help" => (HELP.into(), false),
         "quit" => ("ok bye".into(), true),
         _ => (format!("err 未知命令 {head}（help 看列表）"), false),
@@ -413,7 +449,7 @@ fn state() -> Option<String> {
         let t = a.tasks.get(a.active)?;
         let s = t.shared.lock().ok()?;
         Some(format!(
-            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} title=\"{}\"",
+            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} 视图={} title=\"{}\"",
             a.active,
             s.hwnd,
             s.w,
@@ -421,6 +457,8 @@ fn state() -> Option<String> {
             s.cursor.x,
             s.cursor.y,
             if crate::thumb::mode() { "dwm-thumbnail" } else { "printwindow" },
+            s.seq,
+            s.views.len(),
             s.title
         ))
     })
