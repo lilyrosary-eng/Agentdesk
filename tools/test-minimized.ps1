@@ -52,7 +52,15 @@ function Send-Ctl([int]$port, [string]$cmd) {
     $s = $c.GetStream(); $s.ReadTimeout = 12000
     $w = New-Object System.IO.StreamWriter($s); $w.NewLine = "`n"; $w.WriteLine($cmd); $w.Flush()
     $r = New-Object System.IO.StreamReader($s); $o = ''
-    try { while ($true) { $l = $r.ReadLine(); if ($null -eq $l) { break }; $o += ($l + "`n") } } catch {}
+    # 协议结束符是"单独一行 ."，读到就收 —— 不靠读超时收尾（否则每条命令白等几十秒）
+    try {
+        while ($true) {
+            $l = $r.ReadLine()
+            if ($null -eq $l) { break }
+            if ($l.Trim() -eq '.') { break }
+            $o += ($l + "`n")
+        }
+    } catch {}
     $c.Close(); $o.Trim()
 }
 
@@ -129,7 +137,13 @@ $s1 = [int][regex]::Match($f1, '帧=(\d+)').Groups[1].Value
 Start-Sleep -Seconds 4
 $f2 = Send-Ctl $a.Port 'state'
 $s2 = [int][regex]::Match($f2, '帧=(\d+)').Groups[1].Value
-Check '最小化下持续抓帧（4 秒窗口）' ($s2 -gt $s1) "帧 $s1 → $s2"
+# 设计：最小化 + 没人操作 = 完全不抓帧（这是"挂后台几乎不耗 CPU"的来源）
+Check '最小化静置时停抓（省 CPU）' ($s2 -eq $s1) "帧 $s1 → $s2（不增长=符合设计）"
+# 但"要看"必须立刻给：frame 请求应当唤醒抓帧线程并返回新帧
+$tFrame = Measure-Command { $rOnDemand = Send-Ctl $a.Port 'frame v2_ondemand' }
+$s3 = [int][regex]::Match($rOnDemand, 'seq=(\d+)').Groups[1].Value
+Check '最小化下请求即得新帧' (($s3 -gt $s2) -and ($tFrame.TotalMilliseconds -lt 1500)) "seq $s2 → $s3，耗时 $([math]::Round($tFrame.TotalMilliseconds)) ms"
+Check '协议往返是毫秒级（不再吃 3s 超时）' ((Measure-Command { Send-Ctl $a.Port 'state' }).TotalMilliseconds -lt 400) "state 往返 $([math]::Round((Measure-Command { Send-Ctl $a.Port 'state' }).TotalMilliseconds)) ms"
 
 $pa = Frame-Pixels $a.Port 'v2_before'
 Check 'frame 落盘（默认后端）' (($null -ne $pa) -and (Test-Path $pa.Path) -and ((Get-Item $pa.Path).Length -gt 100000)) "$($pa.Path)"

@@ -120,8 +120,10 @@ fn handle(stream: TcpStream) {
         }
         let (reply, quit) = dispatch(cmd);
         log(&format!("[ctl] 执行 '{cmd}' → {} / {} 行", &reply.lines().next().unwrap_or(""), reply.lines().count()));
-        let w1 = out.write_all(reply.as_bytes());
-        let w2 = out.write_all(b".\n");
+        // reply 末尾没有换行，若直接拼 ".\n" 会变成 "ok xxx.\n" —— 结束符和正文粘成一行，
+        // 客户端永远等不到单独的 "."，每次命令都要拖到读超时（实测 3s/条）。
+        let w1 = out.write_all(reply.trim_end().as_bytes());
+        let w2 = out.write_all(b"\n.\n");
         if let (Ok(()), Ok(())) = (&w1, &w2) {
             let _ = out.flush();
         } else {
@@ -201,6 +203,20 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
         // Agent 侧只该用这条；shot 是屏幕法（读屏幕像素），只用于人工排查遮挡。
         "frame" => {
             let tag = if rest.is_empty() { "frame" } else { rest };
+            // 窗口最小化 + 没人操作时，抓帧线程是整体休眠的（省 CPU）。这里先叫它抓一帧，
+            // 最多等 1.2s；等不到就复用上一帧并明确标注，绝不让调用方拿到"过期的还说是新的"。
+            let seq_before = active_seq();
+            crate::capture::demand();
+            let t0 = std::time::Instant::now();
+            let mut seq_now = seq_before;
+            while t0.elapsed().as_millis() < 1200 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                seq_now = active_seq();
+                if seq_now > seq_before {
+                    break;
+                }
+            }
+            let fresh = seq_now > seq_before;
             let got = with_app(|a| {
                 let t = a.tasks.get(a.active)?;
                 let s = t.shared.lock().ok()?;
@@ -214,7 +230,11 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             // with_app 自己返回 Option，闭包再返回 Option → 双层，flatten 掉
             match got.flatten() {
                 Some((p, seq, w, h)) => (
-                    format!("ok frame {} ({w}x{h} seq={seq})", p.display()),
+                    format!(
+                        "ok frame {} ({w}x{h} seq={seq}{})",
+                        p.display(),
+                        if fresh { "" } else { " 复用上一帧(未等到新帧)" }
+                    ),
                     false,
                 ),
                 None => ("err frame 取不到（没有活动任务，或还没出第一帧）".into(), false),
@@ -414,6 +434,18 @@ fn key_vk(name: &str) -> Option<u16> {
         "del" | "delete" => VK_DELETE as u16,
         _ => return None,
     })
+}
+
+/// 活动任务的帧序号（0 = 没有活动任务/锁不到）
+fn active_seq() -> u64 {
+    with_app(|a| {
+        a.tasks
+            .get(a.active)
+            .and_then(|t| t.shared.lock().ok())
+            .map(|s| s.seq)
+    })
+    .flatten()
+    .unwrap_or(0)
 }
 
 fn tabs() -> String {

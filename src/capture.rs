@@ -58,6 +58,16 @@ static WAKE_UNTIL: AtomicU64 = AtomicU64::new(0);
 pub fn poke() {
     let now = unsafe { GetTickCount64() };
     WAKE_UNTIL.store(now.saturating_add(1500), Ordering::Relaxed);
+    // 顺便标一次"要一帧"：即使窗口最小化、抓帧已休眠，也能立刻给出一帧新画面
+    DEMAND.store(true, Ordering::Relaxed);
+}
+
+/// "有人要看帧了"：窗口最小化 + 没人操作时抓帧线程会整体休眠，这个标志把它叫醒一轮。
+/// 只有 ctl `frame` / 输入 / 自截图会置它，避免"挂着也一直烧 CPU"。
+static DEMAND: AtomicBool = AtomicBool::new(true);
+
+pub fn demand() {
+    DEMAND.store(true, Ordering::Relaxed);
 }
 
 /// 每个任务一条抓帧线程：只有 `active` 为真时才抓，非活动任务几乎不耗 CPU。
@@ -117,6 +127,11 @@ fn capture_loop(
         .and_then(|v| v.parse().ok())
         .unwrap_or(400);
     log(&format!("[capture#{task_id}] 启动，忙 {frame_ms}ms / 闲 {idle_ms}ms"));
+    // 最小化 + 无人看时的休眠间隔：默认 1.5s 叫醒一次看有没有需求（成本≈0）
+    let off_ms: u32 = std::env::var("AGENTDESK_OFF_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1500);
     let pw_full = std::env::var("AGENTDESK_PW_FULL").ok().as_deref() != Some("0");
     log(&format!(
         "[capture#{task_id}] PrintWindow 模式 = {}",
@@ -163,6 +178,34 @@ fn capture_loop(
                 }
                 Sleep(120);
                 continue;
+            }
+
+            // ---- 按需抓帧（极致省电）：窗口最小化 + 没人操作 + 没人要看帧 → 整轮跳过 ----
+            // 之前这里一直按 idle_ms 硬抓，挂后台也有 ~7fps，单核吃掉 20%+。
+            // 现在只有三种情况会抓：有人操作（WAKE_UNTIL 内）、窗口可见（用户在看）、
+            // 或者外部显式要帧（ctl frame / 自截图 / F9）。其余时间 CPU 趋近 0。
+            let now = GetTickCount64();
+            let hot = now < WAKE_UNTIL.load(Ordering::Relaxed);
+            let visible = IsIconic(pip) == 0;
+            let wanted = DEMAND.swap(false, Ordering::Relaxed);
+            if !hot && !visible && !wanted {
+                // 不能用一次 Sleep(off_ms)：那样"外部突然要一帧"要等到整段睡完（实测 1.2s+）。
+                // 改成 50ms 粒度的小睡，随时检查需求，醒了立刻上去抓 —— 空闲仍几乎不耗 CPU。
+                let mut slept = 0u32;
+                while slept < off_ms {
+                    Sleep(50);
+                    slept += 50;
+                    if DEMAND.load(Ordering::Relaxed)
+                        || WAKE_UNTIL.load(Ordering::Relaxed) > GetTickCount64()
+                        || IsIconic(pip) == 0
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if wanted {
+                log(&format!("[capture#{task_id}] 按需抓帧（外部请求了一帧）"));
             }
             let mut slot: Option<(HWND, RECT)> = None;
             EnumDesktopWindows(desk, Some(enum_cb), &mut slot as *mut _ as LPARAM);
