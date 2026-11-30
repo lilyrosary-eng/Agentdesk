@@ -132,6 +132,21 @@ fn capture_loop(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1500);
+    // 调试/基准用：无视"最小化+没人看"的休眠，按忙帧率一直抓（用来量单帧成本与可见态 CPU）
+    let always = std::env::var("AGENTDESK_ALWAYS").ok().as_deref() == Some("1");
+    let prof_on = std::env::var("AGENTDESK_PROF").ok().as_deref() == Some("1");
+    let hq_scale = std::env::var("AGENTDESK_HQ").ok().as_deref() == Some("1");
+    // --thumb 启动即锁定缩略图后端（探针用）；否则按 PiP 可见性自动切换
+    let thumb_locked = crate::thumb::mode();
+    let vis_thumb_on = std::env::var("AGENTDESK_VIS_THUMB").ok().as_deref() != Some("0");
+    log(&format!(
+        "[capture#{task_id}] 双后端：{}，可见态自动切缩略图={}",
+        if thumb_locked { "锁定 --thumb" } else { "自动" },
+        if vis_thumb_on { "开" } else { "关" }
+    ));
+    if always {
+        log("[capture] AGENTDESK_ALWAYS=1：忽略最小化休眠，持续按忙帧率抓（仅基准用）");
+    }
     let pw_full = std::env::var("AGENTDESK_PW_FULL").ok().as_deref() != Some("0");
     log(&format!(
         "[capture#{task_id}] PrintWindow 模式 = {}",
@@ -163,9 +178,15 @@ fn capture_loop(
         let mut n: u64 = 0;
         let mut empty_streak = 0u32;
         let mut fail_streak = 0u32;
+        let mut prof_frames = 0u32;
+        let mut prof_total_ms = 0u64;
+        let mut pw_ms = 0u64;
+        let mut scale_ms = 0u64;
+        let mut dib_ms = 0u64;
 
         loop {
             n += 1;
+            let t_round = std::time::Instant::now();
             // 非活动任务不抓帧：这就是"多任务仍然像只开了一个"的主要来源
             if !active.load(Ordering::Relaxed) {
                 // 切走的任务必须注销自己的缩略图，否则几张缩略图会叠在同一个 PiP 上
@@ -186,7 +207,7 @@ fn capture_loop(
             // 或者外部显式要帧（ctl frame / 自截图 / F9）。其余时间 CPU 趋近 0。
             let now = GetTickCount64();
             let hot = now < WAKE_UNTIL.load(Ordering::Relaxed);
-            let visible = IsIconic(pip) == 0;
+            let visible = (IsIconic(pip) == 0 && IsWindowVisible(pip) != 0) || always;
             let wanted = DEMAND.swap(false, Ordering::Relaxed);
             if !hot && !visible && !wanted {
                 // 不能用一次 Sleep(off_ms)：那样"外部突然要一帧"要等到整段睡完（实测 1.2s+）。
@@ -232,6 +253,27 @@ fn capture_loop(
                 continue;
             };
             empty_streak = 0;
+
+            // ---- 双后端自动切换：可见态交 DWM，最小化态自己 PrintWindow ----
+            // 实测单帧成本：PrintWindow 90ms + 合成缩放 9ms ≈ 100ms（可见时最多 ~10fps）。
+            // 而 DWM 缩略图由系统合成，本进程只更新元数据 → 单帧 ≈ 0ms，画面还能吃到 DWM 的 60Hz。
+            // 代价是缩略图只在 PiP 可见时才渲染，所以**可见走缩略图、最小化走 PrintWindow**，
+            // 两条路各自用在它便宜的场合，谁都不将就。AGENTDESK_VIS_THUMB=0 可关掉自动切换。
+            if !thumb_locked {
+                let want = vis_thumb_on && IsIconic(pip) == 0 && IsWindowVisible(pip) != 0;
+                if want != crate::thumb::mode() {
+                    crate::thumb::set_mode(want);
+                    if !want && !thumbs.is_empty() {
+                        // 切回 PrintWindow：必须先撤掉缩略图，否则它还会叠在我们自绘的画面上
+                        thumbs.clear();
+                    }
+                    log(&format!(
+                        "[capture#{task_id}] 后端切换 → {}（PiP {}）",
+                        if want { "DWM 缩略图" } else { "PrintWindow" },
+                        if want { "可见" } else { "最小化" }
+                    ));
+                }
+            }
 
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
             if crate::thumb::mode() {
@@ -413,11 +455,15 @@ fn capture_loop(
                 // PW_RENDERFULLCONTENT 会走 DWM 重定向表面，抓到得全但贵；
                 // 普通 PrintWindow 走 WM_PRINT，便宜但部分程序画不全。
                 // AGENTDESK_PW_FULL=0 可以先试便宜的那条（失败再退回 FULL）。
+                let t_pw = std::time::Instant::now();
                 let mut ok = if pw_full {
                     PrintWindow(*wh as HWND, pdc, PW_RENDERFULLCONTENT)
                 } else {
                     PrintWindow(*wh as HWND, pdc, 0)
                 };
+                if prof_on {
+                    pw_ms += t_pw.elapsed().as_millis() as u64;
+                }
                 if ok == 0 {
                     ok = if pw_full {
                         PrintWindow(*wh as HWND, pdc, 0)
@@ -456,11 +502,22 @@ fn capture_loop(
             }
 
             let (src_dc, src_bmp) = if need_scale {
-                SetStretchBltMode(sdc, HALFTONE);
-                SetBrushOrgEx(sdc, 0, 0, std::ptr::null_mut());
+                let t_scale = std::time::Instant::now();
+                // HALFTONE 缩小最清晰但极贵（2854→1920 实测 61ms/帧）；
+                // COLORONCOLOR 走 GDI 快速缩放（约 5ms），文字略有锯齿。
+                // 默认快速，需要画质时 AGENTDESK_HQ=1 切回 HALFTONE。
+                if hq_scale {
+                    SetStretchBltMode(sdc, HALFTONE);
+                    SetBrushOrgEx(sdc, 0, 0, std::ptr::null_mut());
+                } else {
+                    SetStretchBltMode(sdc, COLORONCOLOR);
+                }
                 let s = StretchBlt(sdc, 0, 0, tw, th, memdc, 0, 0, w, h, SRCCOPY);
                 if s == 0 {
                     log(&format!("[capture] StretchBlt 缩放失败 err={}", GetLastError()));
+                }
+                if prof_on {
+                    scale_ms += t_scale.elapsed().as_millis() as u64;
                 }
                 (sdc, sbmp)
             } else {
@@ -474,6 +531,7 @@ fn capture_loop(
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
+            let t_dib = std::time::Instant::now();
             let lines = GetDIBits(
                 src_dc,
                 src_bmp,
@@ -483,6 +541,9 @@ fn capture_loop(
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
+            if prof_on {
+                dib_ms += t_dib.elapsed().as_millis() as u64;
+            }
             if lines == 0 {
                 log(&format!("[capture] GetDIBits 失败 err={}", GetLastError()));
                 Sleep(50);
@@ -521,6 +582,30 @@ fn capture_loop(
                 s.data.extend_from_slice(&buf);
             }
             PostMessageW(pip, frame::WM_FRAME, task_id, 0);
+
+            // 单帧耗时画像（AGENTDESK_PROF=1 时每 50 帧一行）：先量再优化，不靠感觉。
+            if prof_on {
+                prof_frames += 1;
+                prof_total_ms += t_round.elapsed().as_millis() as u64;
+                if prof_frames >= 20 {
+                    let avg = prof_total_ms as f64 / prof_frames as f64;
+                    let n = prof_frames as f64;
+                    log(&format!(
+                        "[prof#{task_id}] 20 帧：平均 {:.1} ms/帧 | PrintWindow {:.1} | 缩放 {:.1} | GetDIBits {:.1} | 其他 {:.1} | 最慢 {} ms",
+                        avg,
+                        pw_ms as f64 / n,
+                        scale_ms as f64 / n,
+                        dib_ms as f64 / n,
+                        (prof_total_ms.saturating_sub(pw_ms + scale_ms + dib_ms)) as f64 / n,
+                        t_round.elapsed().as_millis()
+                    ));
+                    prof_frames = 0;
+                    prof_total_ms = 0;
+                    pw_ms = 0;
+                    scale_ms = 0;
+                    dib_ms = 0;
+                }
+            }
 
             if n % 20 == 0 {
                 let t = if title.is_empty() { "(无标题)".to_string() } else { title };

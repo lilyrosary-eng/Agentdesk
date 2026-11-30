@@ -186,6 +186,42 @@ fn restore_after_shot(pip: HWND, raised: bool) {
     log("[shot] 已取消临时置顶");
 }
 
+/// 缩略图后端下把 PiP 的**画面区**（客户区去掉底部任务栏）从屏幕读成 `frame_<tag>.bmp`。
+/// 为什么必须读屏幕：缩略图是 DWM 合成层内容，GDI 表面里没有，PrintWindow 也不保证带得出来。
+pub fn capture_pip_to(tag: &str) -> Option<std::path::PathBuf> {
+    let hwnd = crate::pip_hwnd();
+    if hwnd.is_null() {
+        log("[frame] 缩略图层取帧：PiP 句柄为空");
+        return None;
+    }
+    let mut cr = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut cr) };
+    let w = cr.width();
+    let h = (cr.height() - crate::tab_h()).max(1);
+    if w <= 0 || h <= 0 {
+        log(&format!("[frame] 缩略图层取帧：画面区异常 {w}x{h}"));
+        return None;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe { ClientToScreen(hwnd, &mut pt) };
+    let (buf, ok) = read_screen(pt.x, pt.y, w, h)?;
+    if !ok {
+        log("[frame] 缩略图层取帧：read_screen 失败");
+        return None;
+    }
+    let path = dir().join(format!("frame_{tag}.bmp"));
+    match save_bmp(&path, w, h, &buf) {
+        Ok(_) => {
+            log(&format!("[frame] 缩略图层取帧 → {} ({w}x{h})", path.display()));
+            Some(path)
+        }
+        Err(e) => {
+            log(&format!("[frame] 缩略图层取帧存盘失败 {e}"));
+            None
+        }
+    }
+}
+
 /// 用 `PrintWindow(PW_RENDERFULLCONTENT)` 抓 PiP 自己 —— 不经屏幕，所以不被任何窗口遮挡。
 ///
 /// 这条通道是给取证兜底的：屏幕 BitBlt 那套（`shot_window`）在有别的窗口压在上面时

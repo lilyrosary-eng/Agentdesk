@@ -203,6 +203,18 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
         // Agent 侧只该用这条；shot 是屏幕法（读屏幕像素），只用于人工排查遮挡。
         "frame" => {
             let tag = if rest.is_empty() { "frame" } else { rest };
+            // 缩略图后端下画面是 DWM 直接画到 PiP 表面的，共享缓冲里没有像素。
+            // 这时从屏幕读 PiP 客户区（CAPTUREBLT 能读到合成层）才是"当前真画面"，
+            // 否则会拿上一帧旧像素冒充新帧 —— 那是验收里最难发现的一类假通过。
+            if crate::thumb::mode() {
+                let pip = pip_hwnd();
+                if !pip.is_null() && unsafe { IsIconic(pip) } == 0 {
+                    if let Some(p) = crate::thumb::capture_pip_to(&format!("{tag}")) {
+                        return (format!("ok frame {} (缩略图层·屏幕读 DWM 合成结果)", p.display()), false);
+                    }
+                    return ("err frame 缩略图层读屏失败（看日志 read_screen）".into(), false);
+                }
+            }
             // 窗口最小化 + 没人操作时，抓帧线程是整体休眠的（省 CPU）。这里先叫它抓一帧，
             // 最多等 1.2s；等不到就复用上一帧并明确标注，绝不让调用方拿到"过期的还说是新的"。
             let seq_before = active_seq();
@@ -277,23 +289,12 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 ("err 没有窗口".into(), false)
             } else {
                 unsafe {
-                    if IsIconic(pip) != 0 {
-                        ShowWindow(pip, 9); // SW_RESTORE
-                    } else {
-                        ShowWindow(pip, 5); // SW_SHOW
-                    }
-                    SetWindowPos(
-                        pip,
-                        0 as HWND, // HWND_TOP
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                    SetForegroundWindow(pip);
+                    // 只"显示"，不抢前台、不置顶：SW_SHOWNOACTIVATE 不会激活窗口，
+                    // 也不碰 Z 序。以前这里用 SW_RESTORE + SetForegroundWindow，
+                    // 会把用户的输入焦点抢走 —— 已经明确禁用。
+                    ShowWindow(pip, 4); // SW_SHOWNOACTIVATE
                 }
-                ("ok show（窗口已叫到前面）".into(), false)
+                ("ok show（已显示，未抢前台/未置顶）".into(), false)
             }
         }
         "hide" => {
@@ -301,8 +302,10 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             if pip.is_null() {
                 ("err 没有窗口".into(), false)
             } else {
-                unsafe { ShowWindow(pip, 0) }; // SW_HIDE
-                ("ok hide（窗口退回后台，抓帧不受影响）".into(), false)
+                // 退回"真最小化"而不是 SW_HIDE：最小化会保留任务栏条目，用户随时点回来；
+        // SW_HIDE 会连条目一起消失，看起来像程序挂了。两者都不抢前台。
+                unsafe { ShowWindow(pip, 7) }; // SW_SHOWMINNOACTIVE
+                ("ok hide（已最小化，任务栏条目保留，未抢前台）".into(), false)
             }
         }
         "help" => (HELP.into(), false),
