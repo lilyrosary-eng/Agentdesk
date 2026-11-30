@@ -1,0 +1,438 @@
+//! Win32 FFI 声明（手写，零依赖）。
+//! 只声明原型用得到的函数，签名一律按 A/W 版本显式写出，避免隐式 A 版调用踩坑。
+
+#![allow(non_snake_case, non_camel_case_types, dead_code, clippy::upper_case_acronyms)]
+
+use std::ffi::c_void;
+
+pub type BOOL = i32;
+pub type BYTE = u8;
+pub type WORD = u16;
+pub type DWORD = u32;
+pub type UINT = u32;
+pub type INT = i32;
+pub type LONG = i32;
+pub type WPARAM = usize;
+pub type LPARAM = isize;
+pub type LRESULT = isize;
+
+pub type HWND = *mut c_void;
+pub type HDESK = *mut c_void;
+pub type HDC = *mut c_void;
+pub type HBITMAP = *mut c_void;
+pub type HBRUSH = *mut c_void;
+pub type HICON = *mut c_void;
+pub type HCURSOR = *mut c_void;
+pub type HINSTANCE = *mut c_void;
+pub type HANDLE = *mut c_void;
+pub type HMENU = *mut c_void;
+pub type ATOM = u16;
+
+// ---- desktop access rights ----
+pub const DESKTOP_READOBJECTS: u32 = 0x0001;
+pub const DESKTOP_CREATEWINDOW: u32 = 0x0002;
+pub const DESKTOP_CREATEMENU: u32 = 0x0004;
+pub const DESKTOP_HOOKCONTROL: u32 = 0x0008;
+pub const DESKTOP_JOURNALRECORD: u32 = 0x0010;
+pub const DESKTOP_JOURNALPLAYBACK: u32 = 0x0020;
+pub const DESKTOP_ENUMERATE: u32 = 0x0040;
+pub const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
+pub const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+
+// ---- window styles ----
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_MINIMIZE: u32 = 0x2000_0000;
+pub const GWL_STYLE: i32 = -16;
+pub const GWLP_USERDATA: i32 = -21;
+
+// ---- window messages ----
+pub const WM_CREATE: u32 = 0x0001;
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_SIZE: u32 = 0x0005;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_CHAR: u32 = 0x0102;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_APP: u32 = 0x8000;
+
+// ---- keys ----
+pub const VK_F8: u32 = 0x77;
+pub const VK_F9: u32 = 0x78;
+pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_CONTROL: u32 = 0x11;
+
+// ---- ShowWindow ----
+pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNORMAL: i32 = 1;
+pub const SW_SHOW: i32 = 5;
+
+// ---- ShowWindow / process ----
+pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+pub const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+
+// ---- input ----
+pub const INPUT_MOUSE: u32 = 0;
+pub const INPUT_KEYBOARD: u32 = 1;
+pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
+pub const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+pub const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+pub const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+pub const KEYEVENTF_SCANCODE: u32 = 0x0008;
+
+// ---- GDI ----
+pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const HALFTONE: i32 = 4;
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const BI_RGB: u32 = 0;
+pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+// ---- system metrics ----
+pub const SM_CXSCREEN: i32 = 0;
+pub const SM_CYSCREEN: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl RECT {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+pub struct STARTUPINFOW {
+    pub cb: u32,
+    pub lpReserved: *mut u16,
+    pub lpDesktop: *mut u16,
+    pub lpTitle: *mut u16,
+    pub dwX: u32,
+    pub dwY: u32,
+    pub dwXSize: u32,
+    pub dwYSize: u32,
+    pub dwXCountChars: u32,
+    pub dwYCountChars: u32,
+    pub dwFillAttribute: u32,
+    pub dwFlags: u32,
+    pub wShowWindow: u16,
+    pub cbReserved2: u16,
+    pub lpReserved2: *mut u8,
+    pub hStdInput: HANDLE,
+    pub hStdOutput: HANDLE,
+    pub hStdError: HANDLE,
+}
+
+impl Default for STARTUPINFOW {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PROCESS_INFORMATION {
+    pub hProcess: HANDLE,
+    pub hThread: HANDLE,
+    pub dwProcessId: u32,
+    pub dwThreadId: u32,
+}
+
+#[repr(C)]
+pub struct WNDCLASSW {
+    pub style: u32,
+    pub lpfnWndProc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: HINSTANCE,
+    pub hIcon: HICON,
+    pub hCursor: HCURSOR,
+    pub hbrBackground: HBRUSH,
+    pub lpszMenuName: *const u16,
+    pub lpszClassName: *const u16,
+}
+
+#[repr(C)]
+pub struct MSG {
+    pub hwnd: HWND,
+    pub message: u32,
+    pub wParam: WPARAM,
+    pub lParam: LPARAM,
+    pub time: u32,
+    pub pt: POINT,
+    pub lPrivate: u32,
+}
+
+#[repr(C)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RGBQUAD {
+    pub rgbBlue: u8,
+    pub rgbGreen: u8,
+    pub rgbRed: u8,
+    pub rgbReserved: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BITMAPINFOHEADER {
+    pub biSize: u32,
+    pub biWidth: i32,
+    pub biHeight: i32,
+    pub biPlanes: u16,
+    pub biBitCount: u16,
+    pub biCompression: u32,
+    pub biSizeImage: u32,
+    pub biXPelsPerMeter: i32,
+    pub biYPelsPerMeter: i32,
+    pub biClrUsed: u32,
+    pub biClrImportant: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BITMAPINFO {
+    pub bmiHeader: BITMAPINFOHEADER,
+    pub bmiColors: [RGBQUAD; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MOUSEINPUT {
+    pub dx: i32,
+    pub dy: i32,
+    pub mouseData: u32,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KEYBDINPUT {
+    pub wVk: u16,
+    pub wScan: u16,
+    pub dwFlags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union INPUT_UNION {
+    pub mi: MOUSEINPUT,
+    pub ki: KEYBDINPUT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct INPUT {
+    pub type_: u32,
+    pub u: INPUT_UNION,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetLastError() -> u32;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn CreateProcessW(
+        lpApplicationName: *const u16,
+        lpCommandLine: *mut u16,
+        lpProcessAttributes: *const c_void,
+        lpThreadAttributes: *const c_void,
+        bInheritHandles: BOOL,
+        dwCreationFlags: u32,
+        lpEnvironment: *const c_void,
+        lpCurrentDirectory: *const u16,
+        lpStartupInfo: *const STARTUPINFOW,
+        lpProcessInformation: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn Sleep(dwMilliseconds: u32);
+    pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn CreateDesktopW(
+        lpszDesktop: *const u16,
+        lpszDevice: *const u16,
+        pDevmode: *const c_void,
+        dwFlags: u32,
+        dwDesiredAccess: u32,
+        lpsa: *const c_void,
+    ) -> HDESK;
+    pub fn OpenDesktopW(
+        lpszDesktop: *const u16,
+        dwFlags: u32,
+        fInherit: BOOL,
+        dwDesiredAccess: u32,
+    ) -> HDESK;
+    pub fn CloseDesktop(hDesktop: HDESK) -> BOOL;
+    pub fn SwitchDesktop(hDesktop: HDESK) -> BOOL;
+    pub fn SetThreadDesktop(hDesktop: HDESK) -> BOOL;
+    pub fn EnumDesktopWindows(
+        hDesktop: HDESK,
+        lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lParam: LPARAM,
+    ) -> BOOL;
+
+    pub fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> ATOM;
+    pub fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        X: i32,
+        Y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: HWND,
+        hMenu: HMENU,
+        hInstance: HINSTANCE,
+        lpParam: *const c_void,
+    ) -> HWND;
+    pub fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    pub fn UpdateWindow(hWnd: HWND) -> BOOL;
+    pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
+    pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
+    pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
+    pub fn PostQuitMessage(nExitCode: i32);
+    pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
+    pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
+    pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
+    pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
+    pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;
+    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
+    pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
+    pub fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
+    pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
+    pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
+    pub fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: BOOL) -> BOOL;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn GetForegroundWindow() -> HWND;
+    pub fn PrintWindow(hWnd: HWND, hdcBlt: HDC, nFlags: u32) -> BOOL;
+    pub fn GetDC(hWnd: HWND) -> HDC;
+    pub fn GetWindowDC(hWnd: HWND) -> HDC;
+    pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+    pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    pub fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
+    pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    pub fn SelectObject(hdc: HDC, h: HANDLE) -> HANDLE;
+    pub fn DeleteDC(hdc: HDC) -> BOOL;
+    pub fn DeleteObject(ho: HANDLE) -> BOOL;
+    pub fn GetDIBits(
+        hdc: HDC,
+        hbm: HBITMAP,
+        start: u32,
+        cLines: u32,
+        lpvBits: *mut c_void,
+        lpbmi: *mut BITMAPINFO,
+        usage: u32,
+    ) -> i32;
+    pub fn StretchDIBits(
+        hdc: HDC,
+        xDest: i32,
+        yDest: i32,
+        wDest: i32,
+        hDest: i32,
+        xSrc: i32,
+        ySrc: i32,
+        wSrc: i32,
+        hSrc: i32,
+        lpBits: *const c_void,
+        lpbmi: *const BITMAPINFO,
+        iUsage: u32,
+        rop: u32,
+    ) -> i32;
+    pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+    pub fn BitBlt(
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdcSrc: HDC,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> BOOL;
+    pub fn CreateSolidBrush(color: u32) -> HBRUSH;
+}
+
+// ---------------- 小工具 ----------------
+
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+pub const IDC_ARROW: usize = 32512;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    // COLORREF: 0x00BBGGRR
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+pub fn get_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}

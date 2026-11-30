@@ -1,0 +1,14 @@
+[package]
+name = "agentdesk"
+version = "0.1.0"
+edition = "2021"
+description = "独立桌面 Agent 原型：CreateDesktop 隐藏桌面 + PiP 小窗实时画面 + 键鼠完全隔离的输入转发"
+
+[dependencies]
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 2
+lto = false
