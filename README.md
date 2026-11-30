@@ -23,6 +23,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
 .\target\release\agentdesk.exe --tasks 2 --thumb --ctltest          # 自检：控制接口全链路（tabs/use/type/read/click/key）
 .\target\release\agentdesk.exe --tasks 2 --cursortest               # 自检：光标跟随延迟（含覆盖层窗口是否真挪）
+.\target\release\agentdesk.exe --geomtest --focustest               # 自检：映射↔绘制同源 / 全程不抢前台
 .\target\release\agentdesk.exe --pw                                # 强制回到 PrintWindow 后端（默认已是 DWM 缩略图）
 ```
 
@@ -33,8 +34,9 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
 `AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）、
 `AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、
-`AGENTDESK_SKIN`（强制皮肤，见 5.7.1 表）、`AGENTDESK_SHOT=<ms>`（定时自截图）、
-`AGENTDESK_SHOT_RAW=1`（自截图不按 DPI 换算，真·DPI 感知环境用）。
+`AGENTDESK_SKIN`（强制皮肤，见 5.7.1 表）、`AGENTDESK_SHOT=<ms>`（定时自截图）、`AGENTDESK_SHOT_TOP=1`（自截图时才提 Z 序，仍带
+`SWP_NOACTIVATE` 不抢焦点；默认完全不动 Z 序）、`AGENTDESK_PORT`（控制端口，默认 47821）、
+`AGENTDESK_NO_CTL=1`（关掉控制接口）。
 
 ## 2. 架构
 
@@ -348,14 +350,90 @@ DPI 也顺带纠正：程序带 PerMonitorV2 清单（`SetProcessDpiAwarenessCon
 | powershell.exe（conhost） | ✓ 窗口可见 | ✓ hwnd 能拿到 | **实测无效**：`type echo injected-ok > 探针` + `key enter` 后探针文件不存在 | 必须走 ConPTY/贴命令 |
 
 控制台那条是决定性反证：不仅"看起来没反应"，而是命令根本没执行（探针文件不存在）。
+
+### 6.9.2 控制台通道（真 Windows 打通，用户态、零提权）
+
+`WM_CHAR` 对 conhost 永远无效（上表已证），所以控制台目标单独走一条路：`src/conin.rs`。
+
+```
+FreeConsole → AttachConsole(目标 pid) → GetStdHandle(STD_INPUT_HANDLE)
+            → WriteConsoleInputW(KEY_EVENT_RECORD)
+```
+
+三个必须处理对的副作用（都在代码注释里）：
+
+1. `SHIFT_PRESSED` 是 `0x0010`，曾误写成 `0x0004`（那是 `RIGHT_CTRL_PRESSED`），结果所有大写
+   和符号变成 `Ctrl+键`：截图里 PowerShell 回显成 `Set-ontent -^Path $env:^T^E^M`。
+2. 逐字符 attach/detach 太慢（每个字符 60 多次系统调用），改为 `ATTACHED_PID` 缓存，换目标才重挂；
+   `FreeConsole` 返回 err=6 属正常（已脱开）。
+3. **挂上别人的控制台后，本进程 stdout 指向对方的终端** —— 日志会往用户屏幕上写字。
+   所以 `util::log` 在 `conin::attached()` 时只写文件；同时改成可失败写入，
+   因为 `FreeConsole` 之后 `println!` 会 panic 直接带崩进程。
+
+端到端验证：向 powershell 注入 `Write-Host 注入成功-123AB | Out-File -Encoding utf8 $env:TEMP\conin_ok.txt`，
+截图确认整行原样出现（中文、符号、管道全对），探针文件真生成在隔离目录
+`%TEMP%\agentdesk\tasks\task0\temp\`。
+
+### 6.9.3 点击错位：真根因是 `WindowFromPoint` 跨桌面
+
+用户报"点的时候会错位"。几何本身是自洽的（映射与绘制同源，见 6.9.4），真正的坑在命中测试：
+
+`hit_window` 原来调 `WindowFromPoint(x, y)`。它只在**调用者所在的那张桌面**里查找 ——
+目标窗口跑在隐藏桌面上，它根本看不见，跨桌面时返回 null，或返回主桌面上同坐标的无关窗口
+（连 PiP 窗口自己都可能被返回）。拿那个句柄做 `ScreenToClient`，换算出的客户区坐标就是错的，
+表现为"点哪儿偏哪儿，偏多少看运气"。
+
+修法：在**目标窗口树内**用 `ChildWindowFromPointEx`（接受 hwnd 参数、跨桌面可用）自顶向下逐层下降。
+
+```
+[input] 点击：屏幕(685,772) → Edit 客户区(134,233) msg=0x201
+```
+
+每次按下都留这一行账（点击频率低，不淹日志）：点在哪、命中哪个类、客户区坐标是多少。
+
+真机验收：记事本灌 10 行等长文本，点客户区 `(100,498)`（该行中心 500），再键入 `XXXX` ——
+落点在第 5 行、第 5 个字符前，与预测一致；x/y 两个方向都对得上，误差在 1~2px（字形抗锯齿级别）。
+
+### 6.9.4 几何同源 + 两个对账自检
+
+两处修正：
+
+1. `map_pointer` 里"先减 `tab_h()` 再拿带 tab 的 `dst.top` 比对"是**确定 Bug**（垂直整体偏一个
+   标签栏高度，250% 下约 75 物理像素）。改为只用一套坐标空间（完整客户区），标签带直接 `return None`。
+2. `GetWindowRect` ≠ DWM 合成画面。实测差 `(l13,t0,r13,b13)`：`2854x1322 @(548,418)` 对
+   `2880x1335 @(535,418)`。原来用它同时当映射矩形和源尺寸，就是"越靠边偏得越多"。
+   改用 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`，并用 `DwmQueryThumbnailSourceSize`
+   对账：源尺寸 `2854x1322` 与可见矩形 `2854x1322` **差异 (0,0)** —— 映射用可见矩形即精确。
+
+`[geom]` 日志原来每 250ms 刷一次（一次运行 69 行），已改为仅在矩形变化时打印。
+
+两个自检：
+
+- `--geomtest`：5 个画面分数点，走"映射反算 → 目标坐标 → 用绘制侧公式画回"两条独立路径对账，
+  误差 ≤1px 判通过。实测 5/5 通过，误差 0.0~0.6px。
+- `--focustest`：六步动作（起点/move/click/type/提 Z 序/自截图）后各按 200/300/400/500ms 采样
+  `GetForegroundWindow`。结论=`全程没抢前台（命中 0 处）`。
+
+### 6.9.5 缩略图内容确实落在 dst（像素实测）
+
+担心"DWM 是不是没铺满 QUAD"，于是逐像素量了一遍（PiP 整窗截图，客户区原点是 `(16,72)`）：
+
+| 项 | 实测 | 理论 |
+|---|---|---|
+| 画面内容上下边界（截图 y） | 314..1272 | 312..1275 |
+| 客户区标签栏 | `tab_h()=75` | ok |
+
+差 2~3px，是抗锯齿边缘，不是错位。所以 DWM 铺的就是 `dst_rect` 算出来的那个矩形。
+
 ## 7. 已知限制
 
 - 只验证了**经典 Win32 控件**（notepad 的 `Edit`）。RichEdit / UWP / WinUI、Chromium 系（Electron）
   对消息注入的接受度不同，需要逐个实测。
   已实测两例：`--launch calc.exe`（UWP 计算器）能抓帧、能定位焦点控件（`CalcFrame` → `Static` XAML 岛），
   `type 5+3` + `key enter` 全部"投递成功"但界面毫无反应 —— **XAML 岛不认 `WM_CHAR`**，这类只能走 UIA 或设备级注入；
-  `--launch powershell.exe`（控制台）连窗口都抓不到（`hwnd=0x0 title=""`，conhost 的窗口不进 `EnumDesktopWindows`
-  的可见窗口集合），输入自然全部 `err=0` —— 控制台目标要单独走"往 conhost 进程贴命令"的路子，不是消息注入能解决。
+  `--launch powershell.exe`（控制台）：字符消息完全无效，但**已打通独立通道**——见 6.9.2，
+  走 `AttachConsole + WriteConsoleInputW`，中文/符号/管道都实测可行。Windows Terminal / `cascadia`
+  走的还是同一个控制台句柄族，但类名匹配未在真机上验证过。
 - 游戏、带反作弊、只认 RawInput 的程序：必须上虚拟 HID / 驱动。
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
