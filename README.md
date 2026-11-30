@@ -164,7 +164,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
   不像 `SendInput` 恒 err=5）后立刻写共享态并 `PostMessage(WM_OVERLAY)`；`map_pointer` 手动拖 PiP 时同样即时刷新。
 - **抓帧循环不再碰光标**：只保留"光标还未知（-1,-1）时给个初值"，不再拿窗口中心覆盖。
 - **另起一条 16ms 的跟踪线程**兜住"程序自己挪光标"的情况（`AGENTDESK_CURSOR_MS` 可调），
-  只有位置变化才通知 UI 线程；本机 Wine 上它 `GetCursorPos` 恒 `err=5`，所以连续 5 次失败就显式退出并留日志，
+  只有位置变化才通知 UI 线程；隐藏桌面（非输入桌面）上它 `GetCursorPos` 恒 `err=5`（Windows 既定行为），所以连续 5 次失败就显式退出并留日志，
   不空转占 CPU。
 
 量化（`--cursortest`，24 次移动，2 个任务）：
@@ -189,7 +189,7 @@ CPU ~12.7% 且画面本身就不流畅——这是"整体卡"的另一半原因�
 - 渲染：双线性缩放到目标像素数后写进 32bpp 预乘 BGRA，再 `UpdateLayeredWindow(ULW_ALPHA)`。
 - 皮肤选择：`ChildWindowFromPointEx` 命中指针下面的子控件，`Edit`/`RICHEDIT` → I 型，其余 → 箭头。
 
-为什么要自己解而不能 `DrawIconEx`：**本机（Wine）`DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画**
+为什么要自己解而不能 `DrawIconEx`：**本机（真 Windows 10 24H2）`DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画**
 （黑底实测非黑像素 0/144），之前只能退到"自己画的经典箭头"。自己解析 .cur 之后这条路整个不需要了。
 
 尺寸曾经只有 **5 个物理像素**，根因是 DPI：本机 `GetDpiForSystem()` = 240（250%），
@@ -314,6 +314,40 @@ Administrators 为 **deny-only**）：
 [hive] 运行期 RegLoadAppKey 本身不需要特权 —— 先由安装器/一次提权生成 empty.hive，之后按任务复制即可
 ```
 
+## 6.9 环境事实（先把话说准）
+
+之前几轮我把若干"非输入桌面的既定行为"误判成 Wine 特性，实测这台机器就是**真 Windows**：
+
+```
+Windows 10 IoT Enterprise LTSC 2024  26100.9974  24H2
+显示器物理 3840x2160 / 缩放 250%（系统 DPI=240，不是 96）
+会话：console(1) 与 rdp/远程(2) 各一个，程序跑在其一
+```
+
+由此更正三条：
+
+1. `GetCursorPos` / `SetCursorPos` 在隐藏桌面上恒 `err=5`（ACCESS_DENIED）——**这是 Windows 的行为**
+   （光标属于输入桌面），不是 Wine bug。所以"位置由注入侧自己维护"不是兜底，而是唯一正确做法。
+2. `DrawIconEx` 对 cursor 句柄返回 1 但不落像素——真 Windows 上实测如此，所以光标像素必须自己解 .cur。
+3. `WS_CHILD + WS_EX_LAYERED` 的 `CreateWindowEx` 返回 `err=87`——这套参数组合在本机不接受，
+   改用 owned popup 是被逼出来的正解。
+
+DPI 也顺带纠正：程序带 PerMonitorV2 清单（`SetProcessDpiAwarenessContext` 返回 err=183 "已存在"），
+`GetWindowRect` / `BitBlt` 都在物理像素域，两者同域不用换算。
+之前把自截图按 DPI 除了一次，截出来的图整体错位——已改回直取。
+250% 屏上另外修了两处观感：PiP 默认尺寸改为「主屏宽 ×55%，上限 2400」（3840 屏 → 2112×1456，
+`AGENTDESK_WIN` 可覆盖），标签栏 30/132/44 改成按 DPI 缩放。
+
+### 6.9.1 注入矩阵（本机实测，2026-11）
+
+| 目标 | 抓帧 | 定位窗口 | `WM_CHAR` 打字 | 结论 |
+|---|---|---|---|---|
+| notepad（经典 Win32 `Edit`） | ✓ | ✓ | ✓ 中文可打、任务间不串台 | 完全可用 |
+| mspaint.exe | ✓ | ✓ | 报 ok 但画布不落笔（canvas 不吃字符消息） | 需键盘事件级注入 |
+| calc.exe（UWP / XAML 岛） | ✓ | ✓ | 报 ok、界面无反应 | 必须走 UIA |
+| powershell.exe（conhost） | ✓ 窗口可见 | ✓ hwnd 能拿到 | **实测无效**：`type echo injected-ok > 探针` + `key enter` 后探针文件不存在 | 必须走 ConPTY/贴命令 |
+
+控制台那条是决定性反证：不仅"看起来没反应"，而是命令根本没执行（探针文件不存在）。
 ## 7. 已知限制
 
 - 只验证了**经典 Win32 控件**（notepad 的 `Edit`）。RichEdit / UWP / WinUI、Chromium 系（Electron）
@@ -396,4 +430,4 @@ Administrators 为 **deny-only**）：
    修法：全部换 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 300ms)`，超时打日志并返回空，不再阻塞调用方。
 
 另外两个小事实：顶层窗口的 `WM_GETTEXT` 拿到的是**标题**而不是正文（所以 `read` 先找 `Edit` 子控件）；
-本机（Wine）同进程回环 socket 用 1 字节 `read` 逐字读会收不到数据，改成整块 `read` 就正常（自检里两段分开判）。
+同进程回环 socket 用 1 字节 `read` 逐字读会收不到数据（原因未定），外部 PowerShell 客户端整行读正常（自检里两段分开判）。

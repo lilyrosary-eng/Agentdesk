@@ -78,25 +78,15 @@ pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
     }
     let mut rc = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rc) };
-    let (mut l, mut t) = (rc.left, rc.top);
-    let (mut w, mut h) = (rc.width(), rc.height());
+    let (l, t) = (rc.left, rc.top);
+    let (w, h) = (rc.width(), rc.height());
     if w <= 0 || h <= 0 {
         log(&format!("[shot] 窗口尺寸异常 {w}x{h}"));
         return None;
     }
-    // DPI 坑：本机（Wine）窗口坐标走的是"逻辑像素"（物理被系统按 1/dpi 缩过），
-    // 而 BitBlt 用的是物理像素。两者不换一次，截出来的就是"窗口缩在小角落里 + 旁边一堆桌面"。
-    // 真·DPI 感知的机器上窗口矩阵已经是物理值，用 AGENTDESK_SHOT_RAW=1 关掉换算。
-    if std::env::var("AGENTDESK_SHOT_RAW").is_err() {
-        let dpi = crate::dpi_scale();
-        if dpi > 1.0 {
-            l = (l as f64 / dpi).round() as i32;
-            t = (t as f64 / dpi).round() as i32;
-            w = (w as f64 / dpi).round() as i32;
-            h = (h as f64 / dpi).round() as i32;
-            log(&format!("[shot] DPI={dpi:.2}：窗口逻辑 {}x{} → 截物理 {}x{} @({l},{t})", rc.width(), rc.height(), w, h));
-        }
-    }
+    // 本进程是 PerMonitorV2 感知的，GetWindowRect 给的就是物理像素，BitBlt 也吃物理像素，
+    // 两者同域、不用换算。（之前误当成了"逻辑像素"按 DPI 除了一次，截出来的图整体错位。）
+    log(&format!("[shot] 窗口物理矩形 {w}x{h} @({l},{t})"));
     let (buf, ok) = read_screen(l, t, w, h)?;
     if !ok {
         return None;
@@ -124,11 +114,11 @@ pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
     unsafe { GetClientRect(hwnd, &mut rc) };
     let mut pt = POINT {
         x: 0,
-        y: crate::TAB_H as i32,
+        y: crate::tab_h(),
     };
     unsafe { ClientToScreen(hwnd, &mut pt) };
     let w = rc.width();
-    let h = (rc.height() - crate::TAB_H as i32).max(1);
+    let h = (rc.height() - crate::tab_h()).max(1);
     if w <= 0 || h <= 0 {
         log(&format!("[thumb] probe 尺寸异常 {w}x{h} tag={tag}"));
         return None;
@@ -205,15 +195,15 @@ fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Res
 /// 缩略图目标矩形：在客户区（标签栏以下）里按源窗口宽高比居中留边，避免变形。
 /// 两个地方要用同一份计算——挂缩略图时，和鼠标坐标反算时。
 pub fn dst_rect(cw: i32, ch: i32, src_w: i32, src_h: i32) -> RECT {
-    let area_h = (ch - crate::TAB_H).max(1);
+    let area_h = (ch - crate::tab_h()).max(1);
     if src_w <= 0 || src_h <= 0 || cw <= 0 {
-        return RECT { left: 0, top: crate::TAB_H, right: cw, bottom: ch };
+        return RECT { left: 0, top: crate::tab_h(), right: cw, bottom: ch };
     }
     let scale = (cw as f64 / src_w as f64).min(area_h as f64 / src_h as f64);
     let dw = (src_w as f64 * scale) as i32;
     let dh = (src_h as f64 * scale) as i32;
     let ox = (cw - dw) / 2;
-    let oy = crate::TAB_H + (area_h - dh) / 2;
+    let oy = crate::tab_h() + (area_h - dh) / 2;
     RECT { left: ox, top: oy, right: ox + dw.max(1), bottom: oy + dh.max(1) }
 }
 /// 从屏幕 DC 读一块矩形（物理像素），返回 BGRA（自上而下）与是否成功。

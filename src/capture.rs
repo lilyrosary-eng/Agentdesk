@@ -368,7 +368,7 @@ pub fn start_cursor_track(
                 fail += 1;
                 let e = GetLastError();
                 if fail >= 5 {
-                    // 本机（Wine）隐藏桌面上 GetCursorPos 直接 ACCESS_DENIED(5)。
+                    // 非输入桌面（隐藏桌面）上 GetCursorPos 直接 ACCESS_DENIED(5)，这是 Windows 的既定行为。
                     // 不硬撑：位置改由「输入线程在 Move 之后写回」+「PiP 鼠标事件」两条路维护，
                     // 这条线程退出，省掉一个空转的 16ms 循环。
                     log(&format!(

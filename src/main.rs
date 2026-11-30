@@ -34,10 +34,41 @@ const CLASS_NAME: &str = "AgentDeskPipV1";
 const WIN_W: i32 = 1100;
 const WIN_H: i32 = 760;
 
-/// 顶部标签栏高度（客户端坐标）
-pub const TAB_H: i32 = 30;
-const TAB_W: i32 = 132;
-const PLUS_W: i32 = 44;
+/// PiP 的默认物理尺寸：按主屏宽度取一半左右（4K/250% 上固定 1100 会小得没法看），
+/// 1.45 的宽高比保住画面不变形。`AGENTDESK_WIN=<宽>x<高>` 可覆盖。
+fn pip_size() -> (i32, i32) {
+    static V: OnceLock<(i32, i32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        if let Ok(s) = std::env::var("AGENTDESK_WIN") {
+            let parts: Vec<i32> = s.split('x').filter_map(|p| p.trim().parse().ok()).collect();
+            if parts.len() == 2 && parts[0] >= 400 && parts[1] >= 300 {
+                util::log(&format!("[main] AGENTDESK_WIN={}x{}", parts[0], parts[1]));
+                return (parts[0], parts[1]);
+            }
+            util::log(&format!("[main] AGENTDESK_WIN={s} 不合法（要 800x600 这种），用默认"));
+        }
+        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        if sw <= 0 {
+            return (WIN_W, WIN_H);
+        }
+        let w = ((sw as f64 * 0.55) as i32).clamp(900, 2400);
+        let h = (w as f64 / 1.45) as i32;
+        util::log(&format!("[main] 主屏 {sw} 宽 → PiP 默认 {w}x{h}（AGENTDESK_WIN 可覆盖）"));
+        (w, h)
+    })
+}
+
+/// 顶部标签栏几何。基准是 96dpi 下的 30 高 / 132 宽 / 44 加号，
+/// 真机上按 DPI 放大 —— 否则 250% 屏上标签又小又难点中。
+pub(crate) fn tab_h() -> i32 {
+    (30.0 * dpi_scale()).round() as i32
+}
+fn tab_w() -> i32 {
+    (132.0 * dpi_scale()).round() as i32
+}
+fn plus_w() -> i32 {
+    (44.0 * dpi_scale()).round() as i32
+}
 
 static PIP: AtomicIsize = AtomicIsize::new(0);
 
@@ -278,6 +309,7 @@ fn main() {
     }
 
     let title = wide("AgentDesk · 独立桌面（F1-F6 切任务 / Ctrl+N 新任务 / F9 存帧）");
+    let (win_w, win_h) = pip_size();
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -286,8 +318,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             120,
             80,
-            WIN_W,
-            WIN_H,
+            win_w,
+            win_h,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -338,7 +370,8 @@ fn main() {
                 let pip = pip_hwnd();
                 unsafe {
                     ShowWindow(pip, SW_SHOW);
-                    SetWindowPos(pip, HWND_TOPMOST as HWND, 300, 140, 1100, 760, SWP_SHOWWINDOW);
+                    let (sw, sh) = pip_size();
+                    SetWindowPos(pip, HWND_TOPMOST as HWND, (GetSystemMetrics(SM_CXSCREEN) - sw).max(0) / 2, 60, sw, sh, SWP_SHOWWINDOW);
                     SetForegroundWindow(pip);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(800));
@@ -831,7 +864,7 @@ fn thumbtest_thread() {
     let pip = pip_hwnd();
     // 探针要读屏幕采样，PiP 必须置顶且挪到空白区，否则读到的是被别的窗口盖住的部分
     unsafe {
-        SetWindowPos(pip, HWND_TOPMOST as HWND, 1500, 120, 940, 660, SWP_SHOWWINDOW);
+        SetWindowPos(pip, HWND_TOPMOST as HWND, 1500, 120, 940, 660, SWP_SHOWWINDOW); // thumbtest 探针专用尺寸
         SetForegroundWindow(pip);
     }
     sleep(Duration::from_millis(600));
@@ -839,7 +872,7 @@ fn thumbtest_thread() {
     let _ = unsafe { GetClientRect(pip, &mut cr) };
     let dst = RECT {
         left: 0,
-        top: TAB_H,
+        top: tab_h(),
         right: cr.right,
         bottom: cr.bottom,
     };
@@ -1030,11 +1063,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_LBUTTONDOWN => {
             let (x, y) = get_xy(l);
-            if y < TAB_H {
+            if y < tab_h() {
                 // 点标签栏：切任务 / 新建任务
                 let n = with_app(|a| a.tasks.len()).unwrap_or(0) as i32;
-                let idx = x / TAB_W;
-                if x >= n * TAB_W && x < n * TAB_W + PLUS_W {
+                let idx = x / tab_w();
+                if x >= n * tab_w() && x < n * tab_w() + plus_w() {
                     new_task();
                 } else if idx < n {
                     switch_task(idx as usize);
@@ -1064,7 +1097,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_MOUSEMOVE => {
             let (x, y) = get_xy(l);
-            if y < TAB_H {
+            if y < tab_h() {
                 return 0;
             }
             if let Some((dx, dy)) = map_pointer(hwnd, x, y) {
@@ -1170,14 +1203,14 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
     let cw = rc.width() as f64;
-    let ch = (rc.height() - TAB_H).max(1) as f64;
+    let ch = (rc.height() - tab_h()).max(1) as f64;
     if cw <= 0.0 || ch <= 0.0 {
         return None;
     }
-    let cy = cy - TAB_H;
+    let cy = cy - tab_h();
     if thumb::mode() {
         // 缩略图按等比留边铺在客户区里，反算必须和 dst_rect 用同一份几何
-        let dst = thumb::dst_rect(cw as i32, ch as i32 + TAB_H, s.w as i32, s.h as i32);
+        let dst = thumb::dst_rect(cw as i32, ch as i32 + tab_h(), s.w as i32, s.h as i32);
         if cx < dst.left || cx >= dst.right || cy < dst.top || cy >= dst.bottom {
             return None;
         }
@@ -1216,7 +1249,7 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
 ///
 /// 两版教训：
 ///   1. 早先是 `HWND_TOPMOST` 的独立弹窗 → 在任何程序上面都露脸，叠几个窗口还能看到那个点；
-///   2. 改成 `WS_CHILD` 分层子窗 → 本机（Wine）`CreateWindowEx` 直接 `err=87`，分层子窗支持不齐。
+///   2. 改成 `WS_CHILD` 分层子窗 → `CreateWindowEx` 直接 `err=87`，这套参数组合不被接受。
 /// 现在：**owned popup**（owner = PiP）+ 不用 TOPMOST。owned 窗口天然待在 owner 那一层，
 /// PiP 在后面它也就在后面，而且不会盖到别的程序上；坐标按客户区换算成屏幕坐标。
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
@@ -1402,7 +1435,7 @@ fn start_anim_tick(pip: HWND) {
 ///
 /// 像素来源是 `cursor.rs` 直接解出来的 .cur（真实 32bpp alpha，玻璃质感不缺层次）；
 /// 解不出来才退回矢量箭头。之前那条 `DrawIconEx` 黑底/白底反推 alpha 的路子已废弃：
-/// 本机（Wine）下 `DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画。
+/// 本机实测 `DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画，所以像素必须自己解。
 fn paint_overlay(ov: HWND, skin: cursor::Skin, size: i32) {
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
@@ -1523,7 +1556,7 @@ pub(crate) fn request_overlay(pip: HWND) {
 }
 
 /// 经典箭头（系统默认光标形状）的矢量兜底：白填充 + 黑描边，写进 32bpp 预乘缓冲。
-/// 只在系统图标画不出来时用（本机 Wine 就是这种情况）。
+/// 只在皮肤解析不出来时用。
 fn draw_arrow(buf: &mut [u8], size: i32) {
     // 归一化多边形：箭头轮廓（原点在左上，尖端朝左上，和系统光标热点一致）
     const P: [(f32, f32); 7] = [
@@ -1624,13 +1657,15 @@ fn update_overlay(pip: HWND, cw: i32, ch: i32) {
         unsafe { ShowWindow(ov, SW_HIDE) };
         return;
     }
-    // 画面是等比缩放到 dst 里的，光标图标也要按同一个比例缩，否则缩小画面里会显得特别大；
-    // 但缩小过度时（本机 250% DPI + 2880 宽桌面）只剩几个物理像素，所以给个物理下限。
+    // 画面是等比缩放到 dst 里的，光标图标也要按同一个比例缩。
+    // 基准是"32px 的 .cur（96dpi 设计尺寸）"× DPI 比例：250% 屏上系统光标本来就是 80 物理像素，
+    // 不乘 DPI 会画成 1/2.5 大小。最后再给个物理下限，太小就失去"看得见"的意义。
     let scale = dst.width() as f64 / w as f64;
     let cap = ovl_px();
     let dpi = dpi_scale();
-    const MIN_CURSOR_PHYS: f64 = 15.0;
-    let size = ((cap as f64 * scale).max(MIN_CURSOR_PHYS * dpi).round() as i32).clamp(8, 128);
+    const MIN_CURSOR_PHYS: f64 = 14.0;
+    let size = ((cap as f64 * dpi * scale).max(MIN_CURSOR_PHYS)).round() as i32;
+    let size = size.clamp(8, 128);
     let px = dst.left + (fx * dst.width() as f64) as i32;
     let py = dst.top + (fy * dst.height() as f64) as i32;
     let cx = cursor.x - rect.left;
@@ -1704,8 +1739,8 @@ fn paint(hwnd: HWND) {
 
         SetBkMode(hdc, TRANSPARENT as i32);
         for (i, (label, on)) in tabs.iter().enumerate() {
-            let x = i as i32 * TAB_W;
-            let mut tr = RECT { left: x + 2, top: 3, right: x + TAB_W - 2, bottom: TAB_H - 3 };
+            let x = i as i32 * tab_w();
+            let mut tr = RECT { left: x + 2, top: 3, right: x + tab_w() - 2, bottom: tab_h() - 3 };
             let b = CreateSolidBrush(if *on { rgb(58, 96, 160) } else { rgb(46, 46, 50) });
             FillRect(hdc, &tr, b);
             DeleteObject(b as HANDLE);
@@ -1714,8 +1749,8 @@ fn paint(hwnd: HWND) {
             DrawTextW(hdc, wl.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         }
         // “＋”新建
-        let px = tabs.len() as i32 * TAB_W;
-        let mut pr = RECT { left: px + 2, top: 3, right: px + PLUS_W - 2, bottom: TAB_H - 3 };
+        let px = tabs.len() as i32 * tab_w();
+        let mut pr = RECT { left: px + 2, top: 3, right: px + plus_w() - 2, bottom: tab_h() - 3 };
         let b2 = CreateSolidBrush(rgb(40, 40, 44));
         FillRect(hdc, &pr, b2);
         DeleteObject(b2 as HANDLE);
@@ -1726,7 +1761,7 @@ fn paint(hwnd: HWND) {
         // ---- 画面 ----
         // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
         if thumb::mode() {
-            let area = RECT { left: 0, top: TAB_H, right: cw, bottom: ch };
+            let area = RECT { left: 0, top: tab_h(), right: cw, bottom: ch };
             let bg = CreateSolidBrush(rgb(24, 24, 28));
             FillRect(hdc, &area, bg);
             DeleteObject(bg as HANDLE);
@@ -1738,12 +1773,12 @@ fn paint(hwnd: HWND) {
         if let Some(sp) = frame::active() {
             if let Ok(s) = sp.lock() {
                 if s.w > 0 && s.h > 0 && !s.data.is_empty() {
-                    let area_h = (ch - TAB_H).max(1);
+                    let area_h = (ch - tab_h()).max(1);
                     let scale = (cw as f64 / s.w as f64).min(area_h as f64 / s.h as f64);
                     let dw = (s.w as f64 * scale) as i32;
                     let dh = (s.h as f64 * scale) as i32;
                     let ox = (cw - dw) / 2;
-                    let oy = TAB_H + (area_h - dh) / 2;
+                    let oy = tab_h() + (area_h - dh) / 2;
 
                     let mut bmi = BITMAPINFO::default();
                     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;

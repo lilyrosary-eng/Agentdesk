@@ -1,6 +1,6 @@
 //! 光标外观：直接解析 .cur / .ani 文件的像素，渲染成"预乘 BGRA"交给分层窗口。
 //!
-//! 为什么不走 `DrawIconEx`：本机（Wine）上 `DrawIconEx` 对 cursor 句柄返回 1，
+//! 为什么不走 `DrawIconEx`：本机上（真 Windows 10 24H2）`DrawIconEx` 对 cursor 句柄返回 1，
 //! 但一个像素都不画；而且系统的 IDC_ARROW 画出来是 Windows 经典箭头，不是用户要的皮肤。
 //! .cur 的格式很简单（`ICONDIR` + `BITMAPINFOHEADER` + XOR 位图 + AND 掩码），
 //! .ani 则是 RIFF/ACON 里塞若干帧 .cur/.ico —— 自己解一遍就能拿到真实 alpha 和逐帧，

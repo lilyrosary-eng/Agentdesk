@@ -175,7 +175,7 @@ const HELP: &str = "命令：tabs | use N | click X Y | move X Y | type 文本 |
 /// `--ctltest` 自检，分两段：
 ///   A. 进程内直调 dispatch：验证命令语义（use/type/read/click/key），这是真功能；
 ///   B. TCP 冒烟：确认端口在监听、能收命令（回读这一项单独判定并显式说明）。
-/// 本机是 Wine，同进程回环 socket 的回读收不到数据（外部 PowerShell 客户端完全正常），
+/// 本机实测：同进程回环 socket 的回读收不到数据（外部 PowerShell 客户端完全正常），原因未定，
 /// 所以 A/B 分开判，避免把环境问题算进产品逻辑。
 pub fn selftest() {
     use std::time::Duration;
@@ -251,8 +251,8 @@ pub fn selftest() {
             if got > 0 {
                 check("tcp 回读", true, &String::from_utf8_lossy(&raw).replace('\n', " / "));
             } else {
-                // 不算失败：本机 Wine 同进程回环回读就是这样，外部客户端已验证正常
-                log("[ctltest] 跳过 tcp 回读（本机 Wine 同进程回环收不到数据；外部 PowerShell 客户端实测正常）");
+                // 不算失败：同进程回环回读这条本机拿不到数据（原因未定），外部客户端已验证正常
+                log("[ctltest] 跳过 tcp 回读（同进程回环收不到数据，原因待查；外部 PowerShell 客户端实测正常）");
             }
             let _ = sock.write_all(b"quit\n");
             let _ = sock.shutdown(std::net::Shutdown::Both);
