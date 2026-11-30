@@ -22,7 +22,7 @@ mod util;
 mod win;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -300,6 +300,8 @@ fn main() {
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
     MAIN_TID.store(unsafe { GetCurrentThreadId() } as usize, Ordering::SeqCst);
+    // 动画皮肤（link/busy/help/working）需要有人按帧推进覆盖层，静态皮肤下它只空转看开关
+    start_anim_tick(hwnd);
 
     *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest, extra_win });
 
@@ -689,21 +691,59 @@ fn cursor_test_thread() {
     use std::time::{Duration, Instant};
     std::thread::sleep(Duration::from_millis(2500));
     // 先验皮肤本身：A 段——解析 + 渲染 + 落盘，跟窗口/合成无关，坏了一眼能看出来
-    for (name, is_text) in [("normal", false), ("text", true)] {
-        match cursor::asset(is_text) {
-            Some(a) => {
-                let path = std::env::temp_dir().join("agentdesk").join(format!("cursor_{name}.bmp"));
-                let (hit, weight) = cursor::dump_debug(a, 32, &path);
+    let mut bad = 0;
+    for skin in cursor::ALL_SKINS {
+        match cursor::art(skin) {
+            Some(art) => {
+                let path = std::env::temp_dir().join("agentdesk").join(format!("cursor_{}.bmp", skin.name()));
+                let (hit, weight) = cursor::dump_debug(art, 32, &path);
+                let (w, h, hx, hy) = {
+                    let a = art.first();
+                    (a.w, a.h, a.hot_x, a.hot_y)
+                };
+                let anim = match art {
+                    cursor::Art::Anim(a) => format!("动画 {}帧/{}步", a.frames.len(), a.steps.len()),
+                    cursor::Art::Still(_) => "静态".to_string(),
+                };
                 util::log(&format!(
-                    "[cursortest] 皮肤 {name} {}x{} 热点=({},{}) 32px 覆盖={hit}/1024 平均alpha={weight:.1} → {}",
-                    a.w, a.h, a.hot_x, a.hot_y, path.display()
+                    "[cursortest] 皮肤 {} {w}x{h} 热点=({hx},{hy}) {anim} 32px 覆盖={hit}/1024 平均alpha={weight:.1} → {}",
+                    skin.name(),
+                    path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
                 ));
                 if hit == 0 {
-                    util::log(&format!("[cursortest] 皮肤 {name} 渲染全透明，检查 .cur 解析/alpha"));
+                    bad += 1;
+                    util::log(&format!("[cursortest] 皮肤 {} 渲染全透明，检查 .cur/.ani 解析", skin.name()));
                 }
             }
-            None => util::log(&format!("[cursortest] 皮肤 {name} 解析失败（.cur 头或位深不支持）")),
+            None => {
+                bad += 1;
+                util::log(&format!("[cursortest] 皮肤 {} 解析失败（文件头/位深不支持）", skin.name()));
+            }
         }
+    }
+    util::log(&format!(
+        "[cursortest] 皮肤自检 {} 支：通过 {} 支，失败 {bad} 支",
+        cursor::ALL_SKINS.len(),
+        cursor::ALL_SKINS.len() - bad
+    ));
+    // C 段：动画皮肤的时间轴自检——不同时刻取到的帧必须真的不一样，否则就是"帧都解析成同一张"
+    for skin in [cursor::Skin::Link, cursor::Skin::Busy, cursor::Skin::Help, cursor::Skin::Working] {
+        let Some(art) = cursor::art(skin) else { continue };
+        let cursor::Art::Anim(a) = art else { continue };
+        let total: u32 = a.steps.iter().map(|s| s.1).sum();
+        let base = art.frame_at(0).px.clone();
+        let mut diff = 0;
+        for k in 1..4u64 {
+            let probe = art.frame_at(total as u64 * k / 4);
+            if probe.px != base {
+                diff += 1;
+            }
+        }
+        util::log(&format!(
+            "[cursortest] 动画 {}：总时长 {total}ms，t=0 之外 3 个采样点有 {diff} 个与之不同 → {}",
+            skin.name(),
+            if diff > 0 { "通过" } else { "不通过（帧重复，检查 seq/rate）" }
+        ));
     }
     let Some(sp) = frame::active() else {
         util::log("[cursortest] 没有活动任务，跳过");
@@ -1234,9 +1274,47 @@ fn ensure_overlay(pip: HWND) -> HWND {
     ov
 }
 
-/// 目标窗口"该显示哪支光标"：指针下面是 Edit/RichEdit 子控件就用 I 型皮肤，否则箭头。
-/// 先按类名判，再按类光标兜底（本机 Wine 的类光标经常是"随手给一支"，不可靠）。
-fn is_text_cursor(top: HWND, cx: i32, cy: i32) -> bool {
+/// 标准 IDC_* → 皮肤。窗口类上挂哪支光标，就用对应皮肤，这样"可拖拽边界/禁止/链接"这些都能对得上。
+fn skin_from_idc(h: usize) -> Option<cursor::Skin> {
+    Some(match h {
+        x if x == IDC_ARROW => cursor::Skin::Arrow,
+        x if x == IDC_IBEAM => cursor::Skin::IBeam,
+        x if x == IDC_WAIT => cursor::Skin::Busy,
+        x if x == IDC_APPSTARTING => cursor::Skin::Working,
+        x if x == IDC_CROSS => cursor::Skin::Cross,
+        x if x == IDC_UPARROW => cursor::Skin::Up,
+        x if x == IDC_SIZEALL => cursor::Skin::Move,
+        x if x == IDC_SIZENS => cursor::Skin::Vert,
+        x if x == IDC_SIZEWE => cursor::Skin::Horiz,
+        x if x == IDC_SIZENWSE => cursor::Skin::Diag1,
+        x if x == IDC_SIZENESW => cursor::Skin::Diag2,
+        x if x == IDC_HAND => cursor::Skin::Link,
+        x if x == IDC_HELP => cursor::Skin::Help,
+        x if x == IDC_NO => cursor::Skin::No,
+        _ => return None,
+    })
+}
+
+/// 指针下面该显示哪支皮肤：先按子控件类名（Edit/RichEdit → I 型），
+/// 再看类光标 ID 映射到对应皮肤，最后兜底箭头。
+/// `AGENTDESK_SKIN=<名字>` 可强制指定（自检/截图用），合法名字见 `cursor::Skin::from_name`。
+fn resolve_skin(top: HWND, cx: i32, cy: i32) -> cursor::Skin {
+    static FORCED: OnceLock<Option<cursor::Skin>> = OnceLock::new();
+    if let Some(s) = FORCED.get_or_init(|| match std::env::var("AGENTDESK_SKIN") {
+        Ok(v) => match cursor::Skin::from_name(&v) {
+            Some(s) => {
+                util::log(&format!("[overlay] AGENTDESK_SKIN={v} → 强制皮肤 {}", s.name()));
+                Some(s)
+            }
+            None => {
+                util::log(&format!("[overlay] AGENTDESK_SKIN={v} 不认识，忽略（用自动判定）"));
+                None
+            }
+        },
+        Err(_) => None,
+    }) {
+        return *s;
+    }
     unsafe {
         if !top.is_null() {
             let mut hit = top;
@@ -1250,24 +1328,26 @@ fn is_text_cursor(top: HWND, cx: i32, cy: i32) -> bool {
             if n > 0 {
                 let cls = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
                 if cls.contains("edit") || cls.contains("richedit") {
-                    return true;
+                    return cursor::Skin::IBeam;
+                }
+                if cls.contains("scrollbar") {
+                    return cursor::Skin::Arrow; // 滚动条内部由自己的 WM_SETCURSOR 处理，这里先给箭头
                 }
             }
-            let h = GetClassLongPtrW(hit, GCLP_HCURSOR);
+            let h = GetClassLongPtrW(hit, GCLP_HCURSOR) as usize;
             if h != 0 {
-                let ibeam = LoadCursorW(std::ptr::null_mut(), IDC_IBEAM as *const u16);
-                if !ibeam.is_null() && h == ibeam as usize {
-                    return true;
+                if let Some(s) = skin_from_idc(h) {
+                    return s;
                 }
             }
         }
     }
-    false
+    cursor::Skin::Arrow
 }
 
 /// 系统 DPI 缩放比（96 = 100%）。本机 250% 下 =2.4：app 看到的"逻辑像素"比屏幕物理像素大一倍多，
 /// 所以给 SetWindowPos 的尺寸要乘回这个比例，否则光标会被系统再缩一次，只剩几个物理像素。
-fn dpi_scale() -> f64 {
+pub(crate) fn dpi_scale() -> f64 {
     static V: OnceLock<f64> = OnceLock::new();
     *V.get_or_init(|| {
         let s = unsafe { GetDpiForSystem() };
@@ -1281,12 +1361,49 @@ fn dpi_scale() -> f64 {
     })
 }
 
-/// 把光标皮肤按 alpha 画进分层窗口（UpdateLayeredWindow）。
+/// 当前皮肤是不是动画（link/busy/help/working）：动画线程只看这个开关，没动画就空转 0 CPU。
+static OVERLAY_ANIM: AtomicUsize = AtomicUsize::new(0);
+
+/// 皮肤切换时刻（毫秒，相对进程启动），动画按"换皮肤后过了多久"取帧。
+static SKIN_SWITCH_MS: AtomicU64 = AtomicU64::new(0);
+static SKIN_CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let s = START.get_or_init(std::time::Instant::now);
+    s.elapsed().as_millis() as u64
+}
+
+/// 换皮肤就重置动画计时（否则从链接光标切回箭头会"停在动画中途的某一帧"）。
+fn skin_elapsed_ms(skin: cursor::Skin) -> u64 {
+    let cur = skin as usize;
+    if SKIN_CURRENT.swap(cur, Ordering::Relaxed) != cur {
+        SKIN_SWITCH_MS.store(now_ms(), Ordering::Relaxed);
+        OVERLAY_ANIM.store(0, Ordering::Relaxed);
+    }
+    now_ms().saturating_sub(SKIN_SWITCH_MS.load(Ordering::Relaxed))
+}
+
+/// 动画推进线程：只有当前皮肤是动画时才每 40ms 通知 UI 线程重画，别的一律不干活。
+fn start_anim_tick(pip: HWND) {
+    let addr = pip as usize;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        if OVERLAY_ANIM.load(Ordering::Relaxed) == 1 {
+            let hwnd = addr as HWND;
+            if !hwnd.is_null() {
+                request_overlay(hwnd);
+            }
+        }
+    });
+}
+
+
 ///
 /// 像素来源是 `cursor.rs` 直接解出来的 .cur（真实 32bpp alpha，玻璃质感不缺层次）；
 /// 解不出来才退回矢量箭头。之前那条 `DrawIconEx` 黑底/白底反推 alpha 的路子已废弃：
 /// 本机（Wine）下 `DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画。
-fn paint_overlay(ov: HWND, is_text: bool, size: i32) {
+fn paint_overlay(ov: HWND, skin: cursor::Skin, size: i32) {
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         if screen.is_null() {
@@ -1311,17 +1428,40 @@ fn paint_overlay(ov: HWND, is_text: bool, size: i32) {
         let old = SelectObject(memdc, dib as HANDLE);
         let n = (size * size * 4) as usize;
         let buf = std::slice::from_raw_parts_mut(bits as *mut u8, n);
-        let mut mode = if is_text { "皮肤 text.cur" } else { "皮肤 normal.cur" };
-        match cursor::asset(is_text) {
-            Some(a) => cursor::render_into(a, size, buf),
+        let elapsed = skin_elapsed_ms(skin);
+        let mut mode = "皮肤";
+        match cursor::art(skin) {
+            Some(art) => {
+                cursor::render_into(art.frame_at(elapsed), size, buf);
+                if art.is_anim() {
+                    // 动画皮肤（link/busy/help/working）要让动画线程继续推进
+                    OVERLAY_ANIM.store(1, Ordering::Relaxed);
+                    // 帧号变化才打日志：既证明动画真的在翻，也不会刷屏
+                    static LAST_FRAME: AtomicUsize = AtomicUsize::new(usize::MAX);
+                    static FRAME_LOGS: AtomicUsize = AtomicUsize::new(0);
+                    let idx = art.index_at(elapsed);
+                    if LAST_FRAME.swap(idx, Ordering::Relaxed) != idx
+                        && FRAME_LOGS.fetch_add(1, Ordering::Relaxed) < 40
+                    {
+                        util::log(&format!("[overlay] 动画 {} 切到第 {idx} 帧（t={elapsed}ms）", skin.name()));
+                    }
+                }
+            }
             None => {
-                mode = "矢量兜底（.cur 解析失败）";
+                mode = "矢量兜底（皮肤解析失败）";
                 draw_arrow(buf, size);
             }
         }
         static MODE_LOGGED: AtomicUsize = AtomicUsize::new(0);
-        if MODE_LOGGED.fetch_add(1, Ordering::Relaxed) == 0 {
-            util::log(&format!("[overlay] 光标绘制来源 = {mode}"));
+        static LAST_SKIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+        let cur = skin as usize;
+        if LAST_SKIN.swap(cur, Ordering::Relaxed) != cur || MODE_LOGGED.fetch_add(1, Ordering::Relaxed) == 0 {
+            util::log(&format!(
+                "[overlay] 光标绘制来源 = {mode} {}（{}px{}）",
+                skin.name(),
+                size,
+                if OVERLAY_ANIM.load(Ordering::Relaxed) == 1 { "，动画中" } else { "" }
+            ));
         }
         let pt_dst = POINT { x: 0, y: 0 };
         let sz = SIZE { cx: size, cy: size };
@@ -1492,14 +1632,15 @@ fn update_overlay(pip: HWND, cw: i32, ch: i32) {
     const MIN_CURSOR_PHYS: f64 = 15.0;
     let size = ((cap as f64 * scale).max(MIN_CURSOR_PHYS * dpi).round() as i32).clamp(8, 128);
     let px = dst.left + (fx * dst.width() as f64) as i32;
-    let py = dst.top + (fy * dst.height() as f64) as i32;    let cx = cursor.x - rect.left;
+    let py = dst.top + (fy * dst.height() as f64) as i32;
+    let cx = cursor.x - rect.left;
     let cy = cursor.y - rect.top;
-    // 用指针下面的子控件决定皮肤（正文 Edit → I 型，其它 → 箭头）
-    let is_text = is_text_cursor(top, cx, cy);
-    paint_overlay(ov, is_text, size);
+    // 皮肤按"指针下面是什么控件"选：Edit → I 型，类光标是 hand/size 等 → 对应皮肤，否则箭头
+    let skin = resolve_skin(top, cx, cy);
+    paint_overlay(ov, skin, size);
     // 图标左上角要按热点往左上退，尖端才落在真实坐标上
-    let (hot_x, hot_y) = match cursor::asset(is_text) {
-        Some(a) => cursor::scaled_hot(a, size),
+    let (hot_x, hot_y) = match cursor::art(skin) {
+        Some(a) => cursor::scaled_hot(a.first(), size),
         None => ((size as f64 * 0.06) as i32, (size as f64 * 0.06) as i32),
     };
     unsafe {

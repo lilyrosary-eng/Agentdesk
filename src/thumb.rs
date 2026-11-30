@@ -78,12 +78,26 @@ pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
     }
     let mut rc = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut rc) };
-    let (w, h) = (rc.width(), rc.height());
+    let (mut l, mut t) = (rc.left, rc.top);
+    let (mut w, mut h) = (rc.width(), rc.height());
     if w <= 0 || h <= 0 {
         log(&format!("[shot] 窗口尺寸异常 {w}x{h}"));
         return None;
     }
-    let (buf, ok) = read_screen(rc.left, rc.top, w, h)?;
+    // DPI 坑：本机（Wine）窗口坐标走的是"逻辑像素"（物理被系统按 1/dpi 缩过），
+    // 而 BitBlt 用的是物理像素。两者不换一次，截出来的就是"窗口缩在小角落里 + 旁边一堆桌面"。
+    // 真·DPI 感知的机器上窗口矩阵已经是物理值，用 AGENTDESK_SHOT_RAW=1 关掉换算。
+    if std::env::var("AGENTDESK_SHOT_RAW").is_err() {
+        let dpi = crate::dpi_scale();
+        if dpi > 1.0 {
+            l = (l as f64 / dpi).round() as i32;
+            t = (t as f64 / dpi).round() as i32;
+            w = (w as f64 / dpi).round() as i32;
+            h = (h as f64 / dpi).round() as i32;
+            log(&format!("[shot] DPI={dpi:.2}：窗口逻辑 {}x{} → 截物理 {}x{} @({l},{t})", rc.width(), rc.height(), w, h));
+        }
+    }
+    let (buf, ok) = read_screen(l, t, w, h)?;
     if !ok {
         return None;
     }

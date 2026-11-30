@@ -32,7 +32,9 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
 `AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）、
-`AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、`AGENTDESK_SHOT=<ms>`（定时自截图）。
+`AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、
+`AGENTDESK_SKIN`（强制皮肤，见 5.7.1 表）、`AGENTDESK_SHOT=<ms>`（定时自截图）、
+`AGENTDESK_SHOT_RAW=1`（自截图不按 DPI 换算，真·DPI 感知环境用）。
 
 ## 2. 架构
 
@@ -203,8 +205,46 @@ app 看到的逻辑像素比屏幕物理像素大 2.5 倍，交给 `SetWindowPos
 [overlay] 光标绘制来源 = 皮肤 text.cur
 ```
 
-覆盖 446/1024、平均 alpha 63.9 说明是"半透明的玻璃箭头"（不是实心块），跟素材一致；
-两张 `_cursor_*.png` 是把 dump 出来的 BMP 垫棋盘格放大后的样子，肉眼可核。
+覆盖 446/1024、平均 alpha 63.9 说明是"半透明的玻璃箭头"（不是实心块）跟素材一致；
+`_skins_sheet.png` 是 15 支皮肤排在一张棋格底上的对照表，`_cursor_*.png` 是单支放大图。
+
+### 5.7.1 整套皮肤 + 动画（本轮）
+
+主题包里的 15 个光标全部编进二进制（`assets/`，319KB），`.cur` 走静态解析，`.ani` 走 RIFF/ACON 解析：
+
+| 皮肤 | 源文件 | 类型 | 什么时候用 |
+|---|---|---|---|
+| arrow | normal.cur | 静态 | 默认箭头 |
+| ibeam | text.cur | 静态 | 指针落在 `Edit`/`RICHEDIT` 上 |
+| link | link.ani | 4 帧 / 1464ms | 类光标是 `IDC_HAND` |
+| busy | busy.ani | 41 帧 / 1336ms | `IDC_WAIT` |
+| working | working.ani | 12 帧 / 24 步 / 1992ms | `IDC_APPSTARTING` |
+| help | help.ani | 8 帧 / 3914ms | `IDC_HELP` |
+| cross | precision.cur | 静态 | `IDC_CROSS` |
+| move / horiz / vert / diag1 / diag2 | 同名 .cur | 静态 | `IDC_SIZEALL` / `SIZEWE` / `SIZENS` / `SIZENWSE` / `SIZENESW` |
+| no | unavailable.cur | 静态 | `IDC_NO` |
+| up | alternate.cur | 静态 | `IDC_UPARROW` |
+| pen | handwriting.cur | 静态 | 目前只留给 `AGENTDESK_SKIN=pen` 手动指定 |
+
+判定链：`ChildWindowFromPointEx` 找指针下面的子控件 → 类名 `Edit`/`RICHEDIT` 直接 I 型 →
+否则读该类挂的 `GCLP_HCURSOR`，和标准 `IDC_*` 比一遍得到皮肤 → 都不中则箭头。
+`AGENTDESK_SKIN=<arrow|ibeam|link|busy|working|help|cross|pen|move|horiz|vert|diag1|diag2|up|no>` 可强制指定。
+
+`.ani` 的解析不是"取第一帧蒙事"：读 `anih`（帧数/步数/默认时长）、`rate`（每步 jiffies）、`seq `（步→帧映射），
+1 jiffy = 1/60s，`iDispRate=0` 时按 Windows 默认 6 jiffies。working.ani 就是 12 帧压到 24 步的典型例子。
+
+动画推进靠一条 40ms 线程，但只在 `OVERLAY_ANIM` 开关为 1（当前皮肤确实是动画）时才 `PostMessage(WM_OVERLAY)`，
+静态皮肤下它只是空转读一个原子变量，不吃 CPU。换皮肤会重置计时，避免"切回箭头还停在动画中段"。
+
+自检（`--cursortest` 的 A/C 段，均与窗口/合成无关）：
+
+```
+[cursortest] 皮肤 ibeam 32x32 热点=(6,15) 静态 32px 覆盖=293/1024 平均alpha=28.4 → cursor_ibeam.bmp
+[cursortest] 皮肤 working 32x32 热点=(5,3) 动画 12帧/24步 32px 覆盖=446/1024 平均alpha=64.3 → cursor_working.bmp
+[cursortest] 皮肤自检 15 支：通过 15 支，失败 0 支
+[cursortest] 动画 working：总时长 1992ms，t=0 之外 3 个采样点有 3 个与之不同 → 通过
+[overlay] 动画 link 切到第 2 帧（t=762ms）        ← 运行时日志，证明确实在翻帧
+```
 
 ## 6. 共享底座：已落地的"用户态近似"
 
