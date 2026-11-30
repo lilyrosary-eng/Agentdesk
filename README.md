@@ -21,6 +21,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --tasks 2 --selftest     # 自检：逐任务打字 + 点击，再核对不串台
 .\target\release\agentdesk.exe --tasks 3 --envtest      # 自检：每任务环境变量独立、系统目录共享
 .\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
+.\target\release\agentdesk.exe --launch notepad.exe --spawn mspaint.exe --spawn notepad.exe  # 一块桌面 3 个进程
 .\target\release\agentdesk.exe --tasks 2 --thumb --ctltest          # 自检：控制接口全链路（tabs/use/type/read/click/key）
 .\target\release\agentdesk.exe --tasks 2 --cursortest               # 自检：光标跟随延迟（含覆盖层窗口是否真挪）
 .\target\release\agentdesk.exe --geomtest --focustest               # 自检：映射↔绘制同源 / 全程不抢前台
@@ -424,6 +425,50 @@ FreeConsole → AttachConsole(目标 pid) → GetStdHandle(STD_INPUT_HANDLE)
 | 客户区标签栏 | `tab_h()=75` | ok |
 
 差 2~3px，是抗锯齿边缘，不是错位。所以 DWM 铺的就是 `dst_rect` 算出来的那个矩形。
+
+### 6.9.6 桌面级：一块桌面装多个进程（`--spawn`）
+
+桌面才是隔离单位，一块桌面天然可以装任意多个进程、任意多个窗口。"每个任务只起一个进程"
+只是 `--launch` 入口的便利假设，不是架构限制。
+
+```powershell
+agentdesk.exe --launch notepad.exe --spawn mspaint.exe --spawn notepad.exe
+```
+
+实测同一任务桌面里 3 个窗口，`ctl win` 能列出来并逐个切过去：
+
+```
+ok 3 个窗口（任务 0）
+*1 hwnd=0xa0984  title="无标题 - 画图"
+ 2 hwnd=0x4099a  title="无标题 - 记事本"
+ 3 hwnd=0x3200c4 title="无标题 - 记事本"
+```
+
+每次切换都重新挂缩略图，源尺寸对账依旧 (0,0)：
+
+```
+[thumb] 已注册缩略图 handle=0x3 src=0x3200c4 dest=2080x963
+[geom] 源尺寸 2854x1322 ｜ 可见矩形 2854x1322 ｜ 差异 (0,0) → 一致
+```
+
+`F7`（键盘）和 `win N`（协议）走的是同一份 `window_list` + `target` 状态，
+所以人和 agent 看到的是同一个"当前窗口"。
+
+**还没做的**：PiP 一次只显示一个窗口（当前那个）。桌面里有 >1 个可见窗口时，其余窗口
+"存在但看不见"，要靠 `win`/F7 切。要不要做网格合成（一次看到全部）是个取舍：
+多窗口合成会牺牲每个窗口的可读性，也把映射从"单矩形"变成"按格子分段"，是另一个量级的改动。
+
+### 6.9.7 取证通道：屏幕法可用，`PrintWindow` 抓不到合成层
+
+`shot` 是从**屏幕 DC** 读自己的窗口。缩略图属于 DWM 合成层，GDI 抓不到，所以只能读屏。
+读屏就有一个必然问题：**被别的窗口压在上面时会截到遮挡物**。
+
+- `AGENTDESK_SHOT_TOP=1`：临时 `HWND_TOPMOST + SWP_NOACTIVATE`，截图后立刻
+  `HWND_NOTOPMOST` 复原。注意 `HWND_TOP` 压不过同样是 TOPMOST 的程序（豆包客户端就是），
+  所以取证必须真 TOPMOST —— 但**焦点和前台一概不碰**，这是用户反复抱怨过的红线。
+- `shotpw`：`PrintWindow(PW_RENDERFULLCONTENT)` 抓 PiP。实测 **全黑（非黑占比 0.0%）**，
+  明确打日志并返回 err。结论：合成层内容只能读屏，这条通道留着做"哪天能用了"的探针。
+
 
 ## 7. 已知限制
 

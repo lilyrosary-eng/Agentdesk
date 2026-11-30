@@ -1192,6 +1192,23 @@ fn selftest_thread() {    use std::thread::sleep;
             let before = get_text(eh).unwrap_or_default();
             let mut pt = POINT { x: 40, y: 30 };
             let c2s = unsafe { ClientToScreen(eh as HWND, &mut pt) };
+            // 探针：把"尺子"摆出来。跨桌面上 ClientToScreen 是否可信必须实测，
+            // 不能假设 —— 这里同时打 Edit 的窗口矩形、客户区矩形、顶层窗口矩形。
+            unsafe {
+                let mut er = RECT::default();
+                let mut ecr = RECT::default();
+                let mut tr = RECT::default();
+                GetWindowRect(eh as HWND, &mut er);
+                GetClientRect(eh as HWND, &mut ecr);
+                GetWindowRect(h, &mut tr);
+                util::log(&format!(
+                    "[selftest] 探针 Edit窗口=({},{},{},{}) Edit客户区={}x{} 顶层窗口=({},{},{},{}) ClientToScreen=(40,30)→({},{}) c2s={c2s}",
+                    er.left, er.top, er.right, er.bottom,
+                    ecr.width(), ecr.height(),
+                    tr.left, tr.top, tr.right, tr.bottom,
+                    pt.x, pt.y
+                ));
+            }
             // 点两次：隐藏桌面上的窗口可能还没"激活"，第一次点击会被拿来激活窗口
             // （WM_MOUSEACTIVATE），第二次才真正落成光标定位。
             for _ in 0..2 {
