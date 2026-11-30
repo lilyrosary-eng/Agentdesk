@@ -164,10 +164,13 @@ fn capture_loop(
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
             if crate::thumb::mode() {
                 ensure_thumb(&mut thumb, pip, hwnd, rc, task_id);
+                // 标题必须在锁外取：window_title 是跨进程 GetWindowTextW，目标线程一忙就把锁拖住，
+                // 而 UI 线程拿着 APP 锁等这把锁 → 整个程序假死（实测踩到过一次）。
+                let title = crate::desktop::window_title(hwnd);
                 if let Ok(mut s) = shared.lock() {
                     s.hwnd = hwnd as usize;
                     s.rect = rc;
-                    s.title = crate::desktop::window_title(hwnd);
+                    s.title = title;
                     s.w = rc.width().max(1) as u32;
                     s.h = rc.height().max(1) as u32;
                     s.data.clear();

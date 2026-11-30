@@ -21,6 +21,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --tasks 2 --selftest     # 自检：逐任务打字 + 点击，再核对不串台
 .\target\release\agentdesk.exe --tasks 3 --envtest      # 自检：每任务环境变量独立、系统目录共享
 .\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
+.\target\release\agentdesk.exe --tasks 2 --thumb --ctltest          # 自检：控制接口全链路（tabs/use/type/read/click/key）
 ```
 
 界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F7` 在**同一任务内轮换窗口**
@@ -218,9 +219,73 @@ Administrators 为 **deny-only**）：
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
 - 任务内窗口切换已做（F7 轮换，抓帧跟着换），但只按 Z 序过滤可见窗口，还没有窗口列表 UI。
+- 控制接口是"坐标 + 消息注入"级别：没有 UIA 语义树，`read` 只认 `Edit`/`RICHEDIT` 子控件与顶层标题；
+  拖拽、滚轮、右键菜单、双击都还没进协议（`click` 只做单击且必须点两次）。
 
 ## 8. 与"豆包工作 · 虚拟桌面"的对照
 
 调研见同目录 `..\豆包虚拟桌面调研与复刻方案.md`：豆包是**同会话隐藏桌面 + PiP 内转发**这一条路
 （本机取证未见任何字节驱动/服务），不抢键鼠、可接管、锁屏也能干活，与本原型同族；
 差别在于它做了完整的 UIA 语义层、任务编排与产品化封装。本原型做到的是"多块独立桌面 + 看得见 + 打得进"。
+
+## 9. Agent 控制接口（`ctl`）：让程序自己长出手
+
+前面所有版本都得"人拿鼠标点 PiP"。这一层让**外部 Agent 直接驱动**：一个只 bind 回环地址的行协议 TCP 服务，
+默认 `127.0.0.1:47821`（`AGENTDESK_PORT` 可换，`AGENTDESK_NO_CTL` 可整条关掉）。
+
+| 命令 | 作用 |
+|---|---|
+| `tabs` | 列出所有任务：`task <i> active=<0/1> hwnd=0x.. cursor=(x,y) title=".."` |
+| `use N` | 切到任务 N（等价于点标签栏） |
+| `click X Y` | 在 PiP 客户区坐标点一下：自动扣标签栏高度、按当前后端几何反算到目标窗口，再 120ms 间隔点两次 |
+| `type 文本` | 逐字符 `WM_CHAR`（**中文/符号都能打**，不走 vk 映射），字符间隔 8ms |
+| `key enter\|tab\|back\|esc\|up\|down\|left\|right\|space\|del` | 按键 |
+| `read` | 读回文本：先找 `Edit`/`RICHEDIT` 子控件，读不到才退回顶层窗口（顶层只能读到标题，会标注来源） |
+| `state` | 活动任务状态（句柄/目标尺寸/光标/后端/标题） |
+| `help` / `quit` | 帮助 / 关连接（服务继续跑） |
+
+回复格式：`ok ...` 或 `err ...`，多行用 `\n` 分隔，**最后单独一行 `.`** 作为结束符。
+安全边界：只监听回环、无鉴权（同机同用户即可用），不对外暴露、不做远程调用。
+
+自检：`--ctltest` 让程序自己跑一遍 `tabs → use 0 → state → type → read → click → key enter → type Z → read`，
+逐项打印"通过/不通过"，末行给结论。本机实测 8 项全通过：
+
+```
+[ctltest] 通过 tabs ok 2 个任务 / task 0 active=1 hwnd=0x2d09d0 ... title="无标题 - 记事本" / ...
+[ctltest] 通过 state ok task=0 hwnd=0x2d09d0 目标窗口=2880x1335 光标=(1975,1085) 后端=dwm-thumbnail ...
+[ctltest] 通过 type ok type 7 字符
+[ctltest] 通过 read 含写入内容 ok ctl自检ok
+[ctltest] 通过 click ok click (300,200) → 目标窗口 (1343,598)
+[ctltest] 通过 key enter + 续写 ok ctl自检ok\r\nZ
+[ctltest] 通过 tcp 发命令 127.0.0.1:47821 写入=Ok(())
+[ctltest] 通过 tcp 回读 ok 2 个任务 / ...
+[ctltest] 结束：通过 8 项，不通过 0 项 → 结论=通过
+```
+
+外部客户端（PowerShell）实测同一序列也通，且**任务之间互不串**：
+
+```
+== type ==        ok type 14 字符
+== read ==        ok hello agent 中文
+== key enter ==   ok key enter
+== type 第二行 ==  ok type 7 字符
+== read ==        ok hello agent 中文\r\n第二行 abc     ← 没有重复字符
+== use 0 ==       ok use 0
+== read ==        ok 无标题 - 记事本（顶层窗口文本=标题）
+== type task0 only == ok type 10 字符
+== read ==        ok task0 only                        ← 另一块桌面的记事本没被污染
+```
+
+### 9.1 这一层踩出来的三个坑（都在代码注释里留了）
+
+1. **无头驱动没有 WM_PAINT，注入线程的 target 还是 0**：手工点 PiP 时是绘制流程把"当前目标窗口"喂给注入线程的，
+   Agent 直接发 `type` 就没人喂 → 字符全部 `err=0`。修法：`send()` 里按当前抓帧窗口补一条 `Action::Target`。
+2. **覆盖层窗口有线程归属**：抓帧线程直接 `SetWindowPos` 会让系统给 UI 线程发 `WM_WINDOWPOSCHANGING`，
+   而 UI 线程此时正拿着帧锁等这次调用 → 两边互等，整个程序假死（`Responding=False`，ctl 全部无响应）。
+   修法：非 UI 线程只 `PostMessage(WM_OVERLAY)`，真正的 Win32 调用统一在 UI 线程做；`update_overlay` 也改成
+   锁内只拷快照、锁外再做系统调用。
+3. **跨进程 `SendMessage` 会无限等**：`read` 用 `SendMessageW(WM_GETTEXT)` 在目标线程忙时直接挂住。
+   修法：全部换 `SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 300ms)`，超时打日志并返回空，不再阻塞调用方。
+
+另外两个小事实：顶层窗口的 `WM_GETTEXT` 拿到的是**标题**而不是正文（所以 `read` 先找 `Edit` 子控件）；
+本机（Wine）同进程回环 socket 用 1 字节 `read` 逐字读会收不到数据，改成整块 `read` 就正常（自检里两段分开判）。

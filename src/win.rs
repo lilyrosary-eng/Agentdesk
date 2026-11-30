@@ -60,6 +60,8 @@ pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
 pub const WM_GETTEXT: u32 = 0x000D;
+/// SendMessageTimeoutW 标志：目标线程挂起就不再等
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -70,6 +72,15 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_APP: u32 = 0x8000;
 
 // ---- keys ----
+pub const VK_RETURN: u32 = 0x0D;
+pub const VK_TAB: u32 = 0x09;
+pub const VK_BACK: u32 = 0x08;
+pub const VK_SPACE: u32 = 0x20;
+pub const VK_LEFT: u32 = 0x25;
+pub const VK_UP: u32 = 0x26;
+pub const VK_RIGHT: u32 = 0x27;
+pub const VK_DOWN: u32 = 0x28;
+pub const VK_DELETE: u32 = 0x2E;
 pub const VK_F1: u32 = 0x70;
 pub const VK_F2: u32 = 0x71;
 pub const VK_F3: u32 = 0x72;
@@ -418,6 +429,15 @@ extern "system" {
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> isize;
+    pub fn SendMessageTimeoutW(
+        hWnd: HWND,
+        Msg: u32,
+        wParam: WPARAM,
+        lParam: LPARAM,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: *mut usize,
+    ) -> isize;
     pub fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn SetCapture(hWnd: HWND) -> HWND;

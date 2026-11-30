@@ -32,6 +32,8 @@ pub enum Action {
     Button { right: bool, down: bool },
     Wheel(i32),
     Key { vk: u16, scan: u16, ext: bool, up: bool },
+    /// 直接投一个字符（WM_CHAR 语义），中文/符号都走这条，不用做 vk 映射
+    Char(u16),
     Focus(usize),
 }
 
@@ -73,6 +75,10 @@ pub fn start(desk: HDESK) -> Sender<Action> {
 }
 
 fn apply(st: &mut Inj, a: Action) -> Result<(), u32> {
+    // 字符走消息注入：SendInput 只能打键盘布局里有的键，中文/符号必然丢
+    if matches!(a, Action::Char(_)) {
+        return post_apply(st, a);
+    }
     if st.use_post {
         return post_apply(st, a);
     }
@@ -160,6 +166,8 @@ unsafe fn native_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 },
             }])
         }
+        // 字符一律走消息注入（apply 里已经先分流），native 分支不该收到它
+        Action::Char(_) => Err(5),
         Action::Focus(h) => {
             let hwnd = h as HWND;
             if hwnd.is_null() {
@@ -293,6 +301,14 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
             }
             Action::Focus(x) => {
                 st.target = x;
+                Ok(())
+            }
+            Action::Char(c) => {
+                let h = focus_of(top).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
+                post(h, WM_CHAR, c as usize, 1);
                 Ok(())
             }
         }

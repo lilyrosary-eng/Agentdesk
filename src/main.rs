@@ -13,7 +13,8 @@
 mod capture;
 mod desktop;
 mod frame;
-mod input;
+pub(crate) mod input;
+mod ctl;
 mod registry;
 mod thumb;
 mod util;
@@ -46,6 +47,12 @@ pub(crate) fn pip_hwnd() -> HWND {
 }
 static LAST_TARGET: AtomicIsize = AtomicIsize::new(0);
 
+/// UI 线程 id：覆盖层/缩略图这类"有线程归属"的 Win32 调用只能在它上面做
+static MAIN_TID: AtomicUsize = AtomicUsize::new(0);
+
+/// 跨线程请求刷新覆盖层（wndproc 里处理）
+const WM_OVERLAY: u32 = WM_APP + 3;
+
 struct Task {
     id: usize,
     label: String,
@@ -76,19 +83,55 @@ struct App {
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
 
-fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.lock().ok().and_then(|mut g| g.as_mut().map(f))
+pub(crate) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    let app = APP.try_lock();
+    match app {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // 锁被占超过这一刻，先打一条日志：真卡死时日志能指认"谁在等 APP 锁"。
+            let t0 = std::time::Instant::now();
+            util::log("[lock] APP 锁被占用，等待中 …");
+            match APP.lock() {
+                Ok(mut g) => {
+                    util::log(&format!("[lock] APP 锁等了 {} ms 才拿到", t0.elapsed().as_millis()));
+                    g.as_mut().map(f)
+                }
+                Err(_) => {
+                    util::log("[lock] APP 锁已中毒（持锁线程 panic），本次放弃");
+                    None
+                }
+            }
+        }
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            util::log("[lock] APP 锁已中毒，本次放弃");
+            None
+        }
+    }
 }
 
 fn active_tx() -> Option<Sender<Action>> {
     with_app(|a| a.tasks.get(a.active).map(|t| t.tx.clone())).flatten()
 }
 
-fn send(a: Action) {
+pub(crate) fn send(a: Action) {
     // 有输入就让抓帧线程快跑一会儿（空闲自动降帧，压住"挂着也不省电"的问题）
     capture::poke();
     match active_tx() {
         Some(tx) => {
+            // 无头驱动（ctl）没有鼠标点 PiP，就不会走 WM_PAINT，注入线程的 target 可能还是 0；
+            // 这里按"当前抓帧窗口"补一条 Target，保证消息注入一定有落点。
+            if !matches!(a, Action::Target(_)) {
+                if let Some(h) = frame::active()
+                    .and_then(|s| s.lock().ok().map(|g| g.hwnd))
+                {
+                    if h != 0 && h as isize != LAST_TARGET.swap(h as isize, Ordering::Relaxed) {
+                        if tx.send(Action::Target(h)).is_err() {
+                            util::log("[main] 注入线程已退出，Target 丢弃");
+                        }
+                        util::log(&format!("[main] 补发 Target hwnd=0x{h:x}（无头驱动路径）"));
+                    }
+                }
+            }
             if tx.send(a).is_err() {
                 util::log("[main] 注入线程已退出，指令丢弃");
             }
@@ -109,6 +152,7 @@ fn main() {
     let mut extra_win: Option<String> = None;
     let mut thumbtest = false;
     let mut hivetest = false;
+    let mut ctl_test = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -122,6 +166,9 @@ fn main() {
                 continue;
             }
             util::log("[main] --launch 后面缺少程序路径，忽略");
+        } else if a == "--ctltest" {
+            // 自检：程序自己连自己的控制接口，跑一遍 use/type/read/click，把结果写进日志
+            ctl_test = true;
         } else if a == "--selftest" {
             selftest = true;
         } else if a == "--hivetest" {
@@ -228,6 +275,7 @@ fn main() {
         return;
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
+    MAIN_TID.store(unsafe { GetCurrentThreadId() } as usize, Ordering::SeqCst);
 
     *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest, extra_win });
 
@@ -273,6 +321,16 @@ fn main() {
         } else {
             util::log(&format!("[main] AGENTDESK_SHOT 不是数字，忽略"));
         }
+    }
+
+    // ---- 3.5) 控制接口：让外部 Agent 能直接驱动（tabs/click/type/read）----
+    if std::env::var("AGENTDESK_NO_CTL").is_err() {
+        std::thread::spawn(ctl::serve);
+    } else {
+        util::log("[ctl] AGENTDESK_NO_CTL 已设置，控制接口不启动");
+    }
+    if ctl_test {
+        std::thread::spawn(ctl::selftest);
     }
 
     // ---- 4) 显示 + 消息循环 ----
@@ -424,7 +482,7 @@ fn spawn_task(id: usize) -> Option<()> {
 }
 
 /// 切换正在查看/操作的任务：只让这一个任务抓帧。
-fn switch_task(idx: usize) {
+pub(crate) fn switch_task(idx: usize) {
     let hwnd = PIP.load(Ordering::SeqCst) as HWND;
     let changed = with_app(|a| {
         if a.tasks.is_empty() {
@@ -781,6 +839,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             paint(hwnd);
             0
         }
+        WM_OVERLAY => {
+            // 抓帧线程只投消息，真正的 Win32 调用在这里（UI 线程）做
+            sync_overlay(hwnd);
+            0
+        }
         frame::WM_FRAME => {
             // 只处理活动任务的帧；目标窗口变了就把注入目标同步过去
             let id = w;
@@ -935,7 +998,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 /// 客户端坐标 → Agent 桌面坐标（扣掉标签栏与 letterbox 黑边、按缩放反算），并记录虚拟光标位置。
-fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
+pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let sp = frame::active()?;
     let mut s = sp.lock().ok()?;
     if s.w == 0 || s.h == 0 || (s.data.is_empty() && !thumb::mode()) {
@@ -1052,32 +1115,55 @@ fn redraw_overlay(ov: HWND) {
 
 /// 不依赖重绘：抓帧线程（缩略图模式）也会定时调它，保证光标不用等 WM_PAINT 才动
 pub(crate) fn sync_overlay(pip: HWND) {
+    // 覆盖层窗口属于**创建它的线程**。抓帧线程直接 SetWindowPos 会让系统给 UI 线程发 WM_WINDOWPOSCHANGING，
+    // 而 UI 线程此时可能正拿着帧锁等这个调用 —— 两边互等就整程序假死（实测踩到）。
+    // 所以：非 UI 线程一律只投一条消息，真正的 Win32 调用交给 UI 线程。
+    let is_ui = MAIN_TID.load(Ordering::Relaxed) == unsafe { GetCurrentThreadId() } as usize;
+    if !is_ui {
+        request_overlay(pip);
+        return;
+    }
     let mut rc = RECT::default();
     let _ = unsafe { GetClientRect(pip, &mut rc) };
     update_overlay(pip, rc.width(), rc.height());
+}
+
+/// 请求 UI 线程刷新一次光标覆盖层（线程安全，只投消息）
+pub(crate) fn request_overlay(pip: HWND) {
+    if pip.is_null() {
+        return;
+    }
+    unsafe {
+        PostMessageW(pip, WM_OVERLAY, 0, 0);
+    }
 }
 
 fn update_overlay(pip: HWND, cw: i32, ch: i32) {
     let Some(sp) = frame::active() else {
         return;
     };
-    let Ok(s) = sp.lock() else { return };
-    if s.w == 0 || s.h == 0 {
-        return;
-    }
+    // 只在锁内拷快照：后面全是 SetWindowPos 这类可能给别的线程发消息的调用，
+    // 拿着帧锁做这些会把抓帧线程/UI 线程卡成互等。
+    let (w, h, cursor, rect) = {
+        let Ok(s) = sp.lock() else { return };
+        if s.w == 0 || s.h == 0 {
+            return;
+        }
+        (s.w, s.h, s.cursor, s.rect)
+    };
     let ov = ensure_overlay();
     if ov.is_null() {
         return;
     }
-    let dst = thumb::dst_rect(cw, ch, s.w as i32, s.h as i32);
-    let fx = (s.cursor.x - s.rect.left) as f64 / s.w as f64;
-    let fy = (s.cursor.y - s.rect.top) as f64 / s.h as f64;
+    let dst = thumb::dst_rect(cw, ch, w as i32, h as i32);
+    let fx = (cursor.x - rect.left) as f64 / w as f64;
+    let fy = (cursor.y - rect.top) as f64 / h as f64;
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     if n < 5 {
         util::log(&format!(
             "[overlay] 第{n}次同步 cursor=({},{}) rect=({},{}) {}x{} dst=({},{}) {}x{} f=({fx:.3},{fy:.3})",
-            s.cursor.x, s.cursor.y, s.rect.left, s.rect.top, s.w, s.h,
+            cursor.x, cursor.y, rect.left, rect.top, w, h,
             dst.left, dst.top, dst.width(), dst.height()
         ));
     }
@@ -1250,19 +1336,33 @@ fn paint(hwnd: HWND) {
 
 /// 跨进程读控件文本：WM_GETTEXT / WM_GETTEXTLENGTH 是系统特批会做跨进程编组的两个消息，
 /// 直接传本进程缓冲区即可（其它带指针的消息不行，必须 VirtualAllocEx）。
-fn get_text(h: usize) -> Option<String> {
+pub(crate) fn get_text(h: usize) -> Option<String> {
     if h == 0 {
         return None;
     }
     let mut buf = [0u16; 512];
-    let n = unsafe {
-        SendMessageW(
+    // 跨桌面/跨进程 SendMessage 在目标线程卡住时会无限等（实测 ctl 的 read 因此挂死），
+    // 一律用带超时的版本，并要求"目标无响应就放弃"。
+    let mut res: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
             h as HWND,
             WM_GETTEXT,
             buf.len() - 1,
             buf.as_mut_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            300,
+            &mut res,
         )
     };
+    if ok == 0 {
+        let e = unsafe { GetLastError() };
+        util::log(&format!(
+            "[read] 取文本超时/失败 hwnd=0x{h:x} err={e}（已放弃，不再阻塞）"
+        ));
+        return None;
+    }
+    let n = res as i32;
     if n <= 0 {
         return None;
     }
