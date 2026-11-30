@@ -58,6 +58,7 @@ pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -79,6 +80,8 @@ pub const SW_SHOW: i32 = 5;
 
 // ---- ShowWindow / process ----
 pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+/// 必须加：否则控制台子进程（cmd）会挂到父进程的控制台上，**不会在自己桌面上建窗口**
+pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
 
 // ---- input ----
@@ -270,6 +273,26 @@ pub struct INPUT {
     pub u: INPUT_UNION,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUITHREADINFO {
+    pub cbSize: u32,
+    pub flags: u32,
+    pub hwndActive: HWND,
+    pub hwndFocus: HWND,
+    pub hwndCapture: HWND,
+    pub hwndMenuOwner: HWND,
+    pub hwndMoveSize: HWND,
+    pub hwndCaret: HWND,
+    pub rcCaret: RECT,
+}
+
+impl Default for GUITHREADINFO {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetLastError() -> u32;
@@ -317,6 +340,17 @@ extern "system" {
         lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
         lParam: LPARAM,
     ) -> BOOL;
+    pub fn EnumChildWindows(
+        hWndParent: HWND,
+        lpfn: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lParam: LPARAM,
+    ) -> BOOL;
+    pub fn GetParent(hWnd: HWND) -> HWND;
+    pub fn GetFocus() -> HWND;
+    /// 跨进程拿"那个线程当前焦点在哪个控件"，这是消息注入能不能真的打进输入框的关键
+    pub fn GetGUIThreadInfo(idThread: u32, pgui: *mut GUITHREADINFO) -> BOOL;
+    /// 只在"已 SetThreadDesktop 到目标桌面"的线程里才有意义：按屏幕坐标命中最内层窗口
+    pub fn WindowFromPoint(Point: POINT) -> HWND;
 
     pub fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> ATOM;
     pub fn CreateWindowExW(
@@ -353,6 +387,7 @@ extern "system" {
     pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
+    pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> isize;
     pub fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     pub fn SetCapture(hWnd: HWND) -> HWND;
@@ -361,6 +396,8 @@ extern "system" {
     pub fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: BOOL) -> BOOL;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     pub fn GetForegroundWindow() -> HWND;
     pub fn PrintWindow(hWnd: HWND, hdcBlt: HDC, nFlags: u32) -> BOOL;
     pub fn GetDC(hWnd: HWND) -> HDC;
@@ -369,6 +406,8 @@ extern "system" {
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
     pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
+    pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
 }
 
 #[link(name = "gdi32")]
@@ -435,4 +474,21 @@ pub fn get_xy(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam & 0xFFFF) as u16 as i16 as i32;
     let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
     (x, y)
+}
+
+pub fn mk_lparam(x: i32, y: i32) -> LPARAM {
+    (((y as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF)) as isize
+}
+
+/// 原型级 vk → 字符（不处理 Shift/大小写，够验证链路用）
+pub fn vk_to_char(vk: u16) -> Option<u16> {
+    match vk {
+        0x41..=0x5A => Some(b'a' as u16 + (vk - 0x41)),
+        0x30..=0x39 => Some(b'0' as u16 + (vk - 0x30)),
+        0x20 => Some(b' ' as u16),
+        0x08 => Some(0x08),
+        0x0D => Some(0x0D),
+        0x09 => Some(0x09),
+        _ => None,
+    }
 }

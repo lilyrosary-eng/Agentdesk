@@ -1,4 +1,5 @@
 target/
 *.log
 frame_*.bmp
+_frame_*.png
 

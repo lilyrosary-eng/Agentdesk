@@ -1,8 +1,11 @@
-//! 输入注入：一条独立的"桌面绑定线程"。
+//! 输入注入：一条独立的"桌面绑定线程" + 两条注入路径。
 //!
-//! 铁律：`SetThreadDesktop` 必须在**该线程创建任何窗口/钩子之前**调用，
-//! 否则会稳定失败 `ERROR_BUSY(170)`——并且失败后 `SendInput` 会静默打偏。
-//! 所以这里专门开一条干净线程，一辈子不建窗口，只收指令。
+//! 实测结论（本机 Windows 11 24H2）：
+//!   1. `SetThreadDesktop(AgentDesk)` 能成功，但 `SendInput` 一律返回 `ERROR_ACCESS_DENIED(5)`
+//!      —— 因为 SendInput 只往**当前会话的输入桌面**注射，隐藏桌面不是输入桌面。
+//!   2. 所以必须有第二条路：`PostMessage` 直接往目标窗口投鼠标/键盘消息。它绕过输入队列，
+//!      不要求桌面是活动桌面，代价是对"只认 RawInput / 只吃真实设备事件"的程序无效。
+//!   3. 生产级要覆盖 UAC 与游戏，得上虚拟 HID / 注入驱动（设备级），那是另一条工程量。
 
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
@@ -22,12 +25,22 @@ impl DeskPtr {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    /// 当前要操作的目标窗口（抓帧线程挑出来的那个）
+    Target(usize),
     /// 绝对坐标（Agent 桌面坐标系）
     Move(i32, i32),
     Button { right: bool, down: bool },
     Wheel(i32),
     Key { vk: u16, scan: u16, ext: bool, up: bool },
     Focus(usize),
+}
+
+struct Inj {
+    target: usize,
+    last: (i32, i32),
+    use_post: bool,
+    post_logged: bool,
+    key_logged: bool,
 }
 
 pub fn start(desk: HDESK) -> Sender<Action> {
@@ -38,7 +51,7 @@ pub fn start(desk: HDESK) -> Sender<Action> {
         let ok = unsafe { SetThreadDesktop(hd) };
         let err = unsafe { GetLastError() };
         if ok == 0 {
-            log(&format!("[input] 致命：SetThreadDesktop 失败 err={err}，后续注入会打偏"));
+            log(&format!("[input] 警告：SetThreadDesktop 失败 err={err}（句柄定位可能不准）"));
         } else {
             let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
             let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
@@ -47,14 +60,35 @@ pub fn start(desk: HDESK) -> Sender<Action> {
                 hd as usize
             ));
         }
+
+        let mut st = Inj { target: 0, last: (0, 0), use_post: false, post_logged: false, key_logged: false };
         while let Ok(a) = rx.recv() {
-            if let Err(e) = unsafe { apply(a) } {
+            if let Err(e) = apply(&mut st, a) {
                 log(&format!("[input] 注入失败 {a:?} err={e}"));
             }
         }
         log("[input] 线程退出");
     });
     tx
+}
+
+fn apply(st: &mut Inj, a: Action) -> Result<(), u32> {
+    if st.use_post {
+        return post_apply(st, a);
+    }
+    match unsafe { native_apply(st, a) } {
+        Ok(()) => Ok(()),
+        Err(5) => {
+            // ACCESS_DENIED：非输入桌面，SendInput 不可用 → 一次性降级
+            if !st.post_logged {
+                log("[input] SendInput 被拒(err=5，隐藏桌面不是输入桌面) → 降级为消息注入");
+                st.post_logged = true;
+            }
+            st.use_post = true;
+            post_apply(st, a)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 unsafe fn send(inputs: &[INPUT]) -> Result<(), u32> {
@@ -69,9 +103,16 @@ unsafe fn send(inputs: &[INPUT]) -> Result<(), u32> {
     Ok(())
 }
 
-unsafe fn apply(a: Action) -> Result<(), u32> {
+unsafe fn native_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
     match a {
-        Action::Move(x, y) => move_abs(x, y),
+        Action::Target(x) => {
+            st.target = x;
+            Ok(())
+        }
+        Action::Move(x, y) => {
+            st.last = (x, y);
+            move_abs(x, y)
+        }
         Action::Button { right, down } => {
             let flag = match (right, down) {
                 (false, true) => MOUSEEVENTF_LEFTDOWN,
@@ -107,7 +148,6 @@ unsafe fn apply(a: Action) -> Result<(), u32> {
             if up {
                 flags |= KEYEVENTF_KEYUP;
             }
-            // 少数键（如中文输入法相关）scancode 可能为 0，退回 VK 模式
             let (wvk, wscan, flags) = if scan == 0 {
                 (vk, 0, flags & !KEYEVENTF_SCANCODE)
             } else {
@@ -165,4 +205,138 @@ unsafe fn move_abs(x: i32, y: i32) -> Result<(), u32> {
             },
         },
     }])
+}
+
+/// 消息注入：往目标窗口投消息，不要求桌面是输入桌面。
+/// 三个必须做对的细节：
+///   1. 鼠标要投给**命中的最内层窗口**（WindowFromPoint），不是顶层窗口；
+///   2. 键盘要投给**目标线程的焦点控件**（GetGUIThreadInfo），不是顶层窗口；
+///   3. 真正的 PostMessage 交给**未绑定桌面**的投递线程做——绑定线程投字会插两遍（见 start() 注释）。
+fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
+    let top = st.target as HWND;
+    unsafe {
+        match a {
+            Action::Target(x) => {
+                st.target = x;
+                Ok(())
+            }
+            Action::Move(x, y) => {
+                st.last = (x, y);
+                let h = hit_window(x, y).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
+                let mut pt = POINT { x, y };
+                ScreenToClient(h, &mut pt);
+                post(h, WM_MOUSEMOVE, 0, mk_lparam(pt.x, pt.y));
+                Ok(())
+            }
+            Action::Button { right, down } => {
+                let (x, y) = st.last;
+                let h = hit_window(x, y).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
+                let (msg, wp) = match (right, down) {
+                    (false, true) => (WM_LBUTTONDOWN, 1usize),
+                    (false, false) => (WM_LBUTTONUP, 0),
+                    (true, true) => (WM_RBUTTONDOWN, 2),
+                    (true, false) => (WM_RBUTTONUP, 0),
+                };
+                let mut pt = POINT { x, y };
+                ScreenToClient(h, &mut pt);
+                post(h, msg, wp, mk_lparam(pt.x, pt.y));
+                Ok(())
+            }
+            Action::Wheel(delta) => {
+                let (x, y) = st.last;
+                let h = hit_window(x, y).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
+                // wParam 高字 = 滚动量，低字 = 键状态
+                let wp = ((delta as isize) << 16) as WPARAM;
+                post(h, WM_MOUSEWHEEL, wp, 0);
+                Ok(())
+            }
+            Action::Key { vk, scan, up, .. } => {
+                let h = focus_of(top).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
+                // 可打印键/回车/Tab/退格 → WM_CHAR（插入语义）；其余 → WM_KEYDOWN/WM_KEYUP。
+                // 不要两个都投：那会一个字插两遍。
+                if !up {
+                    if let Some(ch) = vk_to_char(vk) {
+                        if !st.key_logged {
+                            st.key_logged = true;
+                            log(&format!(
+                                "[input] 键盘目标 hwnd=0x{:x} cls='{}' top=0x{:x} top_cls='{}'",
+                                h as usize,
+                                crate::desktop::window_class(h),
+                                top as usize,
+                                crate::desktop::window_class(top)
+                            ));
+                        }
+                        post(h, WM_CHAR, ch as usize, 1);
+                        return Ok(());
+                    }
+                } else if vk_to_char(vk).is_some() {
+                    // 可打印键的"抬起"不再单独投：实测每次 KEYUP 也会让经典 Edit 插一次字，
+                    // 与前面的 WM_CHAR 叠加，就变成 "hheelllloo"。
+                    return Ok(());
+                }
+                let sc = if scan != 0 { scan } else { MapVirtualKeyW(vk as u32, 0) as u16 };
+                let lparam = (1 | ((sc as isize) << 16)) as LPARAM;
+                post(h, if up { WM_KEYUP } else { WM_KEYDOWN }, vk as usize, lparam);
+                Ok(())
+            }
+            Action::Focus(x) => {
+                st.target = x;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn post(h: HWND, msg: u32, wp: usize, lp: isize) {
+    if h.is_null() {
+        log(&format!("[input] 丢弃消息 0x{msg:x}：目标窗口为空"));
+        return;
+    }
+    let ok = unsafe { PostMessageW(h, msg, wp, lp) };
+    if ok == 0 {
+        let e = unsafe { GetLastError() };
+        log(&format!(
+            "[input] 投递失败 msg=0x{msg:x} hwnd=0x{:x} err={e}",
+            h as usize
+        ));
+    }
+}
+
+unsafe fn hit_window(x: i32, y: i32) -> Option<HWND> {
+    let h = WindowFromPoint(POINT { x, y });
+    if h.is_null() {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+/// 目标窗口所属线程的当前焦点控件（跨进程可用）。
+unsafe fn focus_of(hwnd: HWND) -> Option<HWND> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+    let mut gti = GUITHREADINFO::default();
+    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    if GetGUIThreadInfo(tid, &mut gti) == 0 {
+        return None;
+    }
+    if gti.hwndFocus.is_null() {
+        None
+    } else {
+        Some(gti.hwndFocus)
+    }
 }

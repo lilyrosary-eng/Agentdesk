@@ -27,10 +27,10 @@ use win::*;
 const CLASS_NAME: &str = "AgentDeskPipV1";
 const WIN_W: i32 = 1100;
 const WIN_H: i32 = 720;
-const DESKTOP_NAME: &str = "AgentDesk";
 
 static TX: Mutex<Option<std::sync::mpsc::Sender<Action>>> = Mutex::new(None);
 static PIP: AtomicIsize = AtomicIsize::new(0);
+static LAST_TARGET: AtomicIsize = AtomicIsize::new(0);
 
 fn send(a: Action) {
     if let Ok(g) = TX.lock() {
@@ -45,21 +45,34 @@ fn send(a: Action) {
 fn main() {
     util::init();
 
-    // ---- 参数：--launch <exe> [args...] ----
+    // ---- 参数：--launch <exe> [args...] / --selftest ----
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut exe = String::from("cmd.exe");
+    let mut exe = String::from("notepad.exe");
     let mut extra: Vec<String> = Vec::new();
+    let mut selftest = false;
+    let mut after_launch = false;
     let mut i = 0;
     while i < argv.len() {
-        if argv[i] == "--launch" && i + 1 < argv.len() {
-            exe = argv[i + 1].clone();
-            i += 2;
+        let a = argv[i].clone();
+        if a == "--launch" {
+            if i + 1 < argv.len() {
+                exe = argv[i + 1].clone();
+                after_launch = true;
+                i += 2;
+                continue;
+            }
+            util::log("[main] --launch 后面缺少程序路径，忽略");
+        } else if a == "--selftest" {
+            selftest = true;
+        } else if after_launch && !a.starts_with("--") {
+            extra.push(a);
         } else {
-            extra.push(argv[i].clone());
-            i += 1;
+            // 关键：未知参数绝不能透传给目标程序，否则 it 会把它当文件名/命令解析
+            util::log(&format!("[main] 忽略未知参数 {a}"));
         }
+        i += 1;
     }
-    util::log(&format!("[main] 目标程序 = {exe} {extra:?}"));
+    util::log(&format!("[main] 目标程序 = {exe} {extra:?} selftest={selftest}"));
 
     unsafe {
         let ok = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -112,14 +125,17 @@ fn main() {
     PIP.store(hwnd as isize, Ordering::SeqCst);
 
     // ---- 2) 建 Agent 桌面 + 在其中起目标程序 ----
-    let hdesk = match desktop::create(DESKTOP_NAME) {
+    // 桌面名带 pid：CreateDesktopW 遇到同名桌面会直接返回旧句柄，
+    // 用固定名会导致上一轮没清干净时把旧窗口一起"继承"过来。
+    let desk_name = format!("AgentDesk-{}", std::process::id());
+    let hdesk = match desktop::create(&desk_name) {
         Ok(h) => h,
         Err(_) => {
             util::log("[main] 建桌面失败，退出");
             return;
         }
     };
-    let pi = match desktop::launch(DESKTOP_NAME, &exe, &extra) {
+    let pi = match desktop::launch(&desk_name, &exe, &extra) {
         Ok(p) => p,
         Err(_) => {
             util::log("[main] 目标程序启动失败，先显示空桌面（可用 --launch 指定）");
@@ -128,7 +144,7 @@ fn main() {
     };
     let mut job = desktop::Job {
         desk: hdesk,
-        desk_name: DESKTOP_NAME.to_string(),
+        desk_name: desk_name.clone(),
         pi,
         launched: exe.clone(),
     };
@@ -143,6 +159,7 @@ fn main() {
         let desk = hdesk as usize;
         std::thread::spawn(move || {
             unsafe { Sleep(1500) };
+            desktop::dump_windows(desk as HDESK, "1.5s");
             match desktop::top_window(desk as HDESK) {
                 Some((h, _)) => {
                     util::log(&format!(
@@ -159,6 +176,49 @@ fn main() {
     }
 
     capture::start(hdesk, hwnd);
+
+    // ---- 3.5) 自检：走**生产路径**（Target + Focus + Key）打一串字符，再落帧 ----
+    if selftest {
+        let tx3 = tx.clone();
+        let desk = hdesk as usize;
+        std::thread::spawn(move || {
+            unsafe { Sleep(2500) };
+            let Some((h, _)) = desktop::top_window(desk as HDESK) else {
+                util::log("[selftest] 没找到可用窗口，放弃");
+                return;
+            };
+            util::log(&format!(
+                "[selftest] 目标 0x{:x} title='{}'",
+                h as usize,
+                desktop::window_title(h)
+            ));
+            for (kh, kc, _) in desktop::children(h).iter().take(6) {
+                util::log(&format!("[selftest]   子控件 0x{kh:x} cls='{kc}'"));
+            }
+            let _ = tx3.send(Action::Target(h as usize));
+            let _ = tx3.send(Action::Focus(h as usize));
+            unsafe { Sleep(500) };
+            for ch in "hello agentdesk".chars() {
+                let vk = ch.to_ascii_uppercase() as u16;
+                let _ = tx3.send(Action::Key { vk, scan: 0, ext: false, up: false });
+                let _ = tx3.send(Action::Key { vk, scan: 0, ext: false, up: true });
+                unsafe { Sleep(50) };
+            }
+            unsafe { Sleep(1500) };
+            if let Some((eh, _, _)) = desktop::children(h)
+                .iter()
+                .find(|(_, c, _)| c.contains("Edit") || c.contains("RICHEDIT"))
+            {
+                let n = unsafe { SendMessageW(*eh as HWND, WM_GETTEXTLENGTH, 0, 0) };
+                util::log(&format!(
+                    "[selftest] 文本控件 0x{:x} 当前长度={} （投了 15 个字符）",
+                    eh, n
+                ));
+            }
+            frame::dump_bmp("selftest");
+            util::log("[selftest] 落帧完成");
+        });
+    }
 
     // ---- 4) 显示 + 消息循环 ----
     unsafe {
@@ -195,6 +255,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         frame::WM_FRAME => {
+            // 目标窗口可能换（切前后台/新弹窗），变了就把注入目标同步过去
+            let h = SHARED.lock().map(|s| s.hwnd).unwrap_or(0);
+            if h != 0 && h as isize != LAST_TARGET.swap(h as isize, Ordering::Relaxed) {
+                send(Action::Target(h));
+            }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }

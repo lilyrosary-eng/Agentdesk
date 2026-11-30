@@ -71,7 +71,7 @@ pub fn launch(desk_name: &str, exe: &str, extra: &[String]) -> Result<PROCESS_IN
             std::ptr::null::<c_void>(),
             std::ptr::null::<c_void>(),
             0,
-            CREATE_UNICODE_ENVIRONMENT,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
             std::ptr::null::<c_void>(),
             std::ptr::null(),
             &si,
@@ -120,6 +120,58 @@ pub fn top_window(desk: HDESK) -> Option<(HWND, RECT)> {
         EnumDesktopWindows(desk, Some(pick_cb), &mut slot as *mut _ as LPARAM);
     }
     slot
+}
+
+unsafe extern "system" fn dump_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let v = &mut *(lparam as *mut Vec<(usize, String, String, RECT, i32, i32)>);
+    if v.len() >= 40 {
+        return 0;
+    }
+    let mut rc = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut rc);
+    v.push((
+        hwnd as usize,
+        window_class(hwnd),
+        window_title(hwnd),
+        rc,
+        IsWindowVisible(hwnd),
+        GetWindowLongW(hwnd, GWL_STYLE),
+    ));
+    1
+}
+
+/// 调试用：把目标桌面上所有顶层窗口（不做任何过滤）打出来。
+pub fn dump_windows(desk: HDESK, tag: &str) {
+    let mut v: Vec<(usize, String, String, RECT, i32, i32)> = Vec::new();
+    let ok = unsafe { EnumDesktopWindows(desk, Some(dump_cb), &mut v as *mut _ as LPARAM) };
+    log(&format!(
+        "[desk] {tag} EnumDesktopWindows(ok={ok}) 共 {} 个顶层窗口",
+        v.len()
+    ));
+    for (h, cls, title, rc, vis, style) in v.iter() {
+        log(&format!(
+            "[desk]   hwnd=0x{h:x} cls='{cls}' title='{title}' rect=({},{},{},{}) visible={vis} style=0x{:08x}",
+            rc.left, rc.top, rc.right, rc.bottom, style
+        ));
+    }
+}
+
+unsafe extern "system" fn child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let v = &mut *(lparam as *mut Vec<(usize, String, String)>);
+    if v.len() >= 80 {
+        return 0;
+    }
+    v.push((hwnd as usize, window_class(hwnd), window_title(hwnd)));
+    1
+}
+
+/// 枚举所有后代控件（递归）。文本注入通常要打到内层 Edit，而不是顶层窗口。
+pub fn children(parent: HWND) -> Vec<(usize, String, String)> {
+    let mut v: Vec<(usize, String, String)> = Vec::new();
+    unsafe {
+        EnumChildWindows(parent, Some(child_cb), &mut v as *mut _ as LPARAM);
+    }
+    v
 }
 
 pub fn window_title(hwnd: HWND) -> String {
