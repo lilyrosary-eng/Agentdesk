@@ -33,7 +33,16 @@ pub fn init() {
 
 pub fn log(msg: &str) {
     let ms = START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0);
-    println!("[{:>7}ms] {}", ms, msg);
+    // 不能用 println!：控制台注入通道会 FreeConsole，届时标准输出句柄失效，
+    // println! 写失败会直接 panic，把整个进程带下去。这里改成可失败写入。
+    // 另外：挂上目标控制台以后，标准输出指向的就是目标终端，再打日志等于往人家屏幕写字
+    // → 只写文件。
+    if !crate::conin::attached() {
+        use std::io::Write;
+        let out = std::io::stdout();
+        let mut g = out.lock();
+        let _ = writeln!(g, "[{:>7}ms] {}", ms, msg);
+    }
     if let Ok(mut g) = LOG.lock() {
         if let Some(f) = g.as_mut() {
             use std::io::Write;

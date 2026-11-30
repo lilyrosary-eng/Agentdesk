@@ -163,23 +163,27 @@ fn capture_loop(
 
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
             if crate::thumb::mode() {
-                ensure_thumb(&mut thumb, pip, hwnd, rc, task_id);
+                // 帧内容和映射必须同源：DWM 合成的是**可见表面**，而 GetWindowRect 带着
+                // Win10 起那圈不可见缩放边框（250% 下每边 16~20 物理像素），拿它做映射就是
+                // "点哪儿都偏一点、越靠边越偏"。这里统一改成可见矩形。
+                let vr = crate::thumb::visible_rect(hwnd);
+                ensure_thumb(&mut thumb, pip, hwnd, vr, task_id);
                 // 标题必须在锁外取：window_title 是跨进程 GetWindowTextW，目标线程一忙就把锁拖住，
                 // 而 UI 线程拿着 APP 锁等这把锁 → 整个程序假死（实测踩到过一次）。
                 let title = crate::desktop::window_title(hwnd);
                 if let Ok(mut s) = shared.lock() {
                     s.hwnd = hwnd as usize;
-                    s.rect = rc;
+                    s.rect = vr;
                     s.title = title;
-                    s.w = rc.width().max(1) as u32;
-                    s.h = rc.height().max(1) as u32;
+                    s.w = vr.width().max(1) as u32;
+                    s.h = vr.height().max(1) as u32;
                     s.data.clear();
                     // 只在"光标还不知道在哪儿"时给个初值；之后一律交给 cursor_track 线程，
                     // 否则每 250ms 就把真光标位置覆盖成窗口中心，看起来就是"光标一秒动一次"。
                     if s.cursor.x < 0 || s.cursor.y < 0 {
                         s.cursor = POINT {
-                            x: rc.left + rc.width() / 2,
-                            y: rc.top + rc.height() / 2,
+                            x: vr.left + vr.width() / 2,
+                            y: vr.top + vr.height() / 2,
                         };
                     }
                 }

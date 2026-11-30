@@ -21,6 +21,56 @@ pub fn mode() -> bool {
     MODE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// 窗口**可见**表面矩形。失败就退回 `GetWindowRect`，但一定打日志说明用的是哪个，
+/// 免得以后又出现"画面和映射不同源、错了还查不出来"。
+pub fn visible_rect(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) };
+    let mut vr = RECT::default();
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut vr as *mut RECT as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr == 0 && vr.width() > 0 && vr.height() > 0 {
+        // 这条以前每 250ms 刷一次（抓帧循环每轮都调），日志被冲得没法看。
+        // 只在"窗口矩形真的变了"时打一次，够诊断又安静。
+        if vr != rc {
+            static LAST: std::sync::Mutex<Option<RECT>> = std::sync::Mutex::new(None);
+            let changed = match LAST.lock() {
+                Ok(g) => *g != Some(vr),
+                Err(_) => true,
+            };
+            if changed {
+                if let Ok(mut g) = LAST.lock() {
+                    *g = Some(vr);
+                }
+                log(&format!(
+                    "[geom] 可见矩形 {}x{} @({},{}) ≠ GetWindowRect {}x{} @({},{})，差 (l{},t{},r{},b{}) → 用可见矩形",
+                    vr.width(),
+                    vr.height(),
+                    vr.left,
+                    vr.top,
+                    rc.width(),
+                    rc.height(),
+                    rc.left,
+                    rc.top,
+                    vr.left - rc.left,
+                    vr.top - rc.top,
+                    rc.right - vr.right,
+                    rc.bottom - vr.bottom
+                ));
+            }
+        }
+        return vr;
+    }
+    log(&format!("[geom] DwmGetWindowAttribute 失败 hr=0x{hr:08x}，退回 GetWindowRect"));
+    rc
+}
+
 pub struct Thumb {
     handle: isize,
 }
@@ -34,11 +84,30 @@ pub fn attach(src: HWND, dst: HWND, rc: RECT) -> Option<Thumb> {
     }
     let t = Thumb { handle: h };
     t.set(rc, true);
+    // 把"源到底多大"量出来，这是映射几何唯一可信的锚点
+    let mut sz = SIZE::default();
+    let q = unsafe { DwmQueryThumbnailSourceSize(h, &mut sz) };
+    let win = visible_rect(src);
     log(&format!(
         "[thumb] 已注册缩略图 handle=0x{h:x} src=0x{:x} dest={}x{}",
         src as usize,
         rc.width(),
         rc.height()
+    ));
+    let same = q == 0 && sz.cx == win.width() && sz.cy == win.height();
+    log(&format!(
+        "[geom] 源尺寸(QueryThumbnailSourceSize) hr=0x{q:08x} {}x{} ｜ 可见矩形 {}x{} ｜ 差异 ({},{}) → {}",
+        sz.cx,
+        sz.cy,
+        win.width(),
+        win.height(),
+        sz.cx - win.width(),
+        sz.cy - win.height(),
+        if same {
+            "一致（映射用可见矩形即精确）"
+        } else {
+            "不一致（映射按可见矩形缩放，会有轻微比例差，已记录）"
+        }
     ));
     Some(t)
 }

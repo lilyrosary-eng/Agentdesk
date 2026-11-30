@@ -46,9 +46,47 @@ struct Inj {
     post_logged: bool,
     key_logged: bool,
     move_logged: bool,
+    /// 目标是控制台时的宿主 pid（0 = 不是控制台）。控制台只读输入缓冲区，
+    /// 窗口消息对它无效（实测 `WM_CHAR` 投进去命令根本不执行），必须走 `WriteConsoleInput`。
+    con_pid: u32,
+    con_logged: bool,
     /// 沿这块桌面的共享态：Move 之后要把光标位置写回，并通知 UI 线程挪覆盖层
     shared: Arc<Mutex<Shared>>,
     pip: HWND,
+}
+
+/// 控制台窗口的类名特征（经典 conhost 是 ConsoleWindowClass，Windows Terminal 另一套）
+fn console_pid_of(top: HWND) -> u32 {
+    if top.is_null() {
+        return 0;
+    }
+    let cls = crate::desktop::window_class(top).to_ascii_lowercase();
+    let is_con = cls.contains("console") || cls.contains("terminal") || cls.contains("cascadia");
+    if !is_con {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(top, &mut pid) };
+    pid
+}
+
+/// 换目标窗口时同步刷新控制台判定（Target / Focus 两条路都要走这里）
+fn set_target(st: &mut Inj, x: usize) -> Result<(), u32> {
+    st.target = x;
+    let pid = console_pid_of(x as HWND);
+    if pid != st.con_pid {
+        st.con_pid = pid;
+        if pid != 0 && !st.con_logged {
+            st.con_logged = true;
+            log(&format!(
+                "[input] 目标判定为控制台（class='{}' pid={pid}）→ 键入改走 WriteConsoleInput",
+                crate::desktop::window_class(x as HWND)
+            ));
+        } else if pid == 0 {
+            log("[input] 目标不是控制台，回到窗口消息注入");
+        }
+    }
+    Ok(())
 }
 
 pub fn start(desk: HDESK, shared: Arc<Mutex<Shared>>, pip: HWND) -> Sender<Action> {
@@ -78,6 +116,8 @@ pub fn start(desk: HDESK, shared: Arc<Mutex<Shared>>, pip: HWND) -> Sender<Actio
             post_logged: false,
             key_logged: false,
             move_logged: false,
+            con_pid: 0,
+            con_logged: false,
             shared,
             pip: pip_addr as HWND,
         };
@@ -92,8 +132,15 @@ pub fn start(desk: HDESK, shared: Arc<Mutex<Shared>>, pip: HWND) -> Sender<Actio
 }
 
 fn apply(st: &mut Inj, a: Action) -> Result<(), u32> {
-    // 字符走消息注入：SendInput 只能打键盘布局里有的键，中文/符号必然丢
-    if matches!(a, Action::Char(_)) {
+    // 目标切换与注入路径无关，在这里统一处理，顺便判定"这个目标是不是控制台"
+    match a {
+        Action::Target(x) | Action::Focus(x) => return set_target(st, x),
+        _ => {}
+    }
+    // 字符走消息注入：SendInput 只能打键盘布局里有的键，中文/符号必然丢；
+    // 控制台目标同理 —— 它只读输入缓冲区，消息和 SendInput 都无效，必须走 WriteConsoleInput，
+    // 而那条路也只在 post_apply 里分流（native 分支用的是设备输入）。
+    if st.con_pid != 0 || matches!(a, Action::Char(_)) {
         return post_apply(st, a);
     }
     if st.use_post {
@@ -263,7 +310,7 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                     s.cursor = POINT { x, y };
                 }
                 crate::request_overlay(st.pip);
-                let h = hit_window(x, y).unwrap_or(top);
+                let h = hit_window(top, x, y).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);
                 }
@@ -274,7 +321,7 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
             }
             Action::Button { right, down } => {
                 let (x, y) = st.last;
-                let h = hit_window(x, y).unwrap_or(top);
+                let h = hit_window(top, x, y).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);
                 }
@@ -287,11 +334,21 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 let mut pt = POINT { x, y };
                 ScreenToClient(h, &mut pt);
                 post(h, msg, wp, mk_lparam(pt.x, pt.y));
+                if down {
+                    // 每次按下都留一条账：点在哪 → 命中哪个类 → 客户区坐标是多少。
+                    // 点击频率低，不会淹日志；出问题时这一行就是"尺子"。
+                    log(&format!(
+                        "[input] 点击：屏幕({x},{y}) → {} 客户区({},{}) msg=0x{msg:x}",
+                        crate::win::class_of(h),
+                        pt.x,
+                        pt.y
+                    ));
+                }
                 Ok(())
             }
             Action::Wheel(delta) => {
                 let (x, y) = st.last;
-                let h = hit_window(x, y).unwrap_or(top);
+                let h = hit_window(top, x, y).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);
                 }
@@ -301,6 +358,14 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 Ok(())
             }
             Action::Key { vk, scan, up, .. } => {
+                if st.con_pid != 0 {
+                    // 控制台：连 vk 都不用映射成消息，直接写输入缓冲区
+                    return if up {
+                        Ok(())
+                    } else {
+                        crate::conin::press_key(st.con_pid, vk, true)
+                    };
+                }
                 let h = focus_of(top).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);
@@ -337,6 +402,10 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 Ok(())
             }
             Action::Char(c) => {
+                if st.con_pid != 0 {
+                    // 控制台的字符只认输入缓冲区里的 KEY_EVENT（UnicodeChar）
+                    return crate::conin::type_text(st.con_pid, &char::from_u32(c as u32).map(String::from).unwrap_or_default()).map(|_| ());
+                }
                 let h = focus_of(top).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);
@@ -363,13 +432,63 @@ fn post(h: HWND, msg: u32, wp: usize, lp: isize) {
     }
 }
 
-unsafe fn hit_window(x: i32, y: i32) -> Option<HWND> {
-    let h = WindowFromPoint(POINT { x, y });
-    if h.is_null() {
-        None
-    } else {
-        Some(h)
+/// 在**目标窗口树内**自顶向下找最内层窗口。
+///
+/// 这里曾经用 `WindowFromPoint`，那是错的：它只查**调用者所在的那张桌面**，
+/// 目标窗口跑在隐藏桌面上，它根本看不见——跨桌面时会返回 null，或者返回主桌面上
+/// 同坐标的无关窗口（连 PiP 窗口自己都可能被返回）。拿那个句柄做 `ScreenToClient`，
+/// 换算出来就是错的客户区坐标，"点哪儿偏哪儿"、偏多少看运气。这就是用户报的点击错位。
+///
+/// `ChildWindowFromPointEx` 接受 hwnd 参数、按窗口树找，跨桌面可用，所以逐层下降即可。
+unsafe fn hit_in_tree(top: HWND, x: i32, y: i32) -> HWND {
+    if top.is_null() {
+        return top;
     }
+    let mut cur = top;
+    let mut depth = 0;
+    loop {
+        depth += 1;
+        if depth > 32 {
+            log(&format!("[input] 命中链超过 32 层，停在 0x{:x}", cur as usize));
+            break;
+        }
+        let mut cpt = POINT { x, y };
+        ScreenToClient(cur, &mut cpt);
+        let next = ChildWindowFromPointEx(
+            cur,
+            cpt,
+            SKIPINVISIBLE | SKIPDISABLED,
+        );
+        if next.is_null() || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// 命中窗口 + 打一次对账日志（把"尺子"也摆出来：点在哪、落到哪个类、客户区坐标是多少）
+unsafe fn hit_window(top: HWND, x: i32, y: i32) -> Option<HWND> {
+    let h = hit_in_tree(top, x, y);
+    if h.is_null() {
+        log(&format!("[input] 命中失败：WindowFromPoint/树内查找都没拿到 hwnd，点=({x},{y})"));
+        return None;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let mut cpt = POINT { x, y };
+        ScreenToClient(h, &mut cpt);
+        log(&format!(
+            "[input] 命中链：顶层=0x{:x}({}) → 最内层=0x{:x}({})，屏幕({x},{y}) → 客户区({},{})",
+            top as usize,
+            crate::win::class_of(top),
+            h as usize,
+            crate::win::class_of(h),
+            cpt.x,
+            cpt.y
+        ));
+    }
+    Some(h)
 }
 
 /// 目标窗口所属线程的当前焦点控件（跨进程可用）。

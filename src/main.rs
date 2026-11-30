@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 
 mod capture;
+mod conin;
 mod cursor;
 mod desktop;
 mod frame;
@@ -187,6 +188,8 @@ fn main() {
     let mut ctl_test = false;
     let mut pw_force = false;
     let mut cursortest = false;
+    let mut focustest = false;
+    let mut geomtest = false;
     let mut front = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
@@ -215,6 +218,12 @@ fn main() {
         } else if a == "--ctltest" {
             // 自检：程序自己连自己的控制接口，跑一遍 use/type/read/click，把结果写进日志
             ctl_test = true;
+        } else if a == "--focustest" {
+            // 自检：全程盯 GetForegroundWindow，证明"显示/驱动/取证"都没有抢用户前台
+            focustest = true;
+        } else if a == "--geomtest" {
+            // 自检：点 → 目标坐标 → 回推屏幕像素，验证"映射"和"绘制"用的是同一份几何
+            geomtest = true;
         } else if a == "--selftest" {
             selftest = true;
         } else if a == "--hivetest" {
@@ -358,21 +367,42 @@ fn main() {
     if cursortest {
         std::thread::spawn(cursor_test_thread);
     }
+    if focustest {
+        std::thread::spawn(focus_test_thread);
+    }
+    if geomtest {
+        std::thread::spawn(geom_test_thread);
+    }
     if hivetest {
         let n = task_count;
         std::thread::spawn(move || hivetest_thread(n));
     }
     // 自截图：AGENTDESK_SHOT=<毫秒>，从屏幕 DC 读自己的窗口（含 DWM 缩略图/覆盖层），避开外部脚本的 DPI 误差
+    // 取证首选用 ctl 的 `shot` 命令（完全不动窗口位置/Z 序）；这条线程只是无人值守时的兜底。
     if let Ok(ms) = std::env::var("AGENTDESK_SHOT") {
         if let Ok(ms) = ms.parse::<u64>() {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 let pip = pip_hwnd();
-                unsafe {
-                    ShowWindow(pip, SW_SHOW);
+                // 默认不动 Z 序（AGENTDESK_SHOT_TOP=1 才提上来）。
+                // 以前这里 TOPMOST + SetForegroundWindow，等于每次取证都把用户的前台抢走 ——
+                // 完全没必要：窗口本来就可见，BitBlt 屏幕 DC 不要求它是前台窗口。
+                if std::env::var("AGENTDESK_SHOT_TOP").as_deref() == Ok("1") {
                     let (sw, sh) = pip_size();
-                    SetWindowPos(pip, HWND_TOPMOST as HWND, (GetSystemMetrics(SM_CXSCREEN) - sw).max(0) / 2, 60, sw, sh, SWP_SHOWWINDOW);
-                    SetForegroundWindow(pip);
+                    unsafe {
+                        SetWindowPos(
+                            pip,
+                            HWND_TOP as HWND,
+                            (GetSystemMetrics(SM_CXSCREEN) - sw).max(0) / 2,
+                            60,
+                            sw,
+                            sh,
+                            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                        );
+                    }
+                    util::log("[shot] SHOT_TOP=1：只提 Z 序、不抢焦点（HWND_TOP + SWP_NOACTIVATE）");
+                } else {
+                    util::log("[shot] 不动 Z 序、不抢焦点，直接读屏幕 DC（被别的窗口挡住会截到遮挡物）");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(800));
                 match thumb::shot_window("pip") {
@@ -720,6 +750,171 @@ fn hivetest_thread(count: usize) {
         registry::close(h);
     }
 }
+/// 自检：全程盯 `GetForegroundWindow`，证明"显示窗口 / 注入驱动 / 提到 Z 序顶端 / 取证截图"
+/// 这一串动作里，键盘前台一次都没有落到本进程窗口上。
+/// 每个动作之后按 200/500/900/1400ms 连采四次 —— 抢前台往往是延迟发生的，
+/// 只采一次会把归因推到下一个动作上（第一版就是这么误判过一次）。
+/// 起点若已经是我们的窗口（用户手动点过），判"不确定"而不是假通过。
+fn focus_test_thread() {
+    use std::time::Duration;
+    let pip = pip_hwnd();
+    if pip.is_null() {
+        util::log("[focustest] 拿不到 PiP 窗口，跳过");
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut base_fg = 0usize;
+    let mut hits: Vec<String> = Vec::new();
+    let (ccx, ccy) = {
+        let mut rc = RECT::default();
+        unsafe { GetClientRect(pip, &mut rc) };
+        let th = tab_h();
+        (rc.width() / 2, th + (rc.height() - th) / 2)
+    };
+    let steps: [(&str, u32); 6] = [
+        ("起点", 1),
+        ("move", 2),
+        ("click", 3),
+        ("type", 4),
+        ("提Z序(不激活)", 5),
+        ("自截图", 0),
+    ];
+    for (tag, next) in steps {
+        let fg = unsafe { GetForegroundWindow() } as usize;
+        if base_fg == 0 {
+            base_fg = fg;
+            if fg == pip as usize {
+                util::log("[focustest] 起点前台就已经是本进程窗口（可能被手动点过）→ 判不确定");
+            }
+        }
+        match next {
+            1 => {
+                let _ = ctl::dispatch("move 800 600");
+            }
+            2 => {
+                let _ = ctl::dispatch(&format!("click {ccx} {ccy}"));
+            }
+            3 => {
+                let _ = ctl::dispatch("type abc");
+            }
+            4 => unsafe {
+                // 把窗口抬到普通层顶端，明确带 SWP_NOACTIVATE —— 这正是以前会抢焦点的那一步
+                SetWindowPos(
+                    pip,
+                    HWND_TOP as HWND,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            },
+            5 => {
+                let _ = thumb::shot_window("focustest");
+            }
+            _ => {}
+        }
+        // 动作后连采四次，谁第一次变成我们就记在谁头上
+        let mut stolen_at = 0u64;
+        for (i, d) in [200u64, 300, 400, 500].iter().enumerate() {
+            std::thread::sleep(Duration::from_millis(*d));
+            let now = unsafe { GetForegroundWindow() } as usize;
+            if now == pip as usize && stolen_at == 0 {
+                stolen_at = [200, 500, 900, 1400][i];
+            }
+        }
+        if stolen_at != 0 {
+            hits.push(format!("{tag}→+{stolen_at}ms"));
+        }
+        util::log(&format!(
+            "[focustest] 做完「{tag}」后 1.4 秒内：前台{}（本进程=0x{:x}）",
+            if stolen_at == 0 {
+                "始终不是本进程".to_string()
+            } else {
+                format!("在 +{stolen_at}ms 变成了本进程 ← 被抢")
+            },
+            pip as usize
+        ));
+    }
+    let same = base_fg != 0 && base_fg != pip as usize;
+    let verdict = if !same {
+        "不确定（起点就是本进程窗口）".to_string()
+    } else if hits.is_empty() {
+        "通过：全程没抢前台".to_string()
+    } else {
+        format!("不通过：{}", hits.join(", "))
+    };
+    util::log(&format!(
+        "[focustest] 结论={verdict}（起点前台 0x{base_fg:x}，命中 {} 处）",
+        hits.len()
+    ));
+}
+
+/// 自检：验证"点下去的位置"和"画出来的位置"是同一份几何。
+///
+/// 做法是走**两条独立的代码路径**再对账：
+///   A. 按画面分数 (fx,fy) 算出应点击的客户区像素 → `map_pointer` 映射成目标窗口坐标；
+///   B. 把目标坐标交回绘制侧的同一套公式（`update_overlay` 用的就是 dst_rect + 同一比例），
+///      算出光标精灵该落在哪个客户区像素；
+/// A 与 B 相差 ≤1px 才算通过。差多了就是"看得见的地方点不准"。
+fn geom_test_thread() {
+    use std::time::Duration;
+    std::thread::sleep(Duration::from_millis(2600));
+    let pip = pip_hwnd();
+    if pip.is_null() {
+        util::log("[geomtest] 拿不到 PiP 窗口，跳过");
+        return;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(pip, &mut rc) };
+    let (cw, ch_full) = (rc.width(), rc.height());
+    let (sw, sh, sr) = match frame::active().and_then(|s| s.lock().ok().map(|g| (g.w as i32, g.h as i32, g.rect))) {
+        Some((a, b, c)) => (a, b, c),
+        None => {
+            util::log("[geomtest] 还没有帧，跳过");
+            return;
+        }
+    };
+    let dst = thumb::dst_rect(cw, ch_full, sw, sh);
+    let (rl, rt) = (sr.left, sr.top);
+    util::log(&format!(
+        "[geomtest] 客户区 {cw}x{ch_full} 标签栏={} 源 {sw}x{sh} @({rl},{rt}) → dst {}x{} @({},{})",
+        tab_h(),
+        dst.width(),
+        dst.height(),
+        dst.left,
+        dst.top
+    ));
+    let mut bad = 0;
+    for (fx, fy) in [(0.5, 0.5), (0.25, 0.25), (0.75, 0.75), (0.1, 0.9), (0.9, 0.1)] {
+        let cx = dst.left + (fx * dst.width() as f64) as i32;
+        let cy = dst.top + (fy * dst.height() as f64) as i32;
+        let Some((dx, dy)) = map_pointer(pip, cx, cy) else {
+            util::log(&format!("[geomtest] ({fx},{fy}) 落不进画面区（cx={cx},cy={cy}）→ 不通过"));
+            bad += 1;
+            continue;
+        };
+        // B：绘制侧公式（dst_rect + 相对目标窗口的分数），与 update_overlay 完全同源
+        let bx = dst.left as f64 + ((dx - rl) as f64 / sw as f64) * dst.width() as f64;
+        let by = dst.top as f64 + ((dy - rt) as f64 / sh as f64) * dst.height() as f64;
+        let ex = (bx - cx as f64).abs();
+        let ey = (by - cy as f64).abs();
+        let ok = ex <= 1.0 && ey <= 1.0;
+        if !ok {
+            bad += 1;
+        }
+        util::log(&format!(
+            "[geomtest] 分数({fx:.2},{fy:.2}) 点({cx},{cy}) → 目标({dx},{dy}) → 画回({bx:.1},{by:.1}) 误差({ex:.1},{ey:.1}) {}",
+            if ok { "通过" } else { "不通过" }
+        ));
+    }
+    util::log(&format!(
+        "[geomtest] 结论={}（5 个采样点，失败 {bad} 个）",
+        if bad == 0 { "通过：映射与绘制同源" } else { "不通过" }
+    ));
+}
+
+
 fn cursor_test_thread() {
     use std::time::{Duration, Instant};
     std::thread::sleep(Duration::from_millis(2500));
@@ -862,10 +1057,19 @@ fn thumbtest_thread() {
     ));
 
     let pip = pip_hwnd();
-    // 探针要读屏幕采样，PiP 必须置顶且挪到空白区，否则读到的是被别的窗口盖住的部分
+    // 探针要读屏幕采样，PiP 得没被别的窗口盖住；但"提 Z 序"和"抢焦点"是两件事：
+    // HWND_TOP + SWP_NOACTIVATE 只把窗口抬到普通层最上面，键盘前台仍然在用户那边。
+    // （之前用 TOPMOST + SetForegroundWindow，跑一次探针就把用户的前台抢走了。）
     unsafe {
-        SetWindowPos(pip, HWND_TOPMOST as HWND, 1500, 120, 940, 660, SWP_SHOWWINDOW); // thumbtest 探针专用尺寸
-        SetForegroundWindow(pip);
+        SetWindowPos(
+            pip,
+            HWND_TOP as HWND,
+            1500,
+            120,
+            940,
+            660,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        ); // thumbtest 探针专用尺寸
     }
     sleep(Duration::from_millis(600));
     let mut cr = RECT::default();
@@ -1194,6 +1398,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 /// 客户端坐标 → Agent 桌面坐标（扣掉标签栏与 letterbox 黑边、按缩放反算），并记录虚拟光标位置。
+///
+/// 坐标空间只有一套：**完整客户区**（含标签栏高度）。
+/// `dst_rect` 吃的是完整客户区高度，内部自己减 tab_h()；绘制侧 `update_overlay` 也是这么调的。
+/// 这里曾经先把 cy 减掉 tab_h() 再和 dst.top 比，等于减了两次 ——
+/// 250% 缩放下垂直偏 75 物理像素，正是"点击错位"的主要来源。
 pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let sp = frame::active()?;
     let mut s = sp.lock().ok()?;
@@ -1202,15 +1411,19 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     }
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
-    let cw = rc.width() as f64;
-    let ch = (rc.height() - tab_h()).max(1) as f64;
-    if cw <= 0.0 || ch <= 0.0 {
+    let cw = rc.width();
+    let ch_full = rc.height();
+    let ch_area = (ch_full - tab_h()).max(1);
+    if cw <= 0 || ch_full <= 0 {
         return None;
     }
-    let cy = cy - tab_h();
+    // 标签栏自己那一带不是画面，直接拒掉
+    if cy < tab_h() {
+        return None;
+    }
     if thumb::mode() {
-        // 缩略图按等比留边铺在客户区里，反算必须和 dst_rect 用同一份几何
-        let dst = thumb::dst_rect(cw as i32, ch as i32 + tab_h(), s.w as i32, s.h as i32);
+        // 和绘制侧同一个函数、同一个入参（完整客户区），几何不可能再分叉
+        let dst = thumb::dst_rect(cw, ch_full, s.w as i32, s.h as i32);
         if cx < dst.left || cx >= dst.right || cy < dst.top || cy >= dst.bottom {
             return None;
         }
@@ -1224,16 +1437,18 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
         request_overlay(hwnd);
         return Some((dx, dy));
     }
-    let scale = (cw / s.w as f64).min(ch / s.h as f64);
+    // PrintWindow 后端：帧就是可见矩形本身，等比铺在标签栏下面的区域里
+    let scale = (cw as f64 / s.w as f64).min(ch_area as f64 / s.h as f64);
     if scale <= 0.0 {
         return None;
     }
     let dw = s.w as f64 * scale;
     let dh = s.h as f64 * scale;
-    let ox = (cw - dw) / 2.0;
-    let oy = (ch - dh) / 2.0;
+    let ox = (cw as f64 - dw) / 2.0;
+    let oy = (ch_area as f64 - dh) / 2.0;
+    let iy_client = cy - tab_h();
     let ix = (cx as f64 - ox) / scale;
-    let iy = (cy as f64 - oy) / scale;
+    let iy = (iy_client as f64 - oy) / scale;
     if ix < 0.0 || iy < 0.0 || ix >= s.w as f64 || iy >= s.h as f64 {
         return None;
     }

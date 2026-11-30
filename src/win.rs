@@ -97,6 +97,8 @@ pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const LWA_COLORKEY: u32 = 0x1;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOMOVE: u32 = 0x0002;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 /// 只挪位置/尺寸，不动 z 序（owned 窗口靠这个待在 owner 那一层，不往上爬）
 pub const SWP_NOZORDER: u32 = 0x0004;
@@ -149,11 +151,31 @@ pub const BI_RGB: u32 = 0;
 pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
 // ---- system metrics ----
+/// 控制台归属探测用（TH32CS_SNAPPROCESS）
+#[repr(C)]
+pub struct ProcessEntry32W {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub th32_default_heap_id: usize,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u16; 260],
+}
+
+pub const TH32CS_SNAPPROCESS: u32 = 0x2;
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as *mut core::ffi::c_void;
+
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
+/// GetStdHandle 的"标准输入"索引（(HANDLE)-10）
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct RECT {
     pub left: i32,
     pub top: i32,
@@ -365,6 +387,22 @@ extern "system" {
     pub fn GetLastError() -> u32;
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    /// 控制台通道：进程级挂到目标控制台（同会话内可用，无需驱动/提权）
+    pub fn AttachConsole(dwProcessId: u32) -> BOOL;
+    pub fn FreeConsole() -> BOOL;
+    pub fn GetStdHandle(nStdHandle: u32) -> HANDLE;
+    pub fn WriteConsoleInputW(
+        hConsoleInput: HANDLE,
+        lpBuffer: *const crate::conin::InputRecord,
+        nLength: u32,
+        lpNumberOfEventsWritten: *mut u32,
+    ) -> BOOL;
+    /// 当前进程连的是哪个控制台窗口（attach 之后用来核对"是不是目标那个"）
+    pub fn GetConsoleWindow() -> HWND;
+    pub fn GetNumberOfConsoleInputEvents(hConsoleInput: HANDLE, lpcNumberOfEvents: *mut u32) -> BOOL;
+    pub fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> HANDLE;
+    pub fn Process32FirstW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> BOOL;
+    pub fn Process32NextW(hSnapshot: HANDLE, lppe: *mut ProcessEntry32W) -> BOOL;
     pub fn CreateProcessW(
         lpApplicationName: *const u16,
         lpCommandLine: *mut u16,
@@ -458,8 +496,7 @@ extern "system" {
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
-    pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;
-    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
+    pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut u32) -> u32;
     pub fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> isize;
     pub fn SendMessageTimeoutW(
@@ -520,6 +557,8 @@ extern "system" {
     pub fn ChildWindowFromPointEx(hWnd: HWND, pt: POINT, flags: u32) -> HWND;
     pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
     pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
+    /// 字符 → 虚拟键（低位 vk，bit8 = 需要 Shift）；查不到返回 -1
+    pub fn VkKeyScanW(ch: i16) -> i16;
     pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     pub fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
@@ -618,9 +657,26 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// `ChildWindowFromPointEx` 的跳过标志
+pub const SKIPINVISIBLE: u32 = 0x0001;
+pub const SKIPDISABLED: u32 = 0x0002;
+
 pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     // COLORREF: 0x00BBGGRR
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// 窗口类名（小写），用于日志/判定。读不到时返回 "?"，不 panic。
+pub fn class_of(h: HWND) -> String {
+    if h.is_null() {
+        return "?".to_string();
+    }
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return "?".to_string();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
 }
 
 pub fn get_xy(lparam: LPARAM) -> (i32, i32) {
@@ -669,7 +725,15 @@ extern "system" {
     pub fn DwmRegisterThumbnail(dest: HWND, src: HWND, out: *mut isize) -> i32;
     pub fn DwmUnregisterThumbnail(thumb: isize) -> i32;
     pub fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DWM_THUMBNAIL_PROPERTIES) -> i32;
+    /// 拿"缩略图真正的源尺寸"——这是判断映射该用哪个矩形的事实依据，不再靠推测
+    pub fn DwmQueryThumbnailSourceSize(thumb: isize, pSize: *mut SIZE) -> i32;
+    pub fn DwmGetWindowAttribute(hWnd: HWND, attr: u32, pv: *mut c_void, cb: u32) -> i32;
 }
+
+/// 窗口**可见**表面矩形（不含 Win10 起那圈不可见的缩放边框）。
+/// `GetWindowRect` 会给带阴影外扩的那版，和 DWM 合成出来的画面不是同一个域 ——
+/// 250% 缩放下每边能差 16~20 物理像素，正好体现为"点击错位、越靠边越明显"。
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 // ---------------- 注册表（每任务私有 hive 探针）----------------
 pub type HKEY = *mut c_void;
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as isize as HKEY;

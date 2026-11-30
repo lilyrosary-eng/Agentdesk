@@ -18,7 +18,7 @@
 
 use crate::util::log;
 use crate::win::*;
-use crate::{get_text, map_pointer, pip_hwnd, send, switch_task, with_app};
+use crate::{get_text, map_pointer, pip_hwnd, send, switch_task, tab_h, with_app};
 use crate::input::Action;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -100,7 +100,7 @@ fn handle(stream: TcpStream) {
     log(&format!("[ctl] 客户端断开 {peer}"));
 }
 
-fn dispatch(cmd: &str) -> (String, bool) {
+pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
     let mut it = cmd.splitn(2, ' ');
     let head = it.next().unwrap_or("");
     let rest = it.next().unwrap_or("").trim();
@@ -156,6 +156,10 @@ fn dispatch(cmd: &str) -> (String, bool) {
             }
             None => (format!("err 不认识的键 {rest}（enter/tab/back/esc/up/down/left/right/space）"), false),
         },
+        "shot" => match crate::thumb::shot_window(if rest.is_empty() { "ctl" } else { rest }) {
+            Some(p) => (format!("ok shot {}", p.display()), false),
+            None => ("err shot 截不出来（窗口句柄或屏幕 DC 有问题，看日志）".into(), false),
+        }
         "read" => match read_active() {
             Some(t) => (format!("ok {t}"), false),
             None => ("err 读不到文本（活动任务的焦点控件不可读）".into(), false),
@@ -215,7 +219,10 @@ pub fn selftest() {
     let read = dispatch("read").0;
     check("read 含写入内容", read.contains(marker), &read);
 
-    let click = dispatch("click 300 200").0;
+    // click 用"画面正中"而不是写死的 (300,200)：窗口尺寸、标签栏高度都按 DPI 走了以后，
+    // 写死的坐标会落在缩略图留边之外，测的就不是注入而是巧合。
+    let (ccx, ccy) = pip_center();
+    let click = dispatch(&format!("click {ccx} {ccy}")).0;
     check("click", click.starts_with("ok "), &click);
     std::thread::sleep(Duration::from_millis(400));
 
@@ -366,6 +373,18 @@ fn read_active() -> Option<String> {
     }
     let _ = focus;
     None
+}
+
+/// 缩略图内容区的正中（客户区坐标）。自检里点这个位置一定不会落到留边外面。
+fn pip_center() -> (i32, i32) {
+    let pip = pip_hwnd();
+    if pip.is_null() {
+        return (0, 0);
+    }
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(pip, &mut rc) };
+    let th = tab_h();
+    (rc.width() / 2, th + (rc.height() - th) / 2)
 }
 
 fn click(cx: i32, cy: i32) -> (String, bool) {
