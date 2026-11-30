@@ -88,6 +88,8 @@ pub const VK_F4: u32 = 0x73;
 pub const VK_F5: u32 = 0x74;
 pub const VK_F6: u32 = 0x75;
 pub const HWND_TOPMOST: isize = -1;
+/// 取消置顶（SetWindowPos 的 hWndInsertAfter）
+pub const HWND_NOTOPMOST: isize = -2;
 /// SetWindowPos 的 z 序参数（child 窗口里用来保证盖在父窗口绘制内容之上）
 pub const HWND_TOP: isize = 0;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;

@@ -138,6 +138,123 @@ impl Drop for Thumb {
     }
 }
 
+/// 取证前的临时置顶。
+///
+/// `shot_window` 是从**屏幕 DC** 读自己窗口（缩略图是合成层内容，GDI 抓不到，
+/// PrintWindow 这条路在缩略图模式下是黑的），所以被别的窗口盖住就会截到遮挡物。
+/// 解法不是抢前台，而是临时 `HWND_TOPMOST + SWP_NOACTIVATE`：盖住别人的窗口一小会儿，
+/// **焦点和前台一概不碰**，读完立刻 `HWND_NOTOPMOST` 复原。
+/// 默认不开（正常运行时不该动 Z 序），`AGENTDESK_SHOT_TOP=1` 才开。
+fn raise_temporarily(pip: HWND) -> bool {
+    if std::env::var("AGENTDESK_SHOT_TOP").as_deref() != Ok("1") {
+        return false;
+    }
+    unsafe {
+        let ok = SetWindowPos(
+            pip,
+            HWND_TOPMOST as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        log(&format!(
+            "[shot] 临时置顶 ok={ok}（TOPMOST + NOACTIVATE，不抢焦点），截图后复原"
+        ));
+    }
+    // 给 DWM 一点时间重新合成，否则读到的还是遮挡时的画面
+    std::thread::sleep(std::time::Duration::from_millis(320));
+    true
+}
+
+fn restore_after_shot(pip: HWND, raised: bool) {
+    if !raised {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            pip,
+            HWND_NOTOPMOST as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    log("[shot] 已取消临时置顶");
+}
+
+/// 用 `PrintWindow(PW_RENDERFULLCONTENT)` 抓 PiP 自己 —— 不经屏幕，所以不被任何窗口遮挡。
+///
+/// 这条通道是给取证兜底的：屏幕 BitBlt 那套（`shot_window`）在有别的窗口压在上面时
+/// 会把遮挡物一起截进来（TOPMOST 也压不过同样是 TOPMOST 的程序）。
+/// 缩略图是合成层内容，`PrintWindow` 有时能带出来、有时是黑的，**取决于目标窗口是否
+/// 支持重定向重绘**，所以这里抓完统计一下"非黑像素占比"，黑帧就明确打日志，不假装成功。
+pub fn shot_printwindow(tag: &str) -> Option<std::path::PathBuf> {
+    let hwnd = crate::pip_hwnd();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    let (cw, ch) = (rc.width(), rc.height());
+    if cw <= 0 || ch <= 0 {
+        log(&format!("[shotpw] 客户区异常 {cw}x{ch}"));
+        return None;
+    }
+    let mem = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    let bmp = unsafe { CreateCompatibleBitmap(mem, cw, ch) };
+    let old = unsafe { SelectObject(mem, bmp as HANDLE) };
+    // PW_RENDERFULLCONTENT = 0x00000002：让窗口按完整内容（含 DWM 重定向表面）重绘
+    let ok = unsafe { PrintWindow(hwnd, mem, 0x0000_0002) };
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = cw;
+    bmi.bmiHeader.biHeight = -ch;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = 0;
+    let mut buf = vec![0u8; (cw * ch * 4) as usize];
+    let lines = unsafe {
+        GetDIBits(mem, bmp, 0, ch as u32, buf.as_mut_ptr() as *mut _, &mut bmi, 0)
+    };
+    unsafe {
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+    }
+    let total = (cw * ch) as f64;
+    let mut nonblack = 0u32;
+    for i in 0..(cw * ch) as usize {
+        let o = i * 4;
+        if buf[o] as u32 + buf[o + 1] as u32 + buf[o + 2] as u32 > 12 {
+            nonblack += 1;
+        }
+    }
+    let ratio = nonblack as f64 / total;
+    log(&format!(
+        "[shotpw] PrintWindow(0x2)={ok} lines={lines} {cw}x{ch} 非黑占比={:.1}%",
+        ratio * 100.0
+    ));
+    if ratio < 0.02 {
+        log("[shotpw] 基本全黑 → 这条通道抓不到缩略图（合成层内容）。改用 ctl `shot`（屏幕法）");
+        return None;
+    }
+    let path = dir().join(format!("shotpw_{tag}.bmp"));
+    match save_bmp(&path, cw, ch, &buf) {
+        Ok(_) => {
+            log(&format!("[shotpw] 已存 {} ({cw}x{ch})", path.display()));
+            Some(path)
+        }
+        Err(e) => {
+            log(&format!("[shotpw] 存图失败 {e}"));
+            None
+        }
+    }
+    }
+
 /// 从屏幕 DC 读 PiP 的客户区，统计"有多少像素不是同一个颜色"，用来判断缩略图到底画没画出来。
 /// 整窗屏幕截图（自己按物理坐标读，避免外部脚本的 DPI 缩放误差）
 pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
@@ -156,7 +273,9 @@ pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
     // 本进程是 PerMonitorV2 感知的，GetWindowRect 给的就是物理像素，BitBlt 也吃物理像素，
     // 两者同域、不用换算。（之前误当成了"逻辑像素"按 DPI 除了一次，截出来的图整体错位。）
     log(&format!("[shot] 窗口物理矩形 {w}x{h} @({l},{t})"));
+    let raised = raise_temporarily(hwnd);
     let (buf, ok) = read_screen(l, t, w, h)?;
+    restore_after_shot(hwnd, raised);
     if !ok {
         return None;
     }

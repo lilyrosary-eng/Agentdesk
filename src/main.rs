@@ -98,8 +98,8 @@ struct Task {
     active: Arc<AtomicBool>,
     /// 任务内"我要看哪个窗口"（0 = 跟最上层）
     target: Arc<AtomicUsize>,
-    /// --extra-win 起的第二窗口（同一桌面），收尾要一起杀
-    extra_pi: Option<PROCESS_INFORMATION>,
+    /// --spawn / --extra-win 起的同桌面进程（同一块桌面的多进程），收尾要一起杀
+    spawn_pis: Vec<PROCESS_INFORMATION>,
 }
 unsafe impl Send for Task {}
 
@@ -110,8 +110,8 @@ struct App {
     extra: Vec<String>,
     /// --envtest：用 cmd 把子进程环境 dump 到文件，核对每任务 env 独立
     envtest: bool,
-    /// --extra-win：在每个任务的同一块桌面里再起一个程序（用来测"任务内窗口切换"）
-    extra_win: Option<String>,
+    /// --spawn（可重复）/ --extra-win：往每块任务桌面里再加进程
+    spawns: Vec<String>,
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -182,7 +182,7 @@ fn main() {
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
     let mut envtest = false;
-    let mut extra_win: Option<String> = None;
+    let mut spawns: Vec<String> = Vec::new();
     let mut thumbtest = false;
     let mut hivetest = false;
     let mut ctl_test = false;
@@ -243,13 +243,17 @@ fn main() {
             THUMBTEST.store(true, Ordering::SeqCst);
             i += 1;
             continue;
-        } else if a == "--extra-win" {
+        } else if a == "--extra-win" || a == "--spawn" {
+            // 同一块桌面里再添进程。桌面才是隔离单位，一个任务天然可以装多个进程，
+            // "只起一个"只是入口的便利假设（见 README §6.9）。
             if i + 1 < argv.len() {
-                extra_win = Some(argv[i + 1].clone());
+                let v = argv[i + 1].clone();
+                spawns.push(v.clone());
+                util::log(&format!("[main] {a} 追加同桌面进程：{v}（共 {} 个）", spawns.len()));
                 i += 2;
                 continue;
             }
-            util::log("[main] --extra-win 后面缺少程序路径，忽略");
+            util::log(&format!("[main] {a} 后面缺少程序路径，忽略"));
         } else if a == "--envtest" {
             // 只测环境块隔离：目标换成 cmd，把子进程环境 dump 到各任务目录
             envtest = true;
@@ -344,7 +348,7 @@ fn main() {
     // 动画皮肤（link/busy/help/working）需要有人按帧推进覆盖层，静态皮肤下它只空转看开关
     start_anim_tick(hwnd);
 
-    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest, extra_win });
+    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest, spawns });
 
     // ---- 2) 起 N 个任务：每个任务一块隐藏桌面 + 目标进程 + 注入线程 + 抓帧线程 ----
     for k in 0..task_count {
@@ -467,7 +471,7 @@ fn main() {
                 launched: t.launched.clone(),
             };
             desktop::shutdown(&mut job);
-            if let Some(ep) = t.extra_pi.take() {
+            for ep in t.spawn_pis.iter() {
                 unsafe {
                     if !ep.hProcess.is_null() {
                         TerminateProcess(ep.hProcess, 0);
@@ -536,20 +540,23 @@ fn spawn_task(id: usize) -> Option<()> {
             PROCESS_INFORMATION::default()
         }
     };
-    // 同一块桌面里再起一个程序：只为验证"任务内窗口切换"（真实场景是用户自己开的多个窗口）
-    let extra_pi = match with_app(|a| a.extra_win.clone()).flatten() {
-        Some(x) if !envtest => match desktop::launch(&desk_name, &x, &[], &env_extra) {
-            Ok(p) => {
-                util::log(&format!("[task{id}] 额外窗口 pid={} exe={x}", p.dwProcessId));
-                Some(p)
+    // 同一块桌面里再起程序：桌面是隔离单位，一个任务可以装多个进程/多个窗口。
+    // "只起一个"只是 --launch 的便利假设，不是架构限制。
+    let mut spawn_pis: Vec<PROCESS_INFORMATION> = Vec::new();
+    if !envtest {
+        let list: Vec<String> = with_app(|a| a.spawns.clone()).unwrap_or_default();
+        for x in list.iter() {
+            match desktop::launch(&desk_name, x, &[], &env_extra) {
+                Ok(p) => {
+                    util::log(&format!("[task{id}] 同桌面进程 pid={} exe={x}", p.dwProcessId));
+                    spawn_pis.push(p);
+                }
+                Err(e) => {
+                    util::log(&format!("[task{id}] 同桌面进程启动失败 err={e} exe={x}"));
+                }
             }
-            Err(e) => {
-                util::log(&format!("[task{id}] 额外窗口启动失败 err={e} exe={x}"));
-                None
-            }
-        },
-        _ => None,
-    };
+        }
+    }
 
     let shared = frame::new_shared();
     // 注入线程要能写回光标位置（Move 之后立刻让覆盖层跟上），所以先把共享态建出来
@@ -579,7 +586,7 @@ fn spawn_task(id: usize) -> Option<()> {
             shared,
             active,
             target,
-            extra_pi,
+            spawn_pis,
         });
     });
     Some(())

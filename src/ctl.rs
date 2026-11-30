@@ -106,6 +106,7 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
     let rest = it.next().unwrap_or("").trim();
     match head {
         "tabs" => (tabs(), false),
+        "win" | "windows" => (windows(rest), false),
         "use" => match rest.parse::<usize>() {
             Ok(id) => {
                 switch_task(id);
@@ -159,7 +160,11 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
         "shot" => match crate::thumb::shot_window(if rest.is_empty() { "ctl" } else { rest }) {
             Some(p) => (format!("ok shot {}", p.display()), false),
             None => ("err shot 截不出来（窗口句柄或屏幕 DC 有问题，看日志）".into(), false),
-        }
+        },
+        "shotpw" => match crate::thumb::shot_printwindow(if rest.is_empty() { "ctl" } else { rest }) {
+            Some(p) => (format!("ok shotpw {}", p.display()), false),
+            None => ("err shotpw 拿不到（合成层内容，PrintWindow 抓不到）".into(), false),
+        },
         "read" => match read_active() {
             Some(t) => (format!("ok {t}"), false),
             None => ("err 读不到文本（活动任务的焦点控件不可读）".into(), false),
@@ -174,7 +179,8 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
     }
 }
 
-const HELP: &str = "命令：tabs | use N | click X Y | move X Y | type 文本 | key 名字 | read | state | quit";
+const HELP: &str =
+    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | shot [tag] | shotpw [tag] | quit";
 
 /// `--ctltest` 自检，分两段：
 ///   A. 进程内直调 dispatch：验证命令语义（use/type/read/click/key），这是真功能；
@@ -324,6 +330,43 @@ fn tabs() -> String {
     } else {
         format!("ok {} 个任务\n{}", v.len(), v.join("\n"))
     }
+}
+
+/// 任务桌面的窗口清单 + 切换。
+///
+/// 桌面才是隔离单位，一块桌面里天然可以有多个进程、多个窗口，所以"看哪个窗口"
+/// 必须是一个显式可查、可切的状态 —— 不能只有 F7 这一个键盘入口（agent 按不了 F7）。
+fn windows(arg: &str) -> String {
+    let ctx = with_app(|a| {
+        a.tasks
+            .get(a.active)
+            .map(|t| (t.desk, t.target.clone(), a.active))
+    })
+    .flatten();
+    let Some((desk, target, idx_task)) = ctx else {
+        return "err 没有活动任务".into();
+    };
+    let ws = crate::desktop::window_list(desk);
+    if ws.is_empty() {
+        return "err 这块桌面上没有可选窗口".into();
+    }
+    // 带序号切换（1 起），空参数时只列清单
+    if let Ok(n) = arg.trim().parse::<usize>() {
+        if n == 0 || n > ws.len() {
+            return format!("err 序号越界：1..{}", ws.len());
+        }
+        let (h, title, _) = &ws[n - 1];
+        target.store(*h, std::sync::atomic::Ordering::Relaxed);
+        crate::capture::poke();
+        return format!("ok 切到窗口 {n}/{} hwnd=0x{h:x} title=\"{title}\"", ws.len());
+    }
+    let cur = target.load(std::sync::atomic::Ordering::Relaxed);
+    let mut out = format!("ok {} 个窗口（任务 {}）", ws.len(), idx_task);
+    for (i, (h, title, _)) in ws.iter().enumerate() {
+        let mark = if *h == cur { "*" } else { " " };
+        out.push_str(&format!("\n{}{} hwnd=0x{h:x} title=\"{title}\"", mark, i + 1));
+    }
+    out
 }
 
 fn state() -> Option<String> {
