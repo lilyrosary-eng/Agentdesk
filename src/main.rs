@@ -56,6 +56,8 @@ struct App {
     active: usize,
     exe: String,
     extra: Vec<String>,
+    /// --envtest：用 cmd 把子进程环境 dump 到文件，核对每任务 env 独立
+    envtest: bool,
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -89,6 +91,7 @@ fn main() {
     let mut exe = String::from("notepad.exe");
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
+    let mut envtest = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -104,6 +107,12 @@ fn main() {
             util::log("[main] --launch 后面缺少程序路径，忽略");
         } else if a == "--selftest" {
             selftest = true;
+        } else if a == "--envtest" {
+            // 只测环境块隔离：目标换成 cmd，把子进程环境 dump 到各任务目录
+            envtest = true;
+            exe = String::from("cmd.exe");
+            extra.clear();
+            after_launch = false;
         } else if a == "--tasks" {
             if i + 1 < argv.len() {
                 match argv[i + 1].parse::<usize>() {
@@ -179,7 +188,7 @@ fn main() {
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
 
-    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone() });
+    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest });
 
     // ---- 2) 起 N 个任务：每个任务一块隐藏桌面 + 目标进程 + 注入线程 + 抓帧线程 ----
     for k in 0..task_count {
@@ -192,6 +201,9 @@ fn main() {
     // ---- 3) 自检：每个任务里打一串字，再互相核对"文本不串台" ----
     if selftest {
         std::thread::spawn(selftest_thread);
+    }
+    if envtest {
+        std::thread::spawn(envtest_thread);
     }
 
     // ---- 4) 显示 + 消息循环 ----
@@ -232,10 +244,10 @@ fn main() {
     util::log("[main] 退出");
 }
 
-/// 起一个任务：建桌面 → 起目标程序 → 注入线程 → 抓帧线程（非活动时停抓）。
+/// 起一个任务：建桌面 → 建任务可写目录 → 起目标程序 → 注入线程 → 抓帧线程（非活动时停抓）。
 fn spawn_task(id: usize) -> Option<()> {
     let hwnd = PIP.load(Ordering::SeqCst) as HWND;
-    let (exe, extra) = with_app(|a| (a.exe.clone(), a.extra.clone()))?;
+    let (exe, extra, envtest) = with_app(|a| (a.exe.clone(), a.extra.clone(), a.envtest))?;
     // 桌面名带 pid + 序号：CreateDesktopW 遇到同名桌面会返回旧句柄，
     // 固定名会把上一轮没清干净的窗口一起"继承"过来。
     let desk_name = format!("AgentDesk-{}-{id}", std::process::id());
@@ -246,7 +258,39 @@ fn spawn_task(id: usize) -> Option<()> {
             return None;
         }
     };
-    let pi = match desktop::launch(&desk_name, &exe, &extra) {
+
+    // ---- 共享底座 + 每任务可写层（用户态近似）----
+    // 程序本体来自同一份安装目录（只读共享），但每个任务有自己的 LOCALAPPDATA/APPDATA/TEMP，
+    // 所以配置、缓存、临时文件互不污染。真镜像层要 minifilter，这里先用环境块做到等价效果。
+    let base = util::dir().join("tasks").join(format!("task{id}"));
+    let dirs = [
+        ("LOCALAPPDATA", base.join("local")),
+        ("APPDATA", base.join("roaming")),
+        ("TEMP", base.join("temp")),
+        ("TMP", base.join("temp")),
+    ];
+    let mut env_extra: Vec<(String, String)> = Vec::new();
+    for (k, d) in dirs.iter() {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            util::log(&format!("[task{id}] 建目录 {} 失败: {e}", d.display()));
+        }
+        env_extra.push((k.to_string(), d.display().to_string()));
+    }
+    util::log(&format!(
+        "[task{id}] 可写层 = {}（共享底座：{}）",
+        base.display(),
+        exe
+    ));
+
+    // --envtest：用 cmd 把子进程环境写进文件，便于核对"每任务 env 不同、程序同一份"
+    let extra = if envtest {
+        let f = base.join("env.txt");
+        vec!["/c".to_string(), "set".to_string(), ">".to_string(), f.display().to_string()]
+    } else {
+        extra
+    };
+
+    let pi = match desktop::launch(&desk_name, &exe, &extra, &env_extra) {
         Ok(p) => p,
         Err(e) => {
             util::log(&format!("[task{id}] 目标程序启动失败 err={e}（桌面留着，可 --launch 指定）"));
@@ -314,9 +358,57 @@ fn new_task() {
     }
 }
 
-/// 多任务自检：逐个任务打字，最后回读每个任务自己的文本，确认互不串台。
-fn selftest_thread() {
+/// 环境块自检：读每个任务里 cmd 吐出的环境，核对
+///   1) LOCALAPPDATA / TEMP 各任务不同（写时复制层）；
+///   2) SYSTEMROOT / SystemDrive 一致（同一份底座）。
+fn envtest_thread() {
     use std::thread::sleep;
+    use std::time::Duration;
+
+    sleep(Duration::from_millis(3000));
+    let n = with_app(|a| a.tasks.len()).unwrap_or(0);
+    let mut locals: Vec<String> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
+    for id in 0..n {
+        let f = util::dir().join("tasks").join(format!("task{id}")).join("env.txt");
+        match std::fs::read(&f) {
+            Ok(bytes) => {
+                // cmd 的 set 输出是 OEM 码页；键名是 ASCII，按行前缀取就够用
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                let get = |k: &str| -> String {
+                    text.lines()
+                        .find(|l| l.to_ascii_uppercase().starts_with(&format!("{k}=")))
+                        .map(|l| l.to_string())
+                        .unwrap_or_default()
+                };
+                let local = get("LOCALAPPDATA");
+                let tmp = get("TEMP");
+                let root = get("SYSTEMROOT");
+                util::log(&format!("[envtest] 任务{id} {local}"));
+                util::log(&format!("[envtest] 任务{id} {tmp}"));
+                util::log(&format!("[envtest] 任务{id} {root}"));
+                locals.push(local);
+                roots.push(root);
+            }
+            Err(e) => util::log(&format!("[envtest] 任务{id} 读 {} 失败: {e}", f.display())),
+        }
+    }
+    let uniq_local: std::collections::HashSet<&String> = locals.iter().collect();
+    let uniq_root: std::collections::HashSet<&String> = roots.iter().collect();
+    util::log(&format!(
+        "[envtest] 写时复制层：{n} 份环境，LOCALAPPDATA 去重 {} 份 → 每任务独立={}",
+        uniq_local.len(),
+        uniq_local.len() == locals.len() && !locals.is_empty()
+    ));
+    util::log(&format!(
+        "[envtest] 共享底座：SYSTEMROOT 去重 {} 份 → 同一份系统={}",
+        uniq_root.len(),
+        uniq_root.len() == 1
+    ));
+}
+
+/// 多任务自检：逐个任务打字，最后回读每个任务自己的文本，确认互不串台。
+fn selftest_thread() {    use std::thread::sleep;
     use std::time::Duration;
 
     let snap: Vec<(usize, usize, Sender<Action>)> =

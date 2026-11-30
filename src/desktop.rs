@@ -47,7 +47,61 @@ pub fn create(name: &str) -> Result<HDESK, u32> {
     Ok(h)
 }
 
-pub fn launch(desk_name: &str, exe: &str, extra: &[String]) -> Result<PROCESS_INFORMATION, u32> {
+/// 拼环境块：继承本进程环境，再按 `extra` 覆盖/追加（大小写不敏感）。
+/// 返回 UTF-16 的 "K=V\0K=V\0\0"，配合 CREATE_UNICODE_ENVIRONMENT 传给 CreateProcessW。
+fn build_env(extra: &[(String, String)]) -> Vec<u16> {
+    let mut items: Vec<String> = Vec::new();
+    unsafe {
+        let raw = GetEnvironmentStringsW();
+        if !raw.is_null() {
+            let mut p = raw;
+            while *p != 0 {
+                let mut n = 0usize;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                items.push(s);
+                p = p.add(n + 1);
+            }
+            FreeEnvironmentStringsW(raw);
+        }
+    }
+    for (k, v) in extra {
+        let hit = items.iter().position(|s| {
+            // "=C:=..." 这种驱动器当前目录项不要碰，只覆盖正常键
+            if s.starts_with('=') {
+                return false;
+            }
+            // 用 split_once 比对键名，避免按字节切片切到多字节字符上
+            match s.split_once('=') {
+                Some((key, _)) => key.eq_ignore_ascii_case(k),
+                None => false,
+            }
+        });
+        match hit {
+            Some(i) => items[i] = format!("{k}={v}"),
+            None => items.push(format!("{k}={v}")),
+        }
+    }
+    let mut out: Vec<u16> = Vec::new();
+    for s in &items {
+        out.extend(s.encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    log(&format!("[desktop] 环境块 {} 项，{} 个 wchar", items.len(), out.len()));
+    out
+}
+
+/// `env_extra` 用来给每个任务挂独立可写目录（LOCALAPPDATA/TEMP…），
+/// 程序本体仍来自同一份只读安装目录 —— 就是"共享底座 + 每任务写时复制"的用户态近似。
+pub fn launch(
+    desk_name: &str,
+    exe: &str,
+    extra: &[String],
+    env_extra: &[(String, String)],
+) -> Result<PROCESS_INFORMATION, u32> {
     let mut cmd = String::from("\"");
     cmd.push_str(exe);
     cmd.push('"');
@@ -57,6 +111,7 @@ pub fn launch(desk_name: &str, exe: &str, extra: &[String]) -> Result<PROCESS_IN
     }
     let mut cmdline = wide(&cmd);
     let desktop = wide(&format!("WinSta0\\{desk_name}"));
+    let mut env_block = build_env(env_extra);
 
     let mut si = STARTUPINFOW::default();
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -73,7 +128,7 @@ pub fn launch(desk_name: &str, exe: &str, extra: &[String]) -> Result<PROCESS_IN
             std::ptr::null::<c_void>(),
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
-            std::ptr::null::<c_void>(),
+            env_block.as_mut_ptr() as *const c_void,
             std::ptr::null(),
             &si,
             &mut pi,
@@ -85,8 +140,10 @@ pub fn launch(desk_name: &str, exe: &str, extra: &[String]) -> Result<PROCESS_IN
         return Err(e);
     }
     log(&format!(
-        "[desktop] 已启动 {cmd} 于 WinSta0\\{desk_name} pid={} tid={}",
-        pi.dwProcessId, pi.dwThreadId
+        "[desktop] 已启动 {cmd} 于 WinSta0\\{desk_name} pid={} tid={}（注入环境变量 {} 项）",
+        pi.dwProcessId,
+        pi.dwThreadId,
+        env_extra.len()
     ));
     Ok(pi)
 }

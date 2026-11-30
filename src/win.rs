@@ -326,6 +326,8 @@ extern "system" {
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn Sleep(dwMilliseconds: u32);
     pub fn GetTickCount64() -> u64;
+    pub fn GetEnvironmentStringsW() -> *mut u16;
+    pub fn FreeEnvironmentStringsW(env: *mut u16) -> BOOL;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
 }
