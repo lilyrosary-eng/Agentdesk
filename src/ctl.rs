@@ -196,10 +196,47 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
             None => (format!("err 不认识的键 {rest}（enter/tab/back/esc/up/down/left/right/space）"), false),
         },
-        "shot" => match crate::thumb::shot_window(if rest.is_empty() { "ctl" } else { rest }) {
-            Some(p) => (format!("ok shot {}", p.display()), false),
-            None => ("err shot 截不出来（窗口句柄或屏幕 DC 有问题，看日志）".into(), false),
-        },
+        // 从"共享帧"直接落盘：**完全不碰窗口**（不显示、不置顶、不读屏幕），
+        // 所以窗口最小化/隐藏/被完全遮挡时照样能取到当前画面。
+        // Agent 侧只该用这条；shot 是屏幕法（读屏幕像素），只用于人工排查遮挡。
+        "frame" => {
+            let tag = if rest.is_empty() { "frame" } else { rest };
+            let got = with_app(|a| {
+                let t = a.tasks.get(a.active)?;
+                let s = t.shared.lock().ok()?;
+                if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
+                    return None;
+                }
+                let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
+                crate::thumb::save_bmp(&path, s.w as i32, s.h as i32, &s.data).ok()?;
+                Some((path, s.seq, s.w, s.h))
+            });
+            // with_app 自己返回 Option，闭包再返回 Option → 双层，flatten 掉
+            match got.flatten() {
+                Some((p, seq, w, h)) => (
+                    format!("ok frame {} ({w}x{h} seq={seq})", p.display()),
+                    false,
+                ),
+                None => ("err frame 取不到（没有活动任务，或还没出第一帧）".into(), false),
+            }
+        }
+        "shot" => {
+            // 屏幕法是"读屏幕像素"，最小化/被遮挡时只会读到一片白，唯一救法是把窗口
+            // 抬起来 —— 那正是用户最反感的行为。所以直接拦住并指向 frame。
+            let pip = pip_hwnd();
+            if !pip.is_null() && unsafe { IsIconic(pip) } != 0 {
+                (
+                    "err shot 最小化中取不到（改用 frame [tag]，从共享帧落盘，不需要窗口可见）"
+                        .into(),
+                    false,
+                )
+            } else {
+                match crate::thumb::shot_window(if rest.is_empty() { "ctl" } else { rest }) {
+                    Some(p) => (format!("ok shot {}", p.display()), false),
+                    None => ("err shot 截不出来（窗口句柄或屏幕 DC 有问题，看日志）".into(), false),
+                }
+            }
+        }
         "shotpw" => match crate::thumb::shot_printwindow(if rest.is_empty() { "ctl" } else { rest }) {
             Some(p) => (format!("ok shotpw {}", p.display()), false),
             None => ("err shotpw 拿不到（合成层内容，PrintWindow 抓不到）".into(), false),
@@ -255,7 +292,7 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
 }
 
 const HELP: &str =
-    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | shot [tag] | shotpw [tag] | quit";
+    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | shotpw [tag] | show | hide | quit";
 
 /// `--ctltest` 自检，分两段：
 ///   A. 进程内直调 dispatch：验证命令语义（use/type/read/click/key），这是真功能；
