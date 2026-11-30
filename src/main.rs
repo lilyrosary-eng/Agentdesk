@@ -14,6 +14,7 @@ mod capture;
 mod desktop;
 mod frame;
 mod input;
+mod registry;
 mod thumb;
 mod util;
 mod win;
@@ -107,6 +108,7 @@ fn main() {
     let mut envtest = false;
     let mut extra_win: Option<String> = None;
     let mut thumbtest = false;
+    let mut hivetest = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -122,6 +124,11 @@ fn main() {
             util::log("[main] --launch 后面缺少程序路径，忽略");
         } else if a == "--selftest" {
             selftest = true;
+        } else if a == "--hivetest" {
+            // 注册表层探针：每任务一份私有 hive，验证"进程内可重定向、子进程不继承"的边界
+            hivetest = true;
+            i += 1;
+            continue;
         } else if a == "--thumb" {
             // 缩略图后端：画面由 DWM 合成，本进程不做 PrintWindow（CPU 从 ~10% 降到 ~0）
             thumb::set_mode(true);
@@ -241,6 +248,10 @@ fn main() {
     }
     if thumbtest {
         std::thread::spawn(thumbtest_thread);
+    }
+    if hivetest {
+        let n = task_count;
+        std::thread::spawn(move || hivetest_thread(n));
     }
     // 自截图：AGENTDESK_SHOT=<毫秒>，从屏幕 DC 读自己的窗口（含 DWM 缩略图/覆盖层），避开外部脚本的 DPI 误差
     if let Ok(ms) = std::env::var("AGENTDESK_SHOT") {
@@ -502,6 +513,81 @@ fn envtest_thread() {
 /// 多任务自检：逐个任务打字，最后回读每个任务自己的文本，确认互不串台。
 /// 探针：DWM 缩略图能不能把「隐藏桌面上的窗口」合成进 PiP。
 /// 这一步决定抓帧能不能从 PrintWindow（整窗重画、单核 ~10%）换成 GPU 合成（CPU ≈ 0）。
+/// 注册表层探针：每任务一份独立 hive（模板 → 复制 → 加载 → 写入 → 交叉核对）。
+/// 模板缺失时会尝试生成一次（需要 SeBackupPrivilege，即安装期管理员），失败就明确报出来。
+fn hivetest_thread(count: usize) {
+    use std::thread::sleep;
+    use std::time::Duration;
+    sleep(Duration::from_millis(800));
+    let template = util::dir().join("empty.hive");
+    if !template.exists() {
+        util::log(&format!(
+            "[hive] 模板不存在，尝试生成一次：{}（需要 SeBackupPrivilege）",
+            template.display()
+        ));
+        if !registry::seed_template(&template) {
+            util::log(
+                "[hive] 结论：本进程令牌缺 SeBackupPrivilege（admin deny-only），生成模板与 RegSaveKey 都不行（1314/1300）。\n\
+                 [hive] 运行期 RegLoadAppKey 本身不需要特权 —— 先由安装器/一次提权生成 empty.hive，之后按任务复制即可。\n\
+                 [hive] 目标程序自身的 HKCU 重定向仍需 minifilter，或每任务独立 Windows 账户。",
+            );
+            return;
+        }
+    }
+
+    let mut hives = Vec::new();
+    for id in 0..count {
+        let dest = util::dir()
+            .join("tasks")
+            .join(format!("task{id}"))
+            .join("ntuser.dat");
+        match registry::load_from_template(&template, &dest) {
+            Some(h) => {
+                registry::set_str(h.key, r"Software\AgentDeskProbe", "task", &id.to_string());
+                registry::override_demo(h.key, &format!("task{id}-override"));
+                hives.push((id, h));
+            }
+            None => util::log(&format!("[hive] 任务{id} 加载失败，跳过")),
+        }
+    }
+    if hives.is_empty() {
+        util::log("[hive] 一份都没挂上，注册表层这条路在本机不可用");
+        return;
+    }
+
+    let mut independent = true;
+    let mut markers = Vec::new();
+    for (id, h) in hives.iter() {
+        let want = id.to_string();
+        let own = registry::get_str(h.key, r"Software\AgentDeskProbe", "task");
+        let via = registry::get_str(h.key, r"Software\AgentDeskProbe", "via_override");
+        let ok = own.as_deref() == Some(want.as_str());
+        let via_ok = via.as_deref() == Some(format!("task{id}-override").as_str());
+        util::log(&format!(
+            "[hive] 任务{id} 文件={} 自有标记={:?} 覆盖标记={:?} 一致={}",
+            h.path.display(),
+            own,
+            via,
+            ok && via_ok
+        ));
+        if !ok {
+            independent = false;
+        }
+        markers.push(own.unwrap_or_default());
+    }
+    let mut dedup = markers.clone();
+    dedup.sort();
+    dedup.dedup();
+    util::log(&format!(
+        "[hive] 注册表层结论：{count} 个任务，hive 去重 {} 份 → 每任务独立={}",
+        dedup.len(),
+        independent && dedup.len() == count
+    ));
+    util::log("[hive] 边界：RegOverridePredefKey 只作用于本进程，目标程序 HKCU 仍需 minifilter 或独立用户账户");
+    for (_, h) in hives {
+        registry::close(h);
+    }
+}
 fn thumbtest_thread() {
     use std::thread::sleep;
     use std::time::Duration;

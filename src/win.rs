@@ -567,3 +567,75 @@ extern "system" {
     pub fn DwmUnregisterThumbnail(thumb: isize) -> i32;
     pub fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DWM_THUMBNAIL_PROPERTIES) -> i32;
 }
+// ---------------- 注册表（每任务私有 hive 探针）----------------
+pub type HKEY = *mut c_void;
+pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as isize as HKEY;
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+pub const REG_SZ: u32 = 1;
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn RegCreateKeyExW(
+        hKey: HKEY,
+        lpSubKey: *const u16,
+        Reserved: u32,
+        lpClass: *const u16,
+        dwOptions: u32,
+        samDesired: u32,
+        lpSecurityAttributes: *mut c_void,
+        phkResult: *mut HKEY,
+        lpdwDisposition: *mut u32,
+    ) -> i32;
+    pub fn RegOpenKeyExW(hKey: HKEY, lpSubKey: *const u16, ulOptions: u32, samDesired: u32, phkResult: *mut HKEY) -> i32;
+    pub fn RegSetValueExW(hKey: HKEY, lpValueName: *const u16, Reserved: u32, dwType: u32, lpData: *const u8, cbData: u32) -> i32;
+    pub fn RegQueryValueExW(hKey: HKEY, lpValueName: *const u16, lpReserved: *mut u32, lpType: *mut u32, lpData: *mut u8, lpcbData: *mut u32) -> i32;
+    pub fn RegCloseKey(hKey: HKEY) -> i32;
+    pub fn RegDeleteKeyW(hKey: HKEY, lpSubKey: *const u16) -> i32;
+    pub fn RegSaveKeyW(hKey: HKEY, lpFile: *const u16, lpSecurityAttributes: *mut c_void) -> i32;
+    pub fn RegLoadAppKeyW(lpFile: *const u16, phkResult: *mut HKEY, samDesired: u32, dwOptions: u32, Reserved: u32) -> i32;
+    pub fn RegOverridePredefKey(hKey: HKEY, hNewHKey: HKEY) -> i32;
+}
+// ---------------- 令牌特权（RegSaveKey 需要 SeBackupPrivilege）----------------
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct LUID {
+    pub LowPart: u32,
+    pub HighPart: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct LUID_AND_ATTRIBUTES {
+    pub Luid: LUID,
+    pub Attributes: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct TOKEN_PRIVILEGES {
+    pub PrivilegeCount: u32,
+    pub Privileges: [LUID_AND_ATTRIBUTES; 1],
+}
+
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const SE_PRIVILEGE_ENABLED: u32 = 0x0002;
+
+#[link(name = "advapi32")]
+extern "system" {
+    pub fn OpenProcessToken(process: HANDLE, desired: u32, token: *mut HANDLE) -> i32;
+    pub fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut LUID) -> i32;
+    pub fn AdjustTokenPrivileges(
+        token: HANDLE,
+        disable_all: i32,
+        new_state: *const TOKEN_PRIVILEGES,
+        buf_len: u32,
+        prev: *mut TOKEN_PRIVILEGES,
+        ret_len: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    pub fn GetCurrentProcess() -> HANDLE;
+}

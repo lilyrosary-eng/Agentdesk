@@ -180,6 +180,36 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 4. **任务内多窗口**（已实现）：每任务一个 `target` 覆盖最上层窗口，`F7` 轮换；
    自检 `--extra-win` 在同一桌面再起一个程序，实测两个窗口间切换后抓帧标题跟着变（通过=true）。
 
+## 6.6 注册表层：实测到哪一步为止（`--hivetest`）
+
+"每任务连注册表都独立"是理想，先把能测的都测了，结论如下（本机 Win11，令牌 Medium 完整性、
+Administrators 为 **deny-only**）：
+
+| 动作 | 需要什么 | 实测结果 |
+|---|---|---|
+| `RegSaveKeyW` 生成 hive 文件 | `SeBackupPrivilege` | 令牌里**根本没有**该特权（err=1300）→ 调用 1314 |
+| 手拼一份最小 hive 再加载 | 无（我自己写的生成器） | `RegLoadAppKey` 报 **1009 ERROR_BADDB**，即格式还差点东西 |
+| `RegLoadAppKeyW` 加载合法 hive | **无特权** | 设计上就为应用场景准备，运行期可无提权 |
+| `RegOverridePredefKey` 重定向 HKCU | 无特权 | 只作用于**本进程**，子进程不继承 |
+
+所以把"程序本体共享、配置隔离"这条链补全，只有三条路：
+
+1. **模板路线（推荐）**：安装器用一次管理员权限生成 `empty.hive`，之后每个任务复制一份 + `RegLoadAppKey`
+   挂上，运行期全程无提权。代码里 `seed_template` / `load_from_template` 就是这两半，
+   `--hivetest` 会跑"模板 → 复制 → 加载 → 写入 → 交叉核对"。
+2. **每任务独立 Windows 账户**：每账户自带一份 `NTUSER.DAT` 与配置文件，天然隔离，不需要驱动；
+   代价是要建账户、传令牌、桌面 ACL 授权。
+3. **内核 minifilter**：拦 `RegNtPreCreateKeyEx` 做真正的重定向，要签名驱动，产品化才值。
+
+`--hivetest` 在本机的真实输出（失败也是结论，不是静默）：
+
+```
+[hive] 启用特权 SeBackupPrivilege ok=false err=1300
+[hive] 本令牌拿不到 SeBackupPrivilege，无法生成模板 ...\empty.hive
+[hive] 结论：生成模板与 RegSaveKey 都不行（1314/1300）
+[hive] 运行期 RegLoadAppKey 本身不需要特权 —— 先由安装器/一次提权生成 empty.hive，之后按任务复制即可
+```
+
 ## 7. 已知限制
 
 - 只验证了**经典 Win32 控件**（notepad 的 `Edit`）。RichEdit / UWP / WinUI、Chromium 系（Electron）
