@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 
 mod capture;
+mod cursor;
 mod desktop;
 mod frame;
 pub(crate) mod input;
@@ -155,6 +156,7 @@ fn main() {
     let mut ctl_test = false;
     let mut pw_force = false;
     let mut cursortest = false;
+    let mut front = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -168,6 +170,9 @@ fn main() {
                 continue;
             }
             util::log("[main] --launch 后面缺少程序路径，忽略");
+        } else if a == "--front" {
+            // 需要主动弹到最前（演示/截图）时用；默认行为是不抢前台
+            front = true;
         } else if a == "--cursortest" {
             // 自检：连着移动目标桌面的光标，测"跟踪线程多久把位置同步到共享态"
             cursortest = true;
@@ -278,7 +283,7 @@ fn main() {
             0,
             class_w.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             120,
             80,
             WIN_W,
@@ -356,11 +361,20 @@ fn main() {
     }
 
     // ---- 4) 显示 + 消息循环 ----
+    // 默认**不抢前台**：这是常驻的"后台小桌面"，一启动就把用户正在用的窗口挤下去很烦。
+    // 用 SW_SHOWNOACTIVATE 显示，用户点它才激活；需要主动弹到前面时加 --front。
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        if front {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            util::log("[main] --front：窗口已显示并激活");
+        } else {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            util::log("[main] 窗口已显示（不抢前台；点了才激活，--front 可强制激活）");
+        }
         UpdateWindow(hwnd);
     }
-    util::log("[main] 窗口已显示，进入消息循环");
+    util::log("[main] 进入消息循环");
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
@@ -674,6 +688,23 @@ fn hivetest_thread(count: usize) {
 fn cursor_test_thread() {
     use std::time::{Duration, Instant};
     std::thread::sleep(Duration::from_millis(2500));
+    // 先验皮肤本身：A 段——解析 + 渲染 + 落盘，跟窗口/合成无关，坏了一眼能看出来
+    for (name, is_text) in [("normal", false), ("text", true)] {
+        match cursor::asset(is_text) {
+            Some(a) => {
+                let path = std::env::temp_dir().join("agentdesk").join(format!("cursor_{name}.bmp"));
+                let (hit, weight) = cursor::dump_debug(a, 32, &path);
+                util::log(&format!(
+                    "[cursortest] 皮肤 {name} {}x{} 热点=({},{}) 32px 覆盖={hit}/1024 平均alpha={weight:.1} → {}",
+                    a.w, a.h, a.hot_x, a.hot_y, path.display()
+                ));
+                if hit == 0 {
+                    util::log(&format!("[cursortest] 皮肤 {name} 渲染全透明，检查 .cur 解析/alpha"));
+                }
+            }
+            None => util::log(&format!("[cursortest] 皮肤 {name} 解析失败（.cur 头或位深不支持）")),
+        }
+    }
     let Some(sp) = frame::active() else {
         util::log("[cursortest] 没有活动任务，跳过");
         return;
@@ -1141,10 +1172,35 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     Some((dx, dy))
 }
 
-/// 缩略图模式下 GDI 画不到合成层上，所以光标单独开一个 16x16 的置顶分层小窗（点击穿透、不抢焦点）。
+/// 缩略图模式下 GDI 画不到合成层上，所以光标单独开一个分层小窗。
+///
+/// 两版教训：
+///   1. 早先是 `HWND_TOPMOST` 的独立弹窗 → 在任何程序上面都露脸，叠几个窗口还能看到那个点；
+///   2. 改成 `WS_CHILD` 分层子窗 → 本机（Wine）`CreateWindowEx` 直接 `err=87`，分层子窗支持不齐。
+/// 现在：**owned popup**（owner = PiP）+ 不用 TOPMOST。owned 窗口天然待在 owner 那一层，
+/// PiP 在后面它也就在后面，而且不会盖到别的程序上；坐标按客户区换算成屏幕坐标。
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
 
-fn ensure_overlay() -> HWND {
+/// 覆盖层尺寸（光标图标的基准像素，实际会按画面缩放比缩小）
+const OVL_PX: i32 = 32;
+
+/// 基准像素；`AGENTDESK_OVL_PX` 可临时放大（自检/截图时看清皮肤细节）。
+fn ovl_px() -> i32 {
+    static V: OnceLock<i32> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("AGENTDESK_OVL_PX").ok().and_then(|s| s.parse::<i32>().ok()) {
+        Some(n) if (8..=128).contains(&n) => {
+            util::log(&format!("[overlay] AGENTDESK_OVL_PX={n}（覆盖默认 {OVL_PX}，仅用于自检）"));
+            n
+        }
+        Some(n) => {
+            util::log(&format!("[overlay] AGENTDESK_OVL_PX={n} 越界（8..128），忽略"));
+            OVL_PX
+        }
+        None => OVL_PX,
+    })
+}
+
+fn ensure_overlay(pip: HWND) -> HWND {
     let h = OVERLAY.load(Ordering::SeqCst);
     if h != 0 {
         return h as HWND;
@@ -1159,9 +1215,9 @@ fn ensure_overlay() -> HWND {
             WS_POPUP,
             0,
             0,
-            16,
-            16,
-            std::ptr::null_mut(),
+            OVL_PX,
+            OVL_PX,
+            pip, // owner：不再置顶，跟着 PiP 的层级走
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -1171,43 +1227,134 @@ fn ensure_overlay() -> HWND {
         util::log(&format!("[overlay] 建分层窗口失败 err={}", unsafe { GetLastError() }));
         return std::ptr::null_mut();
     }
-    // 洋红当透明色键：光标外圈像素保留，其余全透
-    let ok = unsafe { SetLayeredWindowAttributes(ov, rgb(255, 0, 255), 0, LWA_COLORKEY) };
-    if ok == 0 {
-        util::log(&format!("[overlay] 设色键失败 err={}", unsafe { GetLastError() }));
-    }
     OVERLAY.store(ov as isize, Ordering::SeqCst);
-    redraw_overlay(ov);
-    util::log("[overlay] 光标覆盖层就绪 16x16 色键透传");
+    util::log(&format!(
+        "[overlay] 光标覆盖层就绪（owned popup {OVL_PX}x{OVL_PX}，按系统图标 alpha 合成，不置顶）"
+    ));
     ov
 }
 
-fn redraw_overlay(ov: HWND) {
-    let (px, d) = cursor_bitmap();
-    let d = *d;
-    let hdc = unsafe { GetDC(ov) };
-    let bg = unsafe { CreateSolidBrush(rgb(255, 0, 255)) };
-    let rc = RECT { left: 0, top: 0, right: 16, bottom: 16 };
+/// 目标窗口"该显示哪支光标"：指针下面是 Edit/RichEdit 子控件就用 I 型皮肤，否则箭头。
+/// 先按类名判，再按类光标兜底（本机 Wine 的类光标经常是"随手给一支"，不可靠）。
+fn is_text_cursor(top: HWND, cx: i32, cy: i32) -> bool {
     unsafe {
-        FillRect(hdc, &rc, bg);
-        DeleteObject(bg as HANDLE);
-    }
-    for y in 0..d {
-        for x in 0..d {
-            let i = ((y * d + x) * 4) as usize;
-            if px[i + 3] == 0 {
-                continue;
+        if !top.is_null() {
+            let mut hit = top;
+            // 指针落在子控件上时，用子控件的类判（记事本正文是 Edit，工具栏/边框不是）
+            let child = ChildWindowFromPointEx(top, POINT { x: cx, y: cy }, 0x1 | 0x2); // SKIPINVISIBLE|SKIPDISABLED
+            if !child.is_null() {
+                hit = child;
             }
-            let c = rgb(px[i + 2], px[i + 1], px[i]);
-            let b = unsafe { CreateSolidBrush(c) };
-            let r = RECT { left: x + 1, top: y + 1, right: x + 2, bottom: y + 2 };
-            unsafe {
-                FillRect(hdc, &r, b);
-                DeleteObject(b as HANDLE);
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(hit, buf.as_mut_ptr(), buf.len() as i32);
+            if n > 0 {
+                let cls = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
+                if cls.contains("edit") || cls.contains("richedit") {
+                    return true;
+                }
+            }
+            let h = GetClassLongPtrW(hit, GCLP_HCURSOR);
+            if h != 0 {
+                let ibeam = LoadCursorW(std::ptr::null_mut(), IDC_IBEAM as *const u16);
+                if !ibeam.is_null() && h == ibeam as usize {
+                    return true;
+                }
             }
         }
     }
-    unsafe { ReleaseDC(ov, hdc) };
+    false
+}
+
+/// 系统 DPI 缩放比（96 = 100%）。本机 250% 下 =2.4：app 看到的"逻辑像素"比屏幕物理像素大一倍多，
+/// 所以给 SetWindowPos 的尺寸要乘回这个比例，否则光标会被系统再缩一次，只剩几个物理像素。
+fn dpi_scale() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| {
+        let s = unsafe { GetDpiForSystem() };
+        if s == 0 {
+            util::log("[overlay] GetDpiForSystem 失败，按 96(100%) 处理");
+            return 1.0;
+        }
+        let f = s as f64 / 96.0;
+        util::log(&format!("[overlay] 系统 DPI={s}（缩放 {f:.2}x）"));
+        f.max(1.0)
+    })
+}
+
+/// 把光标皮肤按 alpha 画进分层窗口（UpdateLayeredWindow）。
+///
+/// 像素来源是 `cursor.rs` 直接解出来的 .cur（真实 32bpp alpha，玻璃质感不缺层次）；
+/// 解不出来才退回矢量箭头。之前那条 `DrawIconEx` 黑底/白底反推 alpha 的路子已废弃：
+/// 本机（Wine）下 `DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画。
+fn paint_overlay(ov: HWND, is_text: bool, size: i32) {
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        if screen.is_null() {
+            return;
+        }
+        let memdc = CreateCompatibleDC(screen);
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = 0; // BI_RGB
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(screen, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            util::log(&format!("[overlay] CreateDIBSection 失败 err={}", GetLastError()));
+            DeleteDC(memdc);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return;
+        }
+        let old = SelectObject(memdc, dib as HANDLE);
+        let n = (size * size * 4) as usize;
+        let buf = std::slice::from_raw_parts_mut(bits as *mut u8, n);
+        let mut mode = if is_text { "皮肤 text.cur" } else { "皮肤 normal.cur" };
+        match cursor::asset(is_text) {
+            Some(a) => cursor::render_into(a, size, buf),
+            None => {
+                mode = "矢量兜底（.cur 解析失败）";
+                draw_arrow(buf, size);
+            }
+        }
+        static MODE_LOGGED: AtomicUsize = AtomicUsize::new(0);
+        if MODE_LOGGED.fetch_add(1, Ordering::Relaxed) == 0 {
+            util::log(&format!("[overlay] 光标绘制来源 = {mode}"));
+        }
+        let pt_dst = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: size, cy: size };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA,
+        };
+        // 目标位置由 SetWindowPos 控制，这里只提交像素
+        let ok = UpdateLayeredWindow(
+            ov,
+            std::ptr::null_mut(),
+            &pt_dst,
+            &sz,
+            memdc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        if ok == 0 {
+            static WARN2: AtomicUsize = AtomicUsize::new(0);
+            if WARN2.fetch_add(1, Ordering::Relaxed) < 3 {
+                util::log(&format!("[overlay] UpdateLayeredWindow 失败 err={}", GetLastError()));
+            }
+        }
+        SelectObject(memdc, old);
+        DeleteObject(dib as HANDLE);
+        DeleteDC(memdc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
 }
 
 /// 不依赖重绘：抓帧线程（缩略图模式）也会定时调它，保证光标不用等 WM_PAINT 才动
@@ -1235,20 +1382,86 @@ pub(crate) fn request_overlay(pip: HWND) {
     }
 }
 
+/// 经典箭头（系统默认光标形状）的矢量兜底：白填充 + 黑描边，写进 32bpp 预乘缓冲。
+/// 只在系统图标画不出来时用（本机 Wine 就是这种情况）。
+fn draw_arrow(buf: &mut [u8], size: i32) {
+    // 归一化多边形：箭头轮廓（原点在左上，尖端朝左上，和系统光标热点一致）
+    const P: [(f32, f32); 7] = [
+        (0.00, 0.00),
+        (0.00, 0.78),
+        (0.20, 0.58),
+        (0.33, 0.88),
+        (0.46, 0.82),
+        (0.33, 0.53),
+        (0.58, 0.53),
+    ];
+    let inside = |x: f32, y: f32| -> bool {
+        let mut c = false;
+        let n = P.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = P[i];
+            let (xj, yj) = P[j];
+            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                c = !c;
+            }
+            j = i;
+        }
+        c
+    };
+    let s = size as f32;
+    let mut mask = vec![false; (size * size) as usize];
+    for py in 0..size {
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / s;
+            let y = (py as f32 + 0.5) / s;
+            mask[(py * size + px) as usize] = inside(x, y);
+        }
+    }
+    for py in 0..size {
+        for px in 0..size {
+            let i = (py * size + px) as usize;
+            if !mask[i] {
+                continue;
+            }
+            // 描边：紧邻"外部"的像素涂黑，其余留白 —— 1px 黑边让箭头在浅色背景上也看得清
+            let mut edge = false;
+            'outer: for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (nx, ny) = (px + dx, py + dy);
+                    if nx < 0 || ny < 0 || nx >= size || ny >= size {
+                        edge = true;
+                        break 'outer;
+                    }
+                    if !mask[(ny * size + nx) as usize] {
+                        edge = true;
+                        break 'outer;
+                    }
+                }
+            }
+            let c = if edge { 0u8 } else { 255u8 };
+            let o = i * 4;
+            buf[o] = c; // B（预乘：alpha=255 时就是原色）
+            buf[o + 1] = c;
+            buf[o + 2] = c;
+            buf[o + 3] = 255;
+        }
+    }
+}
+
 fn update_overlay(pip: HWND, cw: i32, ch: i32) {
     let Some(sp) = frame::active() else {
         return;
-    };
-    // 只在锁内拷快照：后面全是 SetWindowPos 这类可能给别的线程发消息的调用，
+    };    // 只在锁内拷快照：后面全是 SetWindowPos 这类可能给别的线程发消息的调用，
     // 拿着帧锁做这些会把抓帧线程/UI 线程卡成互等。
-    let (w, h, cursor, rect) = {
+    let (w, h, cursor, rect, top) = {
         let Ok(s) = sp.lock() else { return };
         if s.w == 0 || s.h == 0 {
             return;
         }
-        (s.w, s.h, s.cursor, s.rect)
+        (s.w, s.h, s.cursor, s.rect, s.hwnd as HWND)
     };
-    let ov = ensure_overlay();
+    let ov = ensure_overlay(pip);
     if ov.is_null() {
         return;
     }
@@ -1271,21 +1484,36 @@ fn update_overlay(pip: HWND, cw: i32, ch: i32) {
         unsafe { ShowWindow(ov, SW_HIDE) };
         return;
     }
+    // 画面是等比缩放到 dst 里的，光标图标也要按同一个比例缩，否则缩小画面里会显得特别大；
+    // 但缩小过度时（本机 250% DPI + 2880 宽桌面）只剩几个物理像素，所以给个物理下限。
+    let scale = dst.width() as f64 / w as f64;
+    let cap = ovl_px();
+    let dpi = dpi_scale();
+    const MIN_CURSOR_PHYS: f64 = 15.0;
+    let size = ((cap as f64 * scale).max(MIN_CURSOR_PHYS * dpi).round() as i32).clamp(8, 128);
     let px = dst.left + (fx * dst.width() as f64) as i32;
-    let py = dst.top + (fy * dst.height() as f64) as i32;
-    // 隐藏窗口上画的 GDI 内容不可靠，每次显示前重画一遍（16x16，成本可忽略）
-    redraw_overlay(ov);
-    let mut origin = POINT { x: 0, y: 0 };
+    let py = dst.top + (fy * dst.height() as f64) as i32;    let cx = cursor.x - rect.left;
+    let cy = cursor.y - rect.top;
+    // 用指针下面的子控件决定皮肤（正文 Edit → I 型，其它 → 箭头）
+    let is_text = is_text_cursor(top, cx, cy);
+    paint_overlay(ov, is_text, size);
+    // 图标左上角要按热点往左上退，尖端才落在真实坐标上
+    let (hot_x, hot_y) = match cursor::asset(is_text) {
+        Some(a) => cursor::scaled_hot(a, size),
+        None => ((size as f64 * 0.06) as i32, (size as f64 * 0.06) as i32),
+    };
     unsafe {
+        // owned popup：位置要换算成屏幕坐标；SWP_NOZORDER —— 不抬 z 序，只跟着 owner 的层级走
+        let mut origin = POINT { x: 0, y: 0 };
         ClientToScreen(pip, &mut origin);
         SetWindowPos(
             ov,
-            HWND_TOPMOST as HWND,
-            origin.x + px - 7,
-            origin.y + py - 7,
-            16,
-            16,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            std::ptr::null_mut(),
+            origin.x + px - hot_x,
+            origin.y + py - hot_y,
+            size,
+            size,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
         );
     }
 }

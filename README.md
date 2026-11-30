@@ -31,7 +31,8 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 日志与落帧在 `%TEMP%\agentdesk\`：`agentdesk.log`、`frame_selftest.bmp`、`frame_auto20.bmp`…
 
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
-`AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）。
+`AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）、
+`AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、`AGENTDESK_SHOT=<ms>`（定时自截图）。
 
 ## 2. 架构
 
@@ -173,6 +174,37 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 
 另外本轮把 **DWM 缩略图改成默认后端**（`--pw` 才回 PrintWindow）。之前默认跑的是 PrintWindow 那条，
 CPU ~12.7% 且画面本身就不流畅——这是"整体卡"的另一半原因。
+
+## 5.7 光标外观：用自己的 .cur 皮肤，而不是"画一个点"
+
+用户明确要"蓝色的透明玻璃光标"，不是程序自己画的橙色圆点，也不要系统的经典箭头。
+现在光标外观来自皮肤文件，像素由程序自己解出来：
+
+- 资产：`assets/normal.cur`（箭头）、`assets/text.cur`（I 型），来自用户给的 `蓝色透明玻璃光标` 主题包，
+  用 `include_bytes!` 编进二进制，运行时不需要任何外部文件。
+- 解析：`src/cursor.rs` 直接读 `ICONDIR` + `BITMAPINFOHEADER` + XOR 位图 + AND 掩码，
+  取真实 32bpp alpha；老格式没有 alpha 时按 AND 掩码兜底（会打日志）。
+- 渲染：双线性缩放到目标像素数后写进 32bpp 预乘 BGRA，再 `UpdateLayeredWindow(ULW_ALPHA)`。
+- 皮肤选择：`ChildWindowFromPointEx` 命中指针下面的子控件，`Edit`/`RICHEDIT` → I 型，其余 → 箭头。
+
+为什么要自己解而不能 `DrawIconEx`：**本机（Wine）`DrawIconEx` 对 cursor 句柄返回 1 却一个像素都不画**
+（黑底实测非黑像素 0/144），之前只能退到"自己画的经典箭头"。自己解析 .cur 之后这条路整个不需要了。
+
+尺寸曾经只有 **5 个物理像素**，根因是 DPI：本机 `GetDpiForSystem()` = 240（250%），
+app 看到的逻辑像素比屏幕物理像素大 2.5 倍，交给 `SetWindowPos` 的尺寸被系统再缩一次。
+现在按 `MIN_CURSOR_PHYS=15` 物理像素设下限后再乘回 DPI 比例（`dpi_scale()`，启动时打日志）。
+
+自检（`--cursortest` 的 A 段，跟窗口/合成无关，纯粹验皮肤解码）：
+
+```
+[cursortest] 皮肤 normal 32x32 热点=(5,3) 32px 覆盖=446/1024 平均alpha=63.9 → ...\cursor_normal.bmp
+[cursortest] 皮肤 text 32x32 热点=(6,15) 32px 覆盖=293/1024 平均alpha=28.4 → ...\cursor_text.bmp
+[overlay] 系统 DPI=240（缩放 2.50x）
+[overlay] 光标绘制来源 = 皮肤 text.cur
+```
+
+覆盖 446/1024、平均 alpha 63.9 说明是"半透明的玻璃箭头"（不是实心块），跟素材一致；
+两张 `_cursor_*.png` 是把 dump 出来的 BMP 垫棋盘格放大后的样子，肉眼可核。
 
 ## 6. 共享底座：已落地的"用户态近似"
 

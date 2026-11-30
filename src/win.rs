@@ -88,6 +88,8 @@ pub const VK_F4: u32 = 0x73;
 pub const VK_F5: u32 = 0x74;
 pub const VK_F6: u32 = 0x75;
 pub const HWND_TOPMOST: isize = -1;
+/// SetWindowPos 的 z 序参数（child 窗口里用来保证盖在父窗口绘制内容之上）
+pub const HWND_TOP: isize = 0;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
@@ -96,6 +98,8 @@ pub const WS_POPUP: u32 = 0x8000_0000;
 pub const LWA_COLORKEY: u32 = 0x1;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
+/// 只挪位置/尺寸，不动 z 序（owned 窗口靠这个待在 owner 那一层，不往上爬）
+pub const SWP_NOZORDER: u32 = 0x0004;
 
 pub const VK_F7: u32 = 0x76;
 pub const VK_F8: u32 = 0x77;
@@ -113,6 +117,8 @@ pub const DT_SINGLELINE: u32 = 0x0000_0020;
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_SHOW: i32 = 5;
+/// 显示但不激活：常驻后台窗口用这个，别把用户正在用的窗口挤下去
+pub const SW_SHOWNOACTIVATE: i32 = 4;
 
 // ---- ShowWindow / process ----
 pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
@@ -170,6 +176,30 @@ pub struct POINT {
     pub x: i32,
     pub y: i32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SIZE {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+/// UpdateLayeredWindow 的混合参数（AC_SRC_OVER + AC_SRC_ALPHA）
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct BLENDFUNCTION {
+    pub BlendOp: u8,
+    pub BlendFlags: u8,
+    pub SourceConstantAlpha: u8,
+    pub AlphaFormat: u8,
+}
+
+pub const AC_SRC_OVER: u8 = 0;
+pub const AC_SRC_ALPHA: u8 = 1;
+pub const ULW_ALPHA: u32 = 0x2;
+pub const DI_NORMAL: u32 = 0x3;
+pub const GCLP_HCURSOR: i32 = -12;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 
 #[repr(C)]
 pub struct STARTUPINFOW {
@@ -459,7 +489,35 @@ extern "system" {
     pub fn GetWindowDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    /// 窗口类光标：记事本的输入框会挂 IDC_IBEAM，用它才能画出"该有的那支光标"
+    pub fn GetClassLongPtrW(hWnd: HWND, nIndex: i32) -> usize;
+    /// 把系统光标图标画进 32bpp DIB（DI_NORMAL 会做 alpha 混合，边缘不留锯齿）
+    pub fn DrawIconEx(
+        hdc: HDC,
+        xLeft: i32,
+        yTop: i32,
+        hIcon: HANDLE,
+        cxWidth: i32,
+        cyWidth: i32,
+        istepIfAniCur: u32,
+        hbrFlickerFreeDraw: HANDLE,
+        diFlags: u32,
+    ) -> BOOL;
+    /// 按 alpha 提交分层窗口画面：光标图标带阴影/抗锯齿的外观靠它
+    pub fn UpdateLayeredWindow(
+        hWnd: HWND,
+        hdcDst: HDC,
+        pptDst: *const POINT,
+        psize: *const SIZE,
+        hdcSrc: HDC,
+        pptSrc: *const POINT,
+        crKey: u32,
+        pblend: *const BLENDFUNCTION,
+        dwFlags: u32,
+    ) -> BOOL;
     pub fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
+    pub fn GetDpiForSystem() -> u32;
+    pub fn ChildWindowFromPointEx(hWnd: HWND, pt: POINT, flags: u32) -> HWND;
     pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
     pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
     pub fn GetKeyState(nVirtKey: i32) -> i16;
@@ -487,6 +545,15 @@ extern "system" {
 extern "system" {
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    /// 32bpp 带 alpha 的 DIB：绘制系统光标图标时靠它保留抗锯齿边缘
+    pub fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BITMAPINFO,
+        usage: u32,
+        ppvBits: *mut *mut c_void,
+        hSection: HANDLE,
+        offset: u32,
+    ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HANDLE) -> HANDLE;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
     pub fn DeleteObject(ho: HANDLE) -> BOOL;
@@ -533,6 +600,7 @@ extern "system" {
 
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 pub const IDC_ARROW: usize = 32512;
+pub const IDC_IBEAM: usize = 32513;
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
