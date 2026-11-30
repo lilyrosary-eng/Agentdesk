@@ -215,6 +215,8 @@ Administrators 为 **deny-only**）：
 
 - 只验证了**经典 Win32 控件**（notepad 的 `Edit`）。RichEdit / UWP / WinUI、Chromium 系（Electron）
   对消息注入的接受度不同，需要逐个实测。
+  已实测一例：`--launch calc.exe`（UWP 计算器）能抓帧、能定位焦点控件（`CalcFrame` → `Static` XAML 岛），
+  `type 5+3` + `key enter` 全部"投递成功"但界面毫无反应 —— **XAML 岛不认 `WM_CHAR`**，这类只能走 UIA 或设备级注入。
 - 游戏、带反作弊、只认 RawInput 的程序：必须上虚拟 HID / 驱动。
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
