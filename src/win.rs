@@ -69,10 +69,22 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_APP: u32 = 0x8000;
 
 // ---- keys ----
+pub const VK_F1: u32 = 0x70;
+pub const VK_F2: u32 = 0x71;
+pub const VK_F3: u32 = 0x72;
+pub const VK_F4: u32 = 0x73;
+pub const VK_F5: u32 = 0x74;
+pub const VK_F6: u32 = 0x75;
 pub const VK_F8: u32 = 0x77;
 pub const VK_F9: u32 = 0x78;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_CONTROL: u32 = 0x11;
+
+// ---- GDI 文本 ----
+pub const TRANSPARENT: i32 = 1;
+pub const DT_CENTER: u32 = 0x0000_0001;
+pub const DT_VCENTER: u32 = 0x0000_0004;
+pub const DT_SINGLELINE: u32 = 0x0000_0020;
 
 // ---- ShowWindow ----
 pub const SW_HIDE: i32 = 0;
@@ -313,6 +325,7 @@ extern "system" {
     ) -> BOOL;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn Sleep(dwMilliseconds: u32);
+    pub fn GetTickCount64() -> u64;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
 }
@@ -409,6 +422,24 @@ extern "system" {
     pub fn GetWindowDisplayAffinity(hWnd: HWND, pdwAffinity: *mut u32) -> BOOL;
     pub fn MapVirtualKeyW(uCode: u32, uMapType: u32) -> u32;
     pub fn GetKeyState(nVirtKey: i32) -> i16;
+    pub fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    pub fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
+    pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    pub fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    pub fn StretchBlt(
+        hdcDest: HDC,
+        xDest: i32,
+        yDest: i32,
+        wDest: i32,
+        hDest: i32,
+        hdcSrc: HDC,
+        xSrc: i32,
+        ySrc: i32,
+        wSrc: i32,
+        hSrc: i32,
+        rop: u32,
+    ) -> BOOL;
+    pub fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
 }
 
 #[link(name = "gdi32")]

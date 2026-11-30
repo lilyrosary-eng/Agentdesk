@@ -5,9 +5,11 @@
 //! 上下文里做（这里用 EnumDesktopWindows + PrintWindow，不需要在桌面内起 helper）。
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::frame::{self, SHARED};
+use crate::frame::{self, Shared};
 use crate::util::log;
 use crate::win::*;
 
@@ -22,10 +24,30 @@ impl DeskPtr {
     }
 }
 
-pub fn start(desk: HDESK, pip: HWND) {
+/// 抓帧宽度上限：超过就等比缩小再取像素（4K 窗口下能省掉大半的内存拷贝）
+const MAX_CAPTURE_W: i32 = 1280;
+
+/// 有人操作的时间窗（毫秒时间戳）：窗口内用快帧率，空闲时降到慢帧率。
+/// 这是"多任务/长时间挂着也只占一点点"的关键——抓帧成本几乎全在 PrintWindow + GetDIBits。
+static WAKE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// UI 线程每次有输入/切换任务时调用，让抓帧线程快跑一会儿。
+pub fn poke() {
+    let now = unsafe { GetTickCount64() };
+    WAKE_UNTIL.store(now.saturating_add(1500), Ordering::Relaxed);
+}
+
+/// 每个任务一条抓帧线程：只有 `active` 为真时才抓，非活动任务几乎不耗 CPU。
+pub fn start(
+    desk: HDESK,
+    pip: HWND,
+    task_id: usize,
+    shared: Arc<Mutex<Shared>>,
+    active: Arc<AtomicBool>,
+) {
     let d = DeskPtr(desk);
     let pip_addr = pip as usize;
-    thread::spawn(move || capture_loop(d.get(), pip_addr as HWND));
+    thread::spawn(move || capture_loop(d.get(), pip_addr as HWND, task_id, shared, active));
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -51,8 +73,30 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     0
 }
 
-fn capture_loop(desk: HDESK, pip: HWND) {
-    log("[capture] 启动");
+fn capture_loop(
+    desk: HDESK,
+    pip: HWND,
+    task_id: usize,
+    shared: Arc<Mutex<Shared>>,
+    active: Arc<AtomicBool>,
+) {
+    // 抓帧间隔（毫秒）：抓帧是整窗 PrintWindow + GetDIBits，成本几乎全在这里。
+    // 用 AGENTDESK_FRAME_MS 可以现场调（默认 50 ≈ 20fps）。
+    let frame_ms: u32 = std::env::var("AGENTDESK_FRAME_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
+    // 空闲时的慢帧率：窗口里没人动就不需要 20fps
+    let idle_ms: u32 = std::env::var("AGENTDESK_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(400);
+    log(&format!("[capture#{task_id}] 启动，忙 {frame_ms}ms / 闲 {idle_ms}ms"));
+    let pw_full = std::env::var("AGENTDESK_PW_FULL").ok().as_deref() != Some("0");
+    log(&format!(
+        "[capture#{task_id}] PrintWindow 模式 = {}",
+        if pw_full { "FULL(先)" } else { "普通(先)" }
+    ));
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         if screen.is_null() {
@@ -61,6 +105,10 @@ fn capture_loop(desk: HDESK, pip: HWND) {
         }
         let mut memdc: HDC = std::ptr::null_mut();
         let mut bmp: HBITMAP = std::ptr::null_mut();
+        let mut sdc: HDC = std::ptr::null_mut();
+        let mut sbmp: HBITMAP = std::ptr::null_mut();
+        let mut scaled_w = 0i32;
+        let mut scaled_h = 0i32;
         let mut cur_w = 0i32;
         let mut cur_h = 0i32;
         let mut buf: Vec<u8> = Vec::new();
@@ -70,6 +118,14 @@ fn capture_loop(desk: HDESK, pip: HWND) {
 
         loop {
             n += 1;
+            // 非活动任务不抓帧：这就是"多任务仍然像只开了一个"的主要来源
+            if !active.load(Ordering::Relaxed) {
+                if n % 400 == 1 {
+                    log(&format!("[capture#{task_id}] 非活动，暂停抓帧"));
+                }
+                Sleep(120);
+                continue;
+            }
             let mut slot: Option<(HWND, RECT)> = None;
             EnumDesktopWindows(desk, Some(enum_cb), &mut slot as *mut _ as LPARAM);
 
@@ -85,6 +141,14 @@ fn capture_loop(desk: HDESK, pip: HWND) {
 
             let w = rc.width().clamp(1, 4096);
             let h = rc.height().clamp(1, 4096);
+            // 抓帧后再缩一档（窗口比 cap_w 宽就缩到 cap_w）。
+            // PrintWindow 必须按原尺寸画，但 GetDIBits 的内存拷贝和后续绘制都按缩小后的尺寸走，
+            // 4K 屏上这一项能省掉大半的拷贝量。
+            let cap_w = MAX_CAPTURE_W.min(w).max(1);
+            let tw = cap_w;
+            let th = ((h as i64 * cap_w as i64) / w as i64).clamp(1, 4096) as i32;
+            let need_scale = tw != w || th != h;
+
             if w != cur_w || h != cur_h {
                 if !bmp.is_null() {
                     DeleteObject(bmp as HANDLE);
@@ -97,15 +161,43 @@ fn capture_loop(desk: HDESK, pip: HWND) {
                 SelectObject(memdc, bmp as HANDLE);
                 cur_w = w;
                 cur_h = h;
-                buf.resize((w * h * 4) as usize, 0);
                 log(&format!("[capture] 重建帧缓冲 {w}x{h}"));
             }
+            if need_scale && (tw != scaled_w || th != scaled_h) {
+                if !sbmp.is_null() {
+                    DeleteObject(sbmp as HANDLE);
+                }
+                if !sdc.is_null() {
+                    DeleteDC(sdc);
+                }
+                sdc = CreateCompatibleDC(screen);
+                sbmp = CreateCompatibleBitmap(screen, tw, th);
+                SelectObject(sdc, sbmp as HANDLE);
+                scaled_w = tw;
+                scaled_h = th;
+                log(&format!("[capture] 抓帧尺寸 {w}x{h} → 缩到 {tw}x{th}"));
+            }
+            buf.resize((tw * th * 4) as usize, 0);
 
-            let mut ok = PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT);
+            // PW_RENDERFULLCONTENT 会走 DWM 重定向表面，抓到得全但贵；
+            // 普通 PrintWindow 走 WM_PRINT，便宜但部分程序画不全。
+            // AGENTDESK_PW_FULL=0 可以先试便宜的那条（失败再退回 FULL）。
+            let mut ok = if pw_full {
+                PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)
+            } else {
+                PrintWindow(hwnd, memdc, 0)
+            };
             if ok == 0 {
                 let e = GetLastError();
-                log(&format!("[capture] PrintWindow(FULL) 失败 err={e}，降级普通模式"));
-                ok = PrintWindow(hwnd, memdc, 0);
+                log(&format!(
+                    "[capture] PrintWindow({}) 失败 err={e}，换另一种模式",
+                    if pw_full { "FULL" } else { "普通" }
+                ));
+                ok = if pw_full {
+                    PrintWindow(hwnd, memdc, 0)
+                } else {
+                    PrintWindow(hwnd, memdc, PW_RENDERFULLCONTENT)
+                };
             }
             if ok == 0 {
                 fail_streak += 1;
@@ -119,18 +211,31 @@ fn capture_loop(desk: HDESK, pip: HWND) {
                 fail_streak = 0;
             }
 
+            // 缩小：整窗 → 小 DC
+            let (src_dc, src_bmp) = if need_scale {
+                SetStretchBltMode(sdc, HALFTONE);
+                SetBrushOrgEx(sdc, 0, 0, std::ptr::null_mut());
+                let s = StretchBlt(sdc, 0, 0, tw, th, memdc, 0, 0, w, h, SRCCOPY);
+                if s == 0 {
+                    log(&format!("[capture] StretchBlt 缩放失败 err={}", GetLastError()));
+                }
+                (sdc, sbmp)
+            } else {
+                (memdc, bmp)
+            };
+
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h; // 负值 = 自上而下，省一次翻转
+            bmi.bmiHeader.biWidth = tw;
+            bmi.bmiHeader.biHeight = -th; // 负值 = 自上而下，省一次翻转
             bmi.bmiHeader.biPlanes = 1;
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             let lines = GetDIBits(
-                memdc,
-                bmp,
+                src_dc,
+                src_bmp,
                 0,
-                h as u32,
+                th as u32,
                 buf.as_mut_ptr() as *mut c_void,
                 &mut bmi,
                 DIB_RGB_COLORS,
@@ -143,9 +248,9 @@ fn capture_loop(desk: HDESK, pip: HWND) {
 
             let title = crate::desktop::window_title(hwnd);
             {
-                let mut s = SHARED.lock().unwrap();
-                s.w = w as u32;
-                s.h = h as u32;
+                let mut s = shared.lock().unwrap();
+                s.w = tw as u32;
+                s.h = th as u32;
                 s.rect = rc;
                 s.hwnd = hwnd as usize;
                 s.title = title.clone();
@@ -154,20 +259,22 @@ fn capture_loop(desk: HDESK, pip: HWND) {
                 s.data.clear();
                 s.data.extend_from_slice(&buf);
             }
-            PostMessageW(pip, frame::WM_FRAME, 0, 0);
+            PostMessageW(pip, frame::WM_FRAME, task_id, 0);
 
             if n % 20 == 0 {
                 let t = if title.is_empty() { "(无标题)".to_string() } else { title };
-                let wt = wide(&format!("AgentDesk · {t} · {w}x{h} · frame#{n}"));
+                let wt = wide(&format!("AgentDesk · 任务{task_id} · {t} · {tw}x{th} · frame#{n}"));
                 SetWindowTextW(pip, wt.as_ptr());
             }
-            // 自动落帧，方便无人值守验证抓帧链路
-            if n == 20 || n == 60 || n == 120 {
+            // 自动落帧，方便无人值守验证抓帧链路（只看 0 号任务，避免多任务时写一堆文件）
+            if task_id == 0 && (n == 20 || n == 60) {
                 frame::dump_bmp(&format!("auto{n}"));
             }
 
-            // 大约 20fps
-            Sleep(50);
+            // 自适应节流：刚有操作时用忙帧率，冷下来用闲帧率
+            let now = GetTickCount64();
+            let hot = now < WAKE_UNTIL.load(Ordering::Relaxed);
+            Sleep(if hot { frame_ms } else { idle_ms });
         }
     }
 }

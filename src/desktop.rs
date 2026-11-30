@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use crate::util::log;
 use crate::win::*;
 
+#[allow(dead_code)]
 pub struct Job {
     pub desk: HDESK,
     pub desk_name: String,
@@ -122,6 +123,7 @@ pub fn top_window(desk: HDESK) -> Option<(HWND, RECT)> {
     slot
 }
 
+#[allow(dead_code)]
 unsafe extern "system" fn dump_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let v = &mut *(lparam as *mut Vec<(usize, String, String, RECT, i32, i32)>);
     if v.len() >= 40 {
@@ -141,6 +143,7 @@ unsafe extern "system" fn dump_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 /// 调试用：把目标桌面上所有顶层窗口（不做任何过滤）打出来。
+#[allow(dead_code)]
 pub fn dump_windows(desk: HDESK, tag: &str) {
     let mut v: Vec<(usize, String, String, RECT, i32, i32)> = Vec::new();
     let ok = unsafe { EnumDesktopWindows(desk, Some(dump_cb), &mut v as *mut _ as LPARAM) };

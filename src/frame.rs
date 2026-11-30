@@ -1,11 +1,13 @@
 //! 帧共享状态：抓帧线程写，UI 线程读。
-//! 用 Mutex + Vec<u8>（BGRA、自上而下），原型阶段不做零拷贝，够用且好调试。
+//!
+//! 多任务版：每个任务一份 `Shared`（Arc<Mutex<Shared>>），`ACTIVE` 指向"当前正在看的那一份"。
+//! 只有活动任务在抓帧（非活动任务停抓），所以 3 个任务也不会比 1 个任务多耗 CPU。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::win::*;
 
-/// 抓帧线程 → UI 线程的"有新帧"消息
+/// 抓帧线程 → UI 线程的"有新帧"消息；wParam = 任务编号
 pub const WM_FRAME: u32 = WM_APP + 1;
 
 pub struct Shared {
@@ -23,21 +25,43 @@ pub struct Shared {
     pub last_ok: bool,
 }
 
-pub static SHARED: Mutex<Shared> = Mutex::new(Shared {
-    w: 0,
-    h: 0,
-    rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
-    hwnd: 0,
-    title: String::new(),
-    data: Vec::new(),
-    seq: 0,
-    cursor: POINT { x: -1, y: -1 },
-    last_ok: false,
-});
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            w: 0,
+            h: 0,
+            rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            hwnd: 0,
+            title: String::new(),
+            data: Vec::new(),
+            seq: 0,
+            cursor: POINT { x: -1, y: -1 },
+            last_ok: false,
+        }
+    }
+}
 
-/// 把当前帧落成 BMP（调试/验证用，不依赖任何编码库）。
+/// 当前正在显示的那一份帧
+pub static ACTIVE: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
+
+pub fn new_shared() -> Arc<Mutex<Shared>> {
+    Arc::new(Mutex::new(Shared::default()))
+}
+
+pub fn set_active(s: Arc<Mutex<Shared>>) {
+    if let Ok(mut g) = ACTIVE.lock() {
+        *g = Some(s);
+    }
+}
+
+pub fn active() -> Option<Arc<Mutex<Shared>>> {
+    ACTIVE.lock().ok().and_then(|g| g.clone())
+}
+
+/// 把当前（活动任务的）帧落成 BMP（调试/验证用，不依赖任何编码库）。
 pub fn dump_bmp(tag: &str) -> Option<std::path::PathBuf> {
-    let s = SHARED.lock().ok()?;
+    let frame = active()?;
+    let s = frame.lock().ok()?;
     if s.w == 0 || s.h == 0 || s.data.len() < (s.w * s.h * 4) as usize {
         crate::util::log(&format!("[frame] 无帧可存 tag={tag}"));
         return None;

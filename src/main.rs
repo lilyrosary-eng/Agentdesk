@@ -1,11 +1,12 @@
-//! AgentDesk 原型：给 Agent 一块"完全隔离的独立小桌面"，并在一个 PiP 小窗里实时看/操作。
+//! AgentDesk 原型（多任务版）：给每个 Agent 任务一块"完全隔离的独立小桌面"，
+//! 在一个 PiP 小窗里用标签页切换查看/操作；桌面永远不成为输入桌面，所以不抢键鼠、锁屏也能干活。
 //!
 //! 结构：
-//!   Default 桌面 ── PiP 窗口（渲染帧 + 捕获宿主输入）
-//!        │ 帧(共享缓冲)
-//!   AgentDesk 桌面 ── 目标应用（cmd/notepad/浏览器…）+ 注入线程
+//!   Default 桌面 ── PiP 窗口（标签栏 + 帧渲染 + 宿主输入捕获）
+//!        │ 帧（每任务一份共享缓冲，只抓活动任务）
+//!   任务 0..N ── 各自一块隐藏桌面 + 目标进程 + 注入线程 + 抓帧线程
 //!
-//! 键盘：F8 = 把目标窗口拉到前台并聚焦；F9 = 存一帧 BMP；Alt+F4 = 退出。
+//! 快捷键：F1..F6 切任务 / Ctrl+N 新任务 / F8 重新聚焦目标 / F9 存帧 / Alt+F4 退出。
 
 #![allow(non_snake_case)]
 
@@ -17,39 +18,78 @@ mod util;
 mod win;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use frame::SHARED;
+use frame::Shared;
 use input::Action;
 use win::*;
 
 const CLASS_NAME: &str = "AgentDeskPipV1";
 const WIN_W: i32 = 1100;
-const WIN_H: i32 = 720;
+const WIN_H: i32 = 760;
 
-static TX: Mutex<Option<std::sync::mpsc::Sender<Action>>> = Mutex::new(None);
+/// 顶部标签栏高度（客户端坐标）
+const TAB_H: i32 = 30;
+const TAB_W: i32 = 132;
+const PLUS_W: i32 = 44;
+
 static PIP: AtomicIsize = AtomicIsize::new(0);
 static LAST_TARGET: AtomicIsize = AtomicIsize::new(0);
 
+struct Task {
+    id: usize,
+    label: String,
+    desk_name: String,
+    desk: HDESK,
+    launched: String,
+    pi: PROCESS_INFORMATION,
+    tx: Sender<Action>,
+    shared: Arc<Mutex<Shared>>,
+    active: Arc<AtomicBool>,
+}
+unsafe impl Send for Task {}
+
+struct App {
+    tasks: Vec<Task>,
+    active: usize,
+    exe: String,
+    extra: Vec<String>,
+}
+
+static APP: Mutex<Option<App>> = Mutex::new(None);
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.lock().ok().and_then(|mut g| g.as_mut().map(f))
+}
+
+fn active_tx() -> Option<Sender<Action>> {
+    with_app(|a| a.tasks.get(a.active).map(|t| t.tx.clone())).flatten()
+}
+
 fn send(a: Action) {
-    if let Ok(g) = TX.lock() {
-        if let Some(tx) = g.as_ref() {
+    // 有输入就让抓帧线程快跑一会儿（空闲自动降帧，压住"挂着也不省电"的问题）
+    capture::poke();
+    match active_tx() {
+        Some(tx) => {
             if tx.send(a).is_err() {
                 util::log("[main] 注入线程已退出，指令丢弃");
             }
         }
+        None => util::log("[main] 还没有活动任务，指令丢弃"),
     }
 }
 
 fn main() {
     util::init();
 
-    // ---- 参数：--launch <exe> [args...] / --selftest ----
+    // ---- 参数：--launch <exe> [args...] / --selftest / --tasks N ----
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut exe = String::from("notepad.exe");
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
+    let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
     while i < argv.len() {
@@ -64,15 +104,30 @@ fn main() {
             util::log("[main] --launch 后面缺少程序路径，忽略");
         } else if a == "--selftest" {
             selftest = true;
+        } else if a == "--tasks" {
+            if i + 1 < argv.len() {
+                match argv[i + 1].parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= 6 => {
+                        task_count = n;
+                        i += 2;
+                        continue;
+                    }
+                    _ => util::log(&format!("[main] --tasks 取值非法：{}（允许 1..6）", argv[i + 1])),
+                }
+            } else {
+                util::log("[main] --tasks 后面缺少数值");
+            }
         } else if after_launch && !a.starts_with("--") {
             extra.push(a);
         } else {
-            // 关键：未知参数绝不能透传给目标程序，否则 it 会把它当文件名/命令解析
+            // 关键：未知参数绝不能透传给目标程序，否则它会把它当文件名/命令解析
             util::log(&format!("[main] 忽略未知参数 {a}"));
         }
         i += 1;
     }
-    util::log(&format!("[main] 目标程序 = {exe} {extra:?} selftest={selftest}"));
+    util::log(&format!(
+        "[main] 目标程序 = {exe} {extra:?} tasks={task_count} selftest={selftest}"
+    ));
 
     unsafe {
         let ok = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -82,7 +137,7 @@ fn main() {
     // ---- 1) 先建 PiP 窗口（抓帧线程要往里 PostMessage） ----
     let hinst: HINSTANCE = std::ptr::null_mut();
     let class_w = wide(CLASS_NAME);
-    let brush = unsafe { CreateSolidBrush(rgb(0, 0, 0)) };
+    let brush = unsafe { CreateSolidBrush(rgb(20, 20, 22)) };
     let wc = WNDCLASSW {
         style: 0,
         lpfnWndProc: Some(wndproc),
@@ -101,7 +156,7 @@ fn main() {
         return;
     }
 
-    let title = wide("AgentDesk 原型 · 独立桌面（F8 聚焦 / F9 存帧 / Alt+F4 退出）");
+    let title = wide("AgentDesk · 独立桌面（F1-F6 切任务 / Ctrl+N 新任务 / F9 存帧）");
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -124,139 +179,19 @@ fn main() {
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
 
-    // ---- 2) 建 Agent 桌面 + 在其中起目标程序 ----
-    // 桌面名带 pid：CreateDesktopW 遇到同名桌面会直接返回旧句柄，
-    // 用固定名会导致上一轮没清干净时把旧窗口一起"继承"过来。
-    let desk_name = format!("AgentDesk-{}", std::process::id());
-    let hdesk = match desktop::create(&desk_name) {
-        Ok(h) => h,
-        Err(_) => {
-            util::log("[main] 建桌面失败，退出");
-            return;
-        }
-    };
-    let pi = match desktop::launch(&desk_name, &exe, &extra) {
-        Ok(p) => p,
-        Err(_) => {
-            util::log("[main] 目标程序启动失败，先显示空桌面（可用 --launch 指定）");
-            PROCESS_INFORMATION::default()
-        }
-    };
-    let mut job = desktop::Job {
-        desk: hdesk,
-        desk_name: desk_name.clone(),
-        pi,
-        launched: exe.clone(),
-    };
+    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone() });
 
-    // ---- 3) 注入线程（桌面绑定）+ 抓帧线程 ----
-    let tx = input::start(hdesk);
-    *TX.lock().unwrap() = Some(tx.clone());
-
-    // 目标窗口起得慢，1.5s 后再抢一次焦点（抢不到也不致命，点一下也能激活）
-    {
-        let tx2 = tx.clone();
-        let desk = hdesk as usize;
-        std::thread::spawn(move || {
-            unsafe { Sleep(1500) };
-            desktop::dump_windows(desk as HDESK, "1.5s");
-            match desktop::top_window(desk as HDESK) {
-                Some((h, _)) => {
-                    util::log(&format!(
-                        "[main] 找到目标窗口 {:p} 标题=\"{}\" 类=\"{}\"",
-                        h,
-                        desktop::window_title(h),
-                        desktop::window_class(h)
-                    ));
-                    let _ = tx2.send(Action::Focus(h as usize));
-                }
-                None => util::log("[main] 1.5s 后仍未发现可见窗口"),
-            }
-        });
+    // ---- 2) 起 N 个任务：每个任务一块隐藏桌面 + 目标进程 + 注入线程 + 抓帧线程 ----
+    for k in 0..task_count {
+        if spawn_task(k).is_none() {
+            util::log(&format!("[main] 任务 {k} 创建失败"));
+        }
     }
+    switch_task(0);
 
-    capture::start(hdesk, hwnd);
-
-    // ---- 3.5) 自检：走**生产路径**（Target + Focus + Key）打一串字符，再落帧 ----
+    // ---- 3) 自检：每个任务里打一串字，再互相核对"文本不串台" ----
     if selftest {
-        let tx3 = tx.clone();
-        let desk = hdesk as usize;
-        std::thread::spawn(move || {
-            unsafe { Sleep(2500) };
-            let Some((h, _)) = desktop::top_window(desk as HDESK) else {
-                util::log("[selftest] 没找到可用窗口，放弃");
-                return;
-            };
-            util::log(&format!(
-                "[selftest] 目标 0x{:x} title='{}'",
-                h as usize,
-                desktop::window_title(h)
-            ));
-            for (kh, kc, _) in desktop::children(h).iter().take(6) {
-                util::log(&format!("[selftest]   子控件 0x{kh:x} cls='{kc}'"));
-            }
-            let _ = tx3.send(Action::Target(h as usize));
-            let _ = tx3.send(Action::Focus(h as usize));
-            unsafe { Sleep(500) };
-            for ch in "hello agentdesk".chars() {
-                let vk = ch.to_ascii_uppercase() as u16;
-                let _ = tx3.send(Action::Key { vk, scan: 0, ext: false, up: false });
-                let _ = tx3.send(Action::Key { vk, scan: 0, ext: false, up: true });
-                unsafe { Sleep(50) };
-            }
-            unsafe { Sleep(1500) };
-            let edit = desktop::children(h)
-                .iter()
-                .find(|(_, c, _)| c.contains("Edit") || c.contains("RICHEDIT"))
-                .map(|(eh, _, _)| *eh);
-            if let Some(eh) = edit {
-                let n = unsafe { SendMessageW(eh as HWND, WM_GETTEXTLENGTH, 0, 0) };
-                util::log(&format!(
-                    "[selftest] 文本控件 0x{:x} 当前长度={n} （投了 15 个字符）",
-                    eh
-                ));
-            }
-
-            // ---- 鼠标自检：点进 Edit 中部，再打一个字符，看它插在"中间"而不是末尾 ----
-            // 状态栏的列号读不到（状态栏文本要走 SB_GETTEXT，WM_GETTEXT 只返回窗口标题），
-            // 所以改用行为验证：光标被点击挪走后，新字符会插在文本中间。
-            if let Some(eh) = edit {
-                let before = get_text(eh).unwrap_or_default();
-                util::log(&format!("[mousetest] 点击前文本='{before}'"));
-
-                // Edit 客户端坐标 → 桌面屏幕坐标（注入线程按屏幕坐标做 WindowFromPoint）
-                let mut pt = POINT { x: 60, y: 30 };
-                let c2s = unsafe { ClientToScreen(eh as HWND, &mut pt) };
-                util::log(&format!(
-                    "[mousetest] 点击屏幕坐标 ({}, {}) ClientToScreen={c2s}",
-                    pt.x, pt.y
-                ));
-                let _ = tx3.send(Action::Move(pt.x, pt.y));
-                unsafe { Sleep(150) };
-                let _ = tx3.send(Action::Button { right: false, down: true });
-                unsafe { Sleep(80) };
-                let _ = tx3.send(Action::Button { right: false, down: false });
-                unsafe { Sleep(400) };
-
-                // 点完再打一个标记字符
-                let _ = tx3.send(Action::Key { vk: 'Z' as u16, scan: 0, ext: false, up: false });
-                unsafe { Sleep(600) };
-
-                let after = get_text(eh).unwrap_or_default();
-                util::log(&format!("[mousetest] 点击后文本='{after}'"));
-                // vk_to_char 不处理 Shift，VK_Z 投下去是小写 'z'
-                let mid = after.contains('z') && !after.ends_with('z') && after.len() == before.len() + 1;
-                if mid {
-                    util::log("[mousetest] 通过：点击把光标挪到了文本中间，'Z' 插在中段");
-                } else {
-                    util::log(&format!(
-                        "[mousetest] 未通过：'Z' 没有插在中间（文本='{after}'），点击可能没落到 Edit 上"
-                    ));
-                }
-            }
-            frame::dump_bmp("selftest");
-            util::log("[selftest] 落帧完成");
-        });
+        std::thread::spawn(selftest_thread);
     }
 
     // ---- 4) 显示 + 消息循环 ----
@@ -282,9 +217,197 @@ fn main() {
         }
     }
 
-    *TX.lock().unwrap() = None; // 关门 → 注入线程退出
-    desktop::shutdown(&mut job);
+    // ---- 5) 收尾：关掉每个任务的目标进程与桌面 ----
+    if let Some(mut app) = APP.lock().unwrap().take() {
+        for t in app.tasks.iter_mut() {
+            let mut job = desktop::Job {
+                desk: t.desk,
+                desk_name: t.desk_name.clone(),
+                pi: PROCESS_INFORMATION { hProcess: t.pi.hProcess, hThread: t.pi.hThread, dwProcessId: t.pi.dwProcessId, dwThreadId: t.pi.dwThreadId },
+                launched: t.launched.clone(),
+            };
+            desktop::shutdown(&mut job);
+        }
+    }
     util::log("[main] 退出");
+}
+
+/// 起一个任务：建桌面 → 起目标程序 → 注入线程 → 抓帧线程（非活动时停抓）。
+fn spawn_task(id: usize) -> Option<()> {
+    let hwnd = PIP.load(Ordering::SeqCst) as HWND;
+    let (exe, extra) = with_app(|a| (a.exe.clone(), a.extra.clone()))?;
+    // 桌面名带 pid + 序号：CreateDesktopW 遇到同名桌面会返回旧句柄，
+    // 固定名会把上一轮没清干净的窗口一起"继承"过来。
+    let desk_name = format!("AgentDesk-{}-{id}", std::process::id());
+    let desk = match desktop::create(&desk_name) {
+        Ok(h) => h,
+        Err(e) => {
+            util::log(&format!("[task{id}] 建桌面失败 err={e}"));
+            return None;
+        }
+    };
+    let pi = match desktop::launch(&desk_name, &exe, &extra) {
+        Ok(p) => p,
+        Err(e) => {
+            util::log(&format!("[task{id}] 目标程序启动失败 err={e}（桌面留着，可 --launch 指定）"));
+            PROCESS_INFORMATION::default()
+        }
+    };
+    let tx = input::start(desk);
+    let shared = frame::new_shared();
+    // 先默认 inactive，switch_task 时再打开
+    let active = Arc::new(AtomicBool::new(false));
+    capture::start(desk, hwnd, id, shared.clone(), active.clone());
+    util::log(&format!("[task{id}] 就绪 桌面={desk_name} pid={}", pi.dwProcessId));
+
+    with_app(|a| {
+        a.tasks.push(Task {
+            id,
+            label: format!("任务 {}", id + 1),
+            desk_name,
+            desk,
+            launched: exe,
+            pi,
+            tx,
+            shared,
+            active,
+        });
+    });
+    Some(())
+}
+
+/// 切换正在查看/操作的任务：只让这一个任务抓帧。
+fn switch_task(idx: usize) {
+    let hwnd = PIP.load(Ordering::SeqCst) as HWND;
+    let changed = with_app(|a| {
+        if a.tasks.is_empty() {
+            return false;
+        }
+        let idx = idx.min(a.tasks.len() - 1);
+        a.active = idx;
+        for (i, t) in a.tasks.iter().enumerate() {
+            t.active.store(i == idx, Ordering::Relaxed);
+        }
+        let shared = a.tasks[idx].shared.clone();
+        let label = a.tasks[idx].label.clone();
+        let desk = a.tasks[idx].desk_name.clone();
+        frame::set_active(shared);
+        LAST_TARGET.store(0, Ordering::Relaxed);
+        util::log(&format!("[main] 切到 {label}（{desk}），其余任务暂停抓帧"));
+        true
+    })
+    .unwrap_or(false);
+    if changed {
+        capture::poke();
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+    }
+}
+
+fn new_task() {
+    let id = with_app(|a| a.tasks.len()).unwrap_or(0);
+    if id >= 6 {
+        util::log("[main] 最多 6 个任务，忽略新建");
+        return;
+    }
+    if spawn_task(id).is_some() {
+        switch_task(id);
+    }
+}
+
+/// 多任务自检：逐个任务打字，最后回读每个任务自己的文本，确认互不串台。
+fn selftest_thread() {
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let snap: Vec<(usize, usize, Sender<Action>)> =
+        with_app(|a| {
+            a.tasks
+                .iter()
+                .map(|t| (t.id, t.desk as usize, t.tx.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    sleep(Duration::from_millis(2500));
+    for (id, desk, tx) in snap.iter() {
+        switch_task(*id);
+        sleep(Duration::from_millis(1800));
+        let Some((h, _)) = desktop::top_window(*desk as HDESK) else {
+            util::log(&format!("[selftest] 任务{id} 没找到窗口，跳过"));
+            continue;
+        };
+        util::log(&format!(
+            "[selftest] 任务{id} 目标 0x{:x} title='{}'",
+            h as usize,
+            desktop::window_title(h)
+        ));
+        let _ = tx.send(Action::Target(h as usize));
+        let _ = tx.send(Action::Focus(h as usize));
+        sleep(Duration::from_millis(400));
+        let text = format!("task{id} ok");
+        for ch in text.chars() {
+            let vk = ch.to_ascii_uppercase() as u16;
+            let _ = tx.send(Action::Key { vk, scan: 0, ext: false, up: false });
+            let _ = tx.send(Action::Key { vk, scan: 0, ext: false, up: true });
+            sleep(Duration::from_millis(50));
+        }
+        sleep(Duration::from_millis(900));
+
+        // 鼠标自检：点进文本中段，再打一个字母，验证它插在中间（光标被点击挪走了）
+        if let Some(eh) = desktop::children(h)
+            .iter()
+            .find(|(_, c, _)| c.contains("Edit") || c.contains("RICHEDIT"))
+            .map(|(eh, _, _)| *eh)
+        {
+            let before = get_text(eh).unwrap_or_default();
+            let mut pt = POINT { x: 40, y: 30 };
+            let c2s = unsafe { ClientToScreen(eh as HWND, &mut pt) };
+            // 点两次：隐藏桌面上的窗口可能还没"激活"，第一次点击会被拿来激活窗口
+            // （WM_MOUSEACTIVATE），第二次才真正落成光标定位。
+            for _ in 0..2 {
+                let _ = tx.send(Action::Move(pt.x, pt.y));
+                sleep(Duration::from_millis(120));
+                let _ = tx.send(Action::Button { right: false, down: true });
+                sleep(Duration::from_millis(80));
+                let _ = tx.send(Action::Button { right: false, down: false });
+                sleep(Duration::from_millis(350));
+            }
+            let _ = tx.send(Action::Key { vk: 'Z' as u16, scan: 0, ext: false, up: false });
+            sleep(Duration::from_millis(600));
+            let after = get_text(eh).unwrap_or_default();
+            let mid = after.contains('z') && !after.ends_with('z') && after.len() == before.len() + 1;
+            util::log(&format!(
+                "[selftest] 任务{id} 鼠标点击{c2s}：'{before}' → '{after}'  {}",
+                if mid { "通过（插在中段）" } else { "未通过" }
+            ));
+        }
+    }
+
+    // 串台校验：每个任务的文本里只能有自己的那串
+    for (id, desk, _) in snap.iter() {
+        let Some((h, _)) = desktop::top_window(*desk as HDESK) else { continue };
+        let Some(eh) = desktop::children(h)
+            .iter()
+            .find(|(_, c, _)| c.contains("Edit") || c.contains("RICHEDIT"))
+            .map(|(eh, _, _)| *eh)
+        else {
+            continue;
+        };
+        let t = get_text(eh).unwrap_or_default();
+        let expected = format!("task{id}");
+        // 鼠标自检会插进一个 'z'，去掉它再比对开头
+        let base = t.replacen('z', "", 1);
+        let others: Vec<usize> = snap.iter().map(|(o, _, _)| *o).filter(|o| *o != *id).collect();
+        let cross = others.iter().any(|o| t.contains(&format!("task{o}")));
+        util::log(&format!(
+            "[selftest] 任务{id} 文本='{t}' 期望以'{expected}'开头={} 串台={cross}",
+            base.starts_with(&expected)
+        ));
+    }
+
+    switch_task(0);
+    frame::dump_bmp("selftest");
+    util::log("[selftest] 结束");
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -294,8 +417,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             0
         }
         frame::WM_FRAME => {
-            // 目标窗口可能换（切前后台/新弹窗），变了就把注入目标同步过去
-            let h = SHARED.lock().map(|s| s.hwnd).unwrap_or(0);
+            // 只处理活动任务的帧；目标窗口变了就把注入目标同步过去
+            let id = w;
+            let active_id = with_app(|a| a.tasks.get(a.active).map(|t| t.id)).flatten();
+            if Some(id) != active_id {
+                return 0;
+            }
+            let h = frame::active()
+                .and_then(|s| s.lock().ok().map(|g| g.hwnd))
+                .unwrap_or(0);
             if h != 0 && h as isize != LAST_TARGET.swap(h as isize, Ordering::Relaxed) {
                 send(Action::Target(h));
             }
@@ -307,25 +437,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             SetCursor(std::ptr::null_mut());
             1
         }
-        WM_MOUSEMOVE => {
+        WM_LBUTTONDOWN => {
             let (x, y) = get_xy(l);
+            if y < TAB_H {
+                // 点标签栏：切任务 / 新建任务
+                let n = with_app(|a| a.tasks.len()).unwrap_or(0) as i32;
+                let idx = x / TAB_W;
+                if x >= n * TAB_W && x < n * TAB_W + PLUS_W {
+                    new_task();
+                } else if idx < n {
+                    switch_task(idx as usize);
+                }
+                return 0;
+            }
+            SetCapture(hwnd);
             if let Some((dx, dy)) = map_pointer(hwnd, x, y) {
                 send(Action::Move(dx, dy));
+                send(Action::Button { right: false, down: true });
             }
             0
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+        WM_RBUTTONDOWN => {
             SetCapture(hwnd);
             let (x, y) = get_xy(l);
             if let Some((dx, dy)) = map_pointer(hwnd, x, y) {
                 send(Action::Move(dx, dy));
-                send(Action::Button { right: msg == WM_RBUTTONDOWN, down: true });
+                send(Action::Button { right: true, down: true });
             }
             0
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             ReleaseCapture();
             send(Action::Button { right: msg == WM_RBUTTONUP, down: false });
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = get_xy(l);
+            if y < TAB_H {
+                return 0;
+            }
+            if let Some((dx, dy)) = map_pointer(hwnd, x, y) {
+                send(Action::Move(dx, dy));
+            }
             0
         }
         WM_MOUSEWHEEL => {
@@ -344,8 +497,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     return 0;
                 }
                 if vk == VK_F8 {
-                    let target = SHARED.lock().map(|s| s.hwnd).unwrap_or(0);
+                    let target = frame::active()
+                        .and_then(|s| s.lock().ok().map(|g| g.hwnd))
+                        .unwrap_or(0);
                     send(Action::Focus(target));
+                    return 0;
+                }
+                if vk == VK_F1 && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
+                    new_task();
+                    return 0;
+                }
+                if (VK_F1..=VK_F6).contains(&vk) {
+                    switch_task((vk - VK_F1) as usize);
                     return 0;
                 }
             }
@@ -358,9 +521,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             // 中文/输入法字符不走键码，直接投给目标窗口（ASCII 仍走键码，避免重复）
             let ch = w as u32;
             if ch >= 0x80 {
-                let target = SHARED.lock().map(|s| s.hwnd).unwrap_or(0);
+                let target = frame::active()
+                    .and_then(|s| s.lock().ok().map(|g| g.hwnd))
+                    .unwrap_or(0);
                 if target != 0 {
-                    PostMessageW(target as HWND, WM_CHAR, w, l);
+                    unsafe { PostMessageW(target as HWND, WM_CHAR, w, l) };
                 }
             }
             0
@@ -377,19 +542,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     }
 }
 
-/// 客户端坐标 → Agent 桌面坐标（扣掉 letterbox 黑边、按缩放反算），并记录虚拟光标位置。
+/// 客户端坐标 → Agent 桌面坐标（扣掉标签栏与 letterbox 黑边、按缩放反算），并记录虚拟光标位置。
 fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
-    let mut s = SHARED.lock().ok()?;
+    let sp = frame::active()?;
+    let mut s = sp.lock().ok()?;
     if s.w == 0 || s.h == 0 || s.data.is_empty() {
         return None;
     }
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
     let cw = rc.width() as f64;
-    let ch = rc.height() as f64;
+    let ch = (rc.height() - TAB_H).max(1) as f64;
     if cw <= 0.0 || ch <= 0.0 {
         return None;
     }
+    let cy = cy - TAB_H;
     let scale = (cw / s.w as f64).min(ch / s.h as f64);
     if scale <= 0.0 {
         return None;
@@ -443,61 +610,96 @@ fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.width(), rc.height());
 
-        if let Ok(s) = SHARED.lock() {
-            if s.w > 0 && s.h > 0 && !s.data.is_empty() {
-                let scale = (cw as f64 / s.w as f64).min(ch as f64 / s.h as f64);
-                let dw = (s.w as f64 * scale) as i32;
-                let dh = (s.h as f64 * scale) as i32;
-                let ox = (cw - dw) / 2;
-                let oy = (ch - dh) / 2;
+        // ---- 顶部标签栏 ----
+        let tabs: Vec<(String, bool)> = with_app(|a| {
+            a.tasks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.label.clone(), i == a.active))
+                .collect()
+        })
+        .unwrap_or_default();
 
-                let mut bmi = BITMAPINFO::default();
-                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = s.w as i32;
-                bmi.bmiHeader.biHeight = -(s.h as i32);
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
+        SetBkMode(hdc, TRANSPARENT as i32);
+        for (i, (label, on)) in tabs.iter().enumerate() {
+            let x = i as i32 * TAB_W;
+            let mut tr = RECT { left: x + 2, top: 3, right: x + TAB_W - 2, bottom: TAB_H - 3 };
+            let b = CreateSolidBrush(if *on { rgb(58, 96, 160) } else { rgb(46, 46, 50) });
+            FillRect(hdc, &tr, b);
+            DeleteObject(b as HANDLE);
+            SetTextColor(hdc, rgb(238, 238, 238));
+            let wl = wide(label);
+            DrawTextW(hdc, wl.as_ptr(), -1, &mut tr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        }
+        // “＋”新建
+        let px = tabs.len() as i32 * TAB_W;
+        let mut pr = RECT { left: px + 2, top: 3, right: px + PLUS_W - 2, bottom: TAB_H - 3 };
+        let b2 = CreateSolidBrush(rgb(40, 40, 44));
+        FillRect(hdc, &pr, b2);
+        DeleteObject(b2 as HANDLE);
+        SetTextColor(hdc, rgb(180, 180, 180));
+        let plus = wide("+");
+        DrawTextW(hdc, plus.as_ptr(), -1, &mut pr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
 
-                SetStretchBltMode(hdc, HALFTONE);
-                StretchDIBits(
-                    hdc,
-                    ox,
-                    oy,
-                    dw,
-                    dh,
-                    0,
-                    0,
-                    s.w as i32,
-                    s.h as i32,
-                    s.data.as_ptr() as *const c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+        // ---- 画面 ----
+        if let Some(sp) = frame::active() {
+            if let Ok(s) = sp.lock() {
+                if s.w > 0 && s.h > 0 && !s.data.is_empty() {
+                    let area_h = (ch - TAB_H).max(1);
+                    let scale = (cw as f64 / s.w as f64).min(area_h as f64 / s.h as f64);
+                    let dw = (s.w as f64 * scale) as i32;
+                    let dh = (s.h as f64 * scale) as i32;
+                    let ox = (cw - dw) / 2;
+                    let oy = TAB_H + (area_h - dh) / 2;
 
-                if s.cursor.x >= 0 {
-                    let (cb, d) = cursor_bitmap();
-                    let px = ox as f64 + (s.cursor.x - s.rect.left) as f64 * scale;
-                    let py = oy as f64 + (s.cursor.y - s.rect.top) as f64 * scale;
-                    let mut cbi = bmi;
-                    cbi.bmiHeader.biWidth = *d;
-                    cbi.bmiHeader.biHeight = -*d;
+                    let mut bmi = BITMAPINFO::default();
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = s.w as i32;
+                    bmi.bmiHeader.biHeight = -(s.h as i32);
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+
+                    SetStretchBltMode(hdc, HALFTONE);
                     StretchDIBits(
                         hdc,
-                        px as i32 - d / 2,
-                        py as i32 - d / 2,
-                        *d,
-                        *d,
+                        ox,
+                        oy,
+                        dw,
+                        dh,
                         0,
                         0,
-                        *d,
-                        *d,
-                        cb.as_ptr() as *const c_void,
-                        &cbi,
+                        s.w as i32,
+                        s.h as i32,
+                        s.data.as_ptr() as *const c_void,
+                        &bmi,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+
+                    if s.cursor.x >= 0 {
+                        let (cb, d) = cursor_bitmap();
+                        let px = ox as f64 + (s.cursor.x - s.rect.left) as f64 * scale;
+                        let py = oy as f64 + (s.cursor.y - s.rect.top) as f64 * scale;
+                        let mut cbi = bmi;
+                        cbi.bmiHeader.biWidth = *d;
+                        cbi.bmiHeader.biHeight = -*d;
+                        StretchDIBits(
+                            hdc,
+                            px as i32 - d / 2,
+                            py as i32 - d / 2,
+                            *d,
+                            *d,
+                            0,
+                            0,
+                            *d,
+                            *d,
+                            cb.as_ptr() as *const c_void,
+                            &cbi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
                 }
             }
         }
