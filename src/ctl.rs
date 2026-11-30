@@ -123,6 +123,17 @@ fn dispatch(cmd: &str) -> (String, bool) {
             }
             click(v[0], v[1])
         }
+        "move" => {
+            let v: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() != 2 {
+                return ("err move 需要两个坐标，例如 move 400 300".into(), false);
+            }
+            send(Action::Move(v[0], v[1]));
+            (format!("ok move ({},{})", v[0], v[1]), false)
+        }
         "type" => {
             let text = unquote(rest);
             if text.is_empty() {
@@ -159,7 +170,7 @@ fn dispatch(cmd: &str) -> (String, bool) {
     }
 }
 
-const HELP: &str = "命令：tabs | use N | click X Y | type 文本 | key 名字 | read | state | quit";
+const HELP: &str = "命令：tabs | use N | click X Y | move X Y | type 文本 | key 名字 | read | state | quit";
 
 /// `--ctltest` 自检，分两段：
 ///   A. 进程内直调 dispatch：验证命令语义（use/type/read/click/key），这是真功能；

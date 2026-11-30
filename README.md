@@ -22,6 +22,8 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --tasks 3 --envtest      # 自检：每任务环境变量独立、系统目录共享
 .\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
 .\target\release\agentdesk.exe --tasks 2 --thumb --ctltest          # 自检：控制接口全链路（tabs/use/type/read/click/key）
+.\target\release\agentdesk.exe --tasks 2 --cursortest               # 自检：光标跟随延迟（含覆盖层窗口是否真挪）
+.\target\release\agentdesk.exe --pw                                # 强制回到 PrintWindow 后端（默认已是 DWM 缩略图）
 ```
 
 界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F7` 在**同一任务内轮换窗口**
@@ -29,7 +31,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 日志与落帧在 `%TEMP%\agentdesk\`：`agentdesk.log`、`frame_selftest.bmp`、`frame_auto20.bmp`…
 
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
-`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）。
+`AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）。
 
 ## 2. 架构
 
@@ -143,6 +145,35 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 
 句柄与内存都不随时间涨，CPU 稳定在单核 1% 以内。
 
+## 5.6 光标"一秒一帧"的根因与修法（本轮）
+
+现象：缩略图模式下画面是 DWM 实时合成的，但 PiP 里那个光标要"一顿一顿"地跳，体感约一秒一帧。
+
+根因有三层，叠在一起：
+
+1. 光标只在**抓帧循环**里被写一次，缩略图模式那圈循环固定 `Sleep(400)`；
+2. 那 400ms 里写的还不是真光标位置 —— 老代码只会"落点在窗口外就归窗口中心"，所以看起来像钉在中间；
+3. 覆盖层小窗只在抓帧 tick 时被 `SetWindowPos`，鼠标事件本身不通知它。
+
+修法（三处，互相独立）：
+
+- **位置维护改由事件驱动**：`input.rs` 的 `Move` 分支执行 `SetCursorPos`（每桌面一份光标，隐藏桌面可用，
+  不像 `SendInput` 恒 err=5）后立刻写共享态并 `PostMessage(WM_OVERLAY)`；`map_pointer` 手动拖 PiP 时同样即时刷新。
+- **抓帧循环不再碰光标**：只保留"光标还未知（-1,-1）时给个初值"，不再拿窗口中心覆盖。
+- **另起一条 16ms 的跟踪线程**兜住"程序自己挪光标"的情况（`AGENTDESK_CURSOR_MS` 可调），
+  只有位置变化才通知 UI 线程；本机 Wine 上它 `GetCursorPos` 恒 `err=5`，所以连续 5 次失败就显式退出并留日志，
+  不空转占 CPU。
+
+量化（`--cursortest`，24 次移动，2 个任务）：
+
+```
+[cursortest] 24 次移动：共享态到位 24 次（平均延迟 2 ms，最大 2 ms），覆盖层窗口实挪 24 次 → 结论=通过
+[cursor#0] 连续 5 次 GetCursorPos 失败(err=5)，退出跟踪：光标位置改由输入/鼠标事件维护
+```
+
+另外本轮把 **DWM 缩略图改成默认后端**（`--pw` 才回 PrintWindow）。之前默认跑的是 PrintWindow 那条，
+CPU ~12.7% 且画面本身就不流畅——这是"整体卡"的另一半原因。
+
 ## 6. 共享底座：已落地的"用户态近似"
 
 真实 CoW 镜像层要内核 minifilter + 签名驱动，原型里先用**环境层隔离**做近似，效果已够验证设计：
@@ -215,8 +246,10 @@ Administrators 为 **deny-only**）：
 
 - 只验证了**经典 Win32 控件**（notepad 的 `Edit`）。RichEdit / UWP / WinUI、Chromium 系（Electron）
   对消息注入的接受度不同，需要逐个实测。
-  已实测一例：`--launch calc.exe`（UWP 计算器）能抓帧、能定位焦点控件（`CalcFrame` → `Static` XAML 岛），
-  `type 5+3` + `key enter` 全部"投递成功"但界面毫无反应 —— **XAML 岛不认 `WM_CHAR`**，这类只能走 UIA 或设备级注入。
+  已实测两例：`--launch calc.exe`（UWP 计算器）能抓帧、能定位焦点控件（`CalcFrame` → `Static` XAML 岛），
+  `type 5+3` + `key enter` 全部"投递成功"但界面毫无反应 —— **XAML 岛不认 `WM_CHAR`**，这类只能走 UIA 或设备级注入；
+  `--launch powershell.exe`（控制台）连窗口都抓不到（`hwnd=0x0 title=""`，conhost 的窗口不进 `EnumDesktopWindows`
+  的可见窗口集合），输入自然全部 `err=0` —— 控制台目标要单独走"往 conhost 进程贴命令"的路子，不是消息注入能解决。
 - 游戏、带反作弊、只认 RawInput 的程序：必须上虚拟 HID / 驱动。
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
@@ -240,6 +273,7 @@ Administrators 为 **deny-only**）：
 | `tabs` | 列出所有任务：`task <i> active=<0/1> hwnd=0x.. cursor=(x,y) title=".."` |
 | `use N` | 切到任务 N（等价于点标签栏） |
 | `click X Y` | 在 PiP 客户区坐标点一下：自动扣标签栏高度、按当前后端几何反算到目标窗口，再 120ms 间隔点两次 |
+| `move X Y` | 只移动光标：`SetCursorPos` 到目标桌面的坐标（每桌面一份光标），并立刻刷新覆盖层 |
 | `type 文本` | 逐字符 `WM_CHAR`（**中文/符号都能打**，不走 vk 映射），字符间隔 8ms |
 | `key enter\|tab\|back\|esc\|up\|down\|left\|right\|space\|del` | 按键 |
 | `read` | 读回文本：先找 `Edit`/`RICHEDIT` 子控件，读不到才退回顶层窗口（顶层只能读到标题，会标注来源） |

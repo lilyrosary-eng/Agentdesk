@@ -174,12 +174,9 @@ fn capture_loop(
                     s.w = rc.width().max(1) as u32;
                     s.h = rc.height().max(1) as u32;
                     s.data.clear();
-                    // 光标还不知道在哪儿（初始值 (-1,-1) 或落在窗口外）就放窗口中心，别让它一直躲着
-                    let outside = s.cursor.x < rc.left
-                        || s.cursor.y < rc.top
-                        || s.cursor.x >= rc.right
-                        || s.cursor.y >= rc.bottom;
-                    if outside {
+                    // 只在"光标还不知道在哪儿"时给个初值；之后一律交给 cursor_track 线程，
+                    // 否则每 250ms 就把真光标位置覆盖成窗口中心，看起来就是"光标一秒动一次"。
+                    if s.cursor.x < 0 || s.cursor.y < 0 {
                         s.cursor = POINT {
                             x: rc.left + rc.width() / 2,
                             y: rc.top + rc.height() / 2,
@@ -187,7 +184,7 @@ fn capture_loop(
                     }
                 }
                 crate::sync_overlay(pip);
-                Sleep(400);
+                Sleep(250);
                 continue;
             }
 
@@ -329,6 +326,78 @@ fn capture_loop(
             Sleep(if hot { frame_ms } else { idle_ms });
         }
     }
+}
+
+/// 每个任务一条**光标跟踪线程**：这是"光标看着一秒一帧"的正面修复。
+///
+/// 原来光标只能跟着抓帧循环走（缩略图模式 400ms 一次，而且那 400ms 只写了个"窗口中心"），
+/// 而画面是 DWM 实时合成的 —— 于是画面流畅、光标一顿一顿。
+/// 这里拆成独立线程：默认 16ms 读一次该桌面的 `GetCursorPos`，**只有位置变了**才写共享态并
+/// 通知 UI 线程挪那个 16x16 覆盖层，鼠标不动时一次系统调用都不额外做。
+pub fn start_cursor_track(
+    desk: HDESK,
+    pip: HWND,
+    task_id: usize,
+    shared: Arc<Mutex<Shared>>,
+    active: Arc<AtomicBool>,
+) {
+    let d = DeskPtr(desk);
+    let pip_addr = pip as usize;
+    thread::spawn(move || {
+        let hd = d.get();
+        let ms: u32 = std::env::var("AGENTDESK_CURSOR_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        if unsafe { SetThreadDesktop(hd) } == 0 {
+            let e = unsafe { GetLastError() };
+            log(&format!("[cursor#{task_id}] 警告：SetThreadDesktop 失败 err={e}（光标跟踪可能不准）"));
+        }
+        log(&format!("[cursor#{task_id}] 光标跟踪启动，间隔 {ms}ms，仅位置变化时通知"));
+        let mut last: (i32, i32) = (-1, -1);
+        let mut moved: u64 = 0;
+        let mut fail: u32 = 0;
+        unsafe {
+        loop {
+            if !active.load(Ordering::Relaxed) {
+                Sleep(150);
+                continue;
+            }
+            let mut p = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut p) == 0 {
+                fail += 1;
+                let e = GetLastError();
+                if fail >= 5 {
+                    // 本机（Wine）隐藏桌面上 GetCursorPos 直接 ACCESS_DENIED(5)。
+                    // 不硬撑：位置改由「输入线程在 Move 之后写回」+「PiP 鼠标事件」两条路维护，
+                    // 这条线程退出，省掉一个空转的 16ms 循环。
+                    log(&format!(
+                        "[cursor#{task_id}] 连续 {fail} 次 GetCursorPos 失败(err={e})，退出跟踪：光标位置改由输入/鼠标事件维护"
+                    ));
+                    return;
+                }
+                if fail == 1 {
+                    log(&format!("[cursor#{task_id}] GetCursorPos 失败 err={e}（第 1 次，再试 4 次）"));
+                }
+                Sleep(200);
+                continue;
+            }
+            fail = 0;
+            if (p.x, p.y) != last {
+                last = (p.x, p.y);
+                moved += 1;
+                if let Ok(mut s) = shared.lock() {
+                    s.cursor = p;
+                }
+                crate::request_overlay(pip_addr as HWND);
+                if moved <= 5 || moved % 200 == 0 {
+                    log(&format!("[cursor#{task_id}] 第 {moved} 次变化 ({},{})", p.x, p.y));
+                }
+            }
+            Sleep(ms);
+        }
+        }
+    });
 }
 
 /// 保证当前窗口有一张 DWM 缩略图挂在 PiP 上（换窗口/换任务就重挂）。

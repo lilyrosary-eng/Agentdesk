@@ -391,6 +391,9 @@ extern "system" {
     pub fn GetGUIThreadInfo(idThread: u32, pgui: *mut GUITHREADINFO) -> BOOL;
     /// 只在"已 SetThreadDesktop 到目标桌面"的线程里才有意义：按屏幕坐标命中最内层窗口
     pub fn WindowFromPoint(Point: POINT) -> HWND;
+    /// 同理：光标位置是"每块桌面各自一份"，绑定桌面后读写到的就是那块桌面的光标
+    pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn SetCursorPos(X: i32, Y: i32) -> BOOL;
 
     pub fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> ATOM;
     pub fn CreateWindowExW(

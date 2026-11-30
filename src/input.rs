@@ -8,8 +8,10 @@
 //!   3. 生产级要覆盖 UAC 与游戏，得上虚拟 HID / 注入驱动（设备级），那是另一条工程量。
 
 use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::frame::Shared;
 use crate::util::log;
 use crate::win::*;
 
@@ -43,11 +45,17 @@ struct Inj {
     use_post: bool,
     post_logged: bool,
     key_logged: bool,
+    move_logged: bool,
+    /// 沿这块桌面的共享态：Move 之后要把光标位置写回，并通知 UI 线程挪覆盖层
+    shared: Arc<Mutex<Shared>>,
+    pip: HWND,
 }
 
-pub fn start(desk: HDESK) -> Sender<Action> {
+pub fn start(desk: HDESK, shared: Arc<Mutex<Shared>>, pip: HWND) -> Sender<Action> {
     let (tx, rx) = channel::<Action>();
     let d = DeskPtr(desk);
+    // 句柄裸指针不能跨线程捕获，转成地址带进去再还原
+    let pip_addr = pip as usize;
     thread::spawn(move || {
         let hd = d.get();
         let ok = unsafe { SetThreadDesktop(hd) };
@@ -63,7 +71,16 @@ pub fn start(desk: HDESK) -> Sender<Action> {
             ));
         }
 
-        let mut st = Inj { target: 0, last: (0, 0), use_post: false, post_logged: false, key_logged: false };
+        let mut st = Inj {
+            target: 0,
+            last: (0, 0),
+            use_post: false,
+            post_logged: false,
+            key_logged: false,
+            move_logged: false,
+            shared,
+            pip: pip_addr as HWND,
+        };
         while let Ok(a) = rx.recv() {
             if let Err(e) = apply(&mut st, a) {
                 log(&format!("[input] 注入失败 {a:?} err={e}"));
@@ -230,6 +247,22 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
             }
             Action::Move(x, y) => {
                 st.last = (x, y);
+                // 先把那块桌面的真光标挪过去：GetCursorPos 是每桌面一份，
+                // 这样 PiP 里显示的光标、"命中窗口"的点、后续点击位置三者才是一致的。
+                // （SendInput 在非输入桌面上恒 err=5，SetCursorPos 没有这个限制。）
+                if SetCursorPos(x, y) == 0 {
+                    let e = GetLastError();
+                    if !st.move_logged {
+                        st.move_logged = true;
+                        log(&format!("[input] SetCursorPos 失败 err={e}（光标位置可能不跟随）"));
+                    }
+                }
+                // 写回共享态并让 UI 线程立刻挪覆盖层：不等抓帧循环那 250ms，
+                // 否则手动拖 PiP 时"画面是实时的、光标却一格一格跳"。
+                if let Ok(mut s) = st.shared.lock() {
+                    s.cursor = POINT { x, y };
+                }
+                crate::request_overlay(st.pip);
                 let h = hit_window(x, y).unwrap_or(top);
                 if h.is_null() {
                     return Err(0);

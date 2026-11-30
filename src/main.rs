@@ -153,6 +153,8 @@ fn main() {
     let mut thumbtest = false;
     let mut hivetest = false;
     let mut ctl_test = false;
+    let mut pw_force = false;
+    let mut cursortest = false;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -166,6 +168,14 @@ fn main() {
                 continue;
             }
             util::log("[main] --launch 后面缺少程序路径，忽略");
+        } else if a == "--cursortest" {
+            // 自检：连着移动目标桌面的光标，测"跟踪线程多久把位置同步到共享态"
+            cursortest = true;
+        } else if a == "--pw" {
+            // 强制回到 PrintWindow 后端（默认已是 DWM 缩略图）
+            pw_force = true;
+            i += 1;
+            continue;
         } else if a == "--ctltest" {
             // 自检：程序自己连自己的控制接口，跑一遍 use/type/read/click，把结果写进日志
             ctl_test = true;
@@ -221,6 +231,15 @@ fn main() {
             util::log(&format!("[main] 忽略未知参数 {a}"));
         }
         i += 1;
+    }
+    // 抓帧后端：默认就用 DWM 缩略图（CPU≈0、画面实时）。PrintWindow 只在挂不上缩略图时兜底，
+    // 或者用 --pw 强制（排查"缩略图不出画"时用）。
+    if pw_force {
+        thumb::set_mode(false);
+        util::log("[main] 抓帧后端 = PrintWindow（--pw 强制）");
+    } else {
+        thumb::set_mode(true);
+        util::log("[main] 抓帧后端 = DWM 缩略图（默认；--pw 可切回 PrintWindow）");
     }
     util::log(&format!(
         "[main] 目标程序 = {exe} {extra:?} tasks={task_count} selftest={selftest}"
@@ -296,6 +315,9 @@ fn main() {
     }
     if thumbtest {
         std::thread::spawn(thumbtest_thread);
+    }
+    if cursortest {
+        std::thread::spawn(cursor_test_thread);
     }
     if hivetest {
         let n = task_count;
@@ -450,8 +472,9 @@ fn spawn_task(id: usize) -> Option<()> {
         _ => None,
     };
 
-    let tx = input::start(desk);
     let shared = frame::new_shared();
+    // 注入线程要能写回光标位置（Move 之后立刻让覆盖层跟上），所以先把共享态建出来
+    let tx = input::start(desk, shared.clone(), hwnd);
     // 先默认 inactive，switch_task 时再打开
     let active = Arc::new(AtomicBool::new(false));
     let target = Arc::new(AtomicUsize::new(0));
@@ -461,6 +484,8 @@ fn spawn_task(id: usize) -> Option<()> {
     } else {
         capture::start(desk, hwnd, id, shared.clone(), active.clone(), target.clone());
     }
+    // 光标跟踪与抓帧解耦：画面交 DWM，光标交这条 16ms 的轻线程（否则光标看着一秒动一次）
+    capture::start_cursor_track(desk, hwnd, id, shared.clone(), active.clone());
     util::log(&format!("[task{id}] 就绪 桌面={desk_name} pid={}", pi.dwProcessId));
 
     with_app(|a| {
@@ -646,6 +671,73 @@ fn hivetest_thread(count: usize) {
         registry::close(h);
     }
 }
+fn cursor_test_thread() {
+    use std::time::{Duration, Instant};
+    std::thread::sleep(Duration::from_millis(2500));
+    let Some(sp) = frame::active() else {
+        util::log("[cursortest] 没有活动任务，跳过");
+        return;
+    };
+    let (left, top, w, h) = {
+        let Ok(s) = sp.lock() else {
+            util::log("[cursortest] 取不到共享帧，跳过");
+            return;
+        };
+        (s.rect.left, s.rect.top, s.rect.width(), s.rect.height())
+    };
+    if w < 100 || h < 100 {
+        util::log(&format!("[cursortest] 目标窗口尺寸异常 {w}x{h}，跳过"));
+        return;
+    }
+    let steps = 24i32;
+    let (mut hit, mut lat_sum, mut lat_max) = (0u32, 0u128, 0u128);
+    // 光看共享态还不够——用户看到的是那个 16x16 覆盖层小窗，所以这里连窗口矩形一起采样
+    let mut ov_moves = 0u32;
+    let mut ov_last: (i32, i32) = (i32::MIN, i32::MIN);
+    for i in 0..steps {
+        let x = left + 50 + (w - 100) * i / (steps - 1);
+        let y = top + 80 + (h - 160) * i / (steps - 1);
+        send(Action::Move(x, y));
+        let t0 = Instant::now();
+        let mut got = false;
+        while t0.elapsed().as_millis() < 500 {
+            if let Ok(s) = sp.lock() {
+                if s.cursor.x == x && s.cursor.y == y {
+                    got = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if got {
+            hit += 1;
+            let ms = t0.elapsed().as_millis();
+            lat_sum += ms;
+            if ms > lat_max {
+                lat_max = ms;
+            }
+        }
+        // UI 线程处理 WM_OVERLAY 是异步的，给它一点时间，再看覆盖层小窗到底挪没挪
+        std::thread::sleep(Duration::from_millis(20));
+        let ov = OVERLAY.load(Ordering::SeqCst) as HWND;
+        if !ov.is_null() {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(ov, &mut r) } != 0 && (r.left, r.top) != ov_last {
+                ov_last = (r.left, r.top);
+                ov_moves += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // "延迟" = send(Move) → 共享态里光标变成目标坐标。正常应该是 0~10ms（注入线程就地写回），
+    // 以前要等抓帧循环（缩略图模式 400ms），这就是"光标一秒一帧"的量化证据。
+    util::log(&format!(
+        "[cursortest] {steps} 次移动：共享态到位 {hit} 次（平均延迟 {} ms，最大 {lat_max} ms），覆盖层窗口实挪 {ov_moves} 次 → 结论={}",
+        if hit > 0 { lat_sum / hit as u128 } else { 0 },
+        if hit >= steps as u32 * 9 / 10 && ov_moves >= steps as u32 - 3 { "通过" } else { "不通过" }
+    ));
+}
+
 fn thumbtest_thread() {
     use std::thread::sleep;
     use std::time::Duration;
@@ -1023,6 +1115,9 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
         let dx = s.rect.left + (fx * s.w as f64) as i32;
         let dy = s.rect.top + (fy * s.h as f64) as i32;
         s.cursor = POINT { x: dx, y: dy };
+        drop(s);
+        // 立刻刷新覆盖层：跟着鼠标事件走（125Hz），不再等抓帧循环的 250ms
+        request_overlay(hwnd);
         return Some((dx, dy));
     }
     let scale = (cw / s.w as f64).min(ch / s.h as f64);
@@ -1041,6 +1136,8 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let dx = s.rect.left + ix as i32;
     let dy = s.rect.top + iy as i32;
     s.cursor = POINT { x: dx, y: dy };
+    drop(s);
+    request_overlay(hwnd);
     Some((dx, dy))
 }
 
