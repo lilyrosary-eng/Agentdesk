@@ -75,6 +75,7 @@ pub const VK_F3: u32 = 0x72;
 pub const VK_F4: u32 = 0x73;
 pub const VK_F5: u32 = 0x74;
 pub const VK_F6: u32 = 0x75;
+pub const VK_F7: u32 = 0x76;
 pub const VK_F8: u32 = 0x77;
 pub const VK_F9: u32 = 0x78;
 pub const VK_ESCAPE: u32 = 0x1B;
@@ -397,6 +398,7 @@ extern "system" {
     pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn IsWindow(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;

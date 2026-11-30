@@ -18,7 +18,7 @@ mod util;
 mod win;
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -48,6 +48,10 @@ struct Task {
     tx: Sender<Action>,
     shared: Arc<Mutex<Shared>>,
     active: Arc<AtomicBool>,
+    /// 任务内"我要看哪个窗口"（0 = 跟最上层）
+    target: Arc<AtomicUsize>,
+    /// --extra-win 起的第二窗口（同一桌面），收尾要一起杀
+    extra_pi: Option<PROCESS_INFORMATION>,
 }
 unsafe impl Send for Task {}
 
@@ -58,6 +62,8 @@ struct App {
     extra: Vec<String>,
     /// --envtest：用 cmd 把子进程环境 dump 到文件，核对每任务 env 独立
     envtest: bool,
+    /// --extra-win：在每个任务的同一块桌面里再起一个程序（用来测"任务内窗口切换"）
+    extra_win: Option<String>,
 }
 
 static APP: Mutex<Option<App>> = Mutex::new(None);
@@ -92,6 +98,7 @@ fn main() {
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
     let mut envtest = false;
+    let mut extra_win: Option<String> = None;
     let mut task_count = 1usize;
     let mut after_launch = false;
     let mut i = 0;
@@ -107,6 +114,13 @@ fn main() {
             util::log("[main] --launch 后面缺少程序路径，忽略");
         } else if a == "--selftest" {
             selftest = true;
+        } else if a == "--extra-win" {
+            if i + 1 < argv.len() {
+                extra_win = Some(argv[i + 1].clone());
+                i += 2;
+                continue;
+            }
+            util::log("[main] --extra-win 后面缺少程序路径，忽略");
         } else if a == "--envtest" {
             // 只测环境块隔离：目标换成 cmd，把子进程环境 dump 到各任务目录
             envtest = true;
@@ -188,7 +202,7 @@ fn main() {
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
 
-    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest });
+    *APP.lock().unwrap() = Some(App { tasks: Vec::new(), active: 0, exe: exe.clone(), extra: extra.clone(), envtest, extra_win });
 
     // ---- 2) 起 N 个任务：每个任务一块隐藏桌面 + 目标进程 + 注入线程 + 抓帧线程 ----
     for k in 0..task_count {
@@ -239,6 +253,17 @@ fn main() {
                 launched: t.launched.clone(),
             };
             desktop::shutdown(&mut job);
+            if let Some(ep) = t.extra_pi.take() {
+                unsafe {
+                    if !ep.hProcess.is_null() {
+                        TerminateProcess(ep.hProcess, 0);
+                        CloseHandle(ep.hProcess);
+                    }
+                    if !ep.hThread.is_null() {
+                        CloseHandle(ep.hThread);
+                    }
+                }
+            }
         }
     }
     util::log("[main] 退出");
@@ -297,11 +322,27 @@ fn spawn_task(id: usize) -> Option<()> {
             PROCESS_INFORMATION::default()
         }
     };
+    // 同一块桌面里再起一个程序：只为验证"任务内窗口切换"（真实场景是用户自己开的多个窗口）
+    let extra_pi = match with_app(|a| a.extra_win.clone()).flatten() {
+        Some(x) if !envtest => match desktop::launch(&desk_name, &x, &[], &env_extra) {
+            Ok(p) => {
+                util::log(&format!("[task{id}] 额外窗口 pid={} exe={x}", p.dwProcessId));
+                Some(p)
+            }
+            Err(e) => {
+                util::log(&format!("[task{id}] 额外窗口启动失败 err={e} exe={x}"));
+                None
+            }
+        },
+        _ => None,
+    };
+
     let tx = input::start(desk);
     let shared = frame::new_shared();
     // 先默认 inactive，switch_task 时再打开
     let active = Arc::new(AtomicBool::new(false));
-    capture::start(desk, hwnd, id, shared.clone(), active.clone());
+    let target = Arc::new(AtomicUsize::new(0));
+    capture::start(desk, hwnd, id, shared.clone(), active.clone(), target.clone());
     util::log(&format!("[task{id}] 就绪 桌面={desk_name} pid={}", pi.dwProcessId));
 
     with_app(|a| {
@@ -315,6 +356,8 @@ fn spawn_task(id: usize) -> Option<()> {
             tx,
             shared,
             active,
+            target,
+            extra_pi,
         });
     });
     Some(())
@@ -433,6 +476,32 @@ fn selftest_thread() {    use std::thread::sleep;
             h as usize,
             desktop::window_title(h)
         ));
+
+        // 任务内窗口切换自检：列可视图窗口；若有两个（--extra-win 起的），切到第二个再确认抓帧跟着换
+        let ws = desktop::window_list(*desk as HDESK);
+        let titles: Vec<String> = ws.iter().map(|(_, t, _)| t.clone()).collect();
+        util::log(&format!("[selftest] 任务{id} 可视图窗口 {} 个 {titles:?}", ws.len()));
+        if ws.len() > 1 {
+            let (th, ttitle, _) = ws[1].clone();
+            with_app(|a| {
+                if let Some(t) = a.tasks.iter().find(|t| t.id == *id) {
+                    t.target.store(th, Ordering::Relaxed);
+                }
+            });
+            sleep(Duration::from_millis(1500));
+            let now = with_app(|a| {
+                a.tasks
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .and_then(|t| t.shared.lock().ok().map(|g| g.title.clone()))
+            })
+            .flatten()
+            .unwrap_or_default();
+            util::log(&format!(
+                "[selftest] 任务{id} 切到 0x{th:x} '{ttitle}' 后抓帧标题='{now}' 通过={}",
+                now == ttitle
+            ));
+        }
         let _ = tx.send(Action::Target(h as usize));
         let _ = tx.send(Action::Focus(h as usize));
         sleep(Duration::from_millis(400));
@@ -593,6 +662,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         .and_then(|s| s.lock().ok().map(|g| g.hwnd))
                         .unwrap_or(0);
                     send(Action::Focus(target));
+                    return 0;
+                }
+                if vk == VK_F7 {
+                    // 任务内窗口轮换：一个应用常常开好几个窗口，不能只认最上层
+                    let ctx = with_app(|a| a.tasks.get(a.active).map(|t| (t.id, t.desk, t.target.clone()))).flatten();
+                    match ctx {
+                        Some((id, desk, target)) => {
+                            let ws = desktop::window_list(desk);
+                            if ws.is_empty() {
+                                util::log(&format!("[task{id}] 按了 F7，但这块桌面上没有可选窗口"));
+                            } else {
+                                let cur = target.load(Ordering::Relaxed);
+                                let idx = match ws.iter().position(|(h, _, _)| *h == cur) {
+                                    Some(i) => (i + 1) % ws.len(),
+                                    None => 0,
+                                };
+                                let (h, title, _) = &ws[idx];
+                                target.store(*h, Ordering::Relaxed);
+                                util::log(&format!(
+                                    "[task{id}] 切换窗口 {}/{} hwnd=0x{h:x} 标题='{title}'",
+                                    idx + 1,
+                                    ws.len()
+                                ));
+                            }
+                        }
+                        None => util::log("[main] F7：还没有活动任务"),
+                    }
                     return 0;
                 }
                 if vk == VK_F1 && unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {

@@ -234,6 +234,29 @@ pub fn children(parent: HWND) -> Vec<(usize, String, String)> {
     v
 }
 
+/// 目标桌面上"可用作视图"的窗口列表（可见、非最小化、够大），按 Z 序。
+pub fn window_list(desk: HDESK) -> Vec<(usize, String, RECT)> {
+    let mut v: Vec<(usize, String, RECT)> = Vec::new();
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let v = &mut *(lparam as *mut Vec<(usize, String, RECT)>);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if style & WS_CHILD != 0 {
+            return 1;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc) == 0 || rc.width() < 200 || rc.height() < 150 {
+            return 1;
+        }
+        v.push((hwnd as usize, window_title(hwnd), rc));
+        1
+    }
+    unsafe { EnumDesktopWindows(desk, Some(cb), &mut v as *mut _ as LPARAM) };
+    v
+}
+
 pub fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };

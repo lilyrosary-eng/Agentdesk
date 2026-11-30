@@ -19,10 +19,12 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --tasks 3                # 起 3 块独立桌面
 .\target\release\agentdesk.exe --launch calc.exe        # 换目标程序
 .\target\release\agentdesk.exe --tasks 2 --selftest     # 自检：逐任务打字 + 点击，再核对不串台
+.\target\release\agentdesk.exe --tasks 3 --envtest      # 自检：每任务环境变量独立、系统目录共享
+.\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
 ```
 
-界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F8` 重新聚焦目标、
-`F9` 存一帧、`Alt+F4` 退出。
+界面：顶部标签栏点击切任务（或 `F1`–`F6`）、`+` 新建任务（或 `Ctrl+F1`）、`F7` 在**同一任务内轮换窗口**
+（一个应用常开好几个窗口，不能只认最上层）、`F8` 重新聚焦目标、`F9` 存一帧、`Alt+F4` 退出。
 日志与落帧在 `%TEMP%\agentdesk\`：`agentdesk.log`、`frame_selftest.bmp`、`frame_auto20.bmp`…
 
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
@@ -78,6 +80,8 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 7. 隐藏桌面上的窗口可能还没"激活"，第一次点击只被 `WM_MOUSEACTIVATE` 吃掉 → 自检里点两次。
 8. 状态栏文本读不到（要走 `SB_GETTEXT`）；跨进程能直接读的只有 `WM_GETTEXT` / `WM_GETTEXTLENGTH`。
 9. 强杀进程会跳过清理，留下孤儿子进程 → 正常退出 `WaitForSingleObject(300ms)` → `TerminateProcess` → `CloseDesktop`。
+10. **环境块不能用字节切片比对键名**：`s[..prefix.len()]` 撞上多字节键会 panic，表现为"起了第一个任务就卡死、
+    日志只留一行"。改成 `split_once('=')` + `eq_ignore_ascii_case` 才对。
 
 ## 5. 开销账本（release 构建实测）
 
@@ -95,17 +99,43 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 剩下的固定成本在 `PrintWindow`（DWM 重定向表面，整窗重画），所以再加自适应帧率——有输入时 20fps，
 冷下来 2.5fps。再往下降的路子：脏矩形增量、共享纹理零拷贝、按窗口类型选抓帧后端。
 
-## 6. 下一步：多任务各自独立、又共享的桌面
+## 6. 共享底座：已落地的"用户态近似"
+
+真实 CoW 镜像层要内核 minifilter + 签名驱动，原型里先用**环境层隔离**做近似，效果已够验证设计：
+
+| 层 | 做法 | 现状 |
+|---|---|---|
+| 程序本体 | 所有任务跑同一个安装目录里的同一份 exe（不复制、不进镜像） | 已共享，一份磁盘占用 |
+| 用户配置 | 每任务 `LOCALAPPDATA` / `APPDATA` / `TEMP` 指向 `%TEMP%\agentdesk\tasks\taskN\…` | 已隔离，写入互不可见 |
+| 系统目录 | `SystemRoot` 等继承宿主，全部任务同一份 | 已共享，只读 |
+
+`desktop::build_env` 的做法：`GetEnvironmentStringsW` 拿到宿主环境块 → 按需覆盖/追加键 →
+拼成 UTF-16 双 NUL 结尾的块 → `CreateProcessW` 带 `CREATE_UNICODE_ENVIRONMENT`。
+`--envtest` 用 `cmd /c set > env.txt` 把子进程环境 dump 到各任务目录再核对。
+
+实测（3 任务，release）：
+
+```
+[envtest] 写时复制层：3 份环境，LOCALAPPDATA 去重 3 份 → 每任务独立=true
+[envtest] 共享底座：SYSTEMROOT 去重 1 份 → 同一份系统=true
+```
+
+这套近似的边界：它隔离的是"程序把配置写哪儿"，不隔离注册表 / `ProgramData` / 全局命名对象。
+要真正把这三个也做成分层，得上 minifilter 或容器（见第 7 节限制）。
+
+## 6.5 下一步（未做）
 
 设计已定，本版落了第一条，后两条按序推进：
 
 1. **每任务一块桌面 + 一条注入线程（已实现）**：块与块之间天然隔离——各有一颗光标、一个前台、
    一个键盘焦点、一条输入队列；互不抢焦点，切走不中断。
-2. **共享只读底座（待做）**：宿主供一份只读安装目录/镜像层，任务桌面只挂写时复制（CoW）的上层。
+2. **共享只读底座（用户态近似已实现，见第 6 节）**：宿主供一份只读安装目录/镜像层，任务桌面只挂写时复制（CoW）的上层。
    用户态可先近似：同一份安装目录 + 每任务独立 `%LOCALAPPDATA%` / 配置目录（启动时改环境块）；
    真正的共享镜像层要 minifilter 或容器/沙箱，需要签名驱动。
 3. **按需唤醒、只算一次**：现在非活动任务是"不抓帧"；下一步可以进一步降级为
    "只留状态（窗口/焦点/标题）不保画面"，切回来再补一帧。
+4. **任务内多窗口**（已实现）：每任务一个 `target` 覆盖最上层窗口，`F7` 轮换；
+   自检 `--extra-win` 在同一桌面再起一个程序，实测两个窗口间切换后抓帧标题跟着变（通过=true）。
 
 ## 7. 已知限制
 
@@ -114,7 +144,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 - 游戏、带反作弊、只认 RawInput 的程序：必须上虚拟 HID / 驱动。
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
-- 一个任务只看最上层那一个窗口，还没有"任务内窗口切换"。
+- 任务内窗口切换已做（F7 轮换，抓帧跟着换），但只按 Z 序过滤可见窗口，还没有窗口列表 UI。
 
 ## 8. 与"豆包工作 · 虚拟桌面"的对照
 

@@ -5,7 +5,7 @@
 //! 上下文里做（这里用 EnumDesktopWindows + PrintWindow，不需要在桌面内起 helper）。
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -44,10 +44,11 @@ pub fn start(
     task_id: usize,
     shared: Arc<Mutex<Shared>>,
     active: Arc<AtomicBool>,
+    target: Arc<AtomicUsize>,
 ) {
     let d = DeskPtr(desk);
     let pip_addr = pip as usize;
-    thread::spawn(move || capture_loop(d.get(), pip_addr as HWND, task_id, shared, active));
+    thread::spawn(move || capture_loop(d.get(), pip_addr as HWND, task_id, shared, active, target));
 }
 
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -79,6 +80,7 @@ fn capture_loop(
     task_id: usize,
     shared: Arc<Mutex<Shared>>,
     active: Arc<AtomicBool>,
+    target: Arc<AtomicUsize>,
 ) {
     // 抓帧间隔（毫秒）：抓帧是整窗 PrintWindow + GetDIBits，成本几乎全在这里。
     // 用 AGENTDESK_FRAME_MS 可以现场调（默认 50 ≈ 20fps）。
@@ -128,6 +130,19 @@ fn capture_loop(
             }
             let mut slot: Option<(HWND, RECT)> = None;
             EnumDesktopWindows(desk, Some(enum_cb), &mut slot as *mut _ as LPARAM);
+
+            // 任务内"选窗口"：override 有效就抓它，否则抓最上层
+            let oh = target.load(Ordering::Relaxed) as HWND;
+            let slot = if !oh.is_null() && IsWindow(oh) != 0 && IsWindowVisible(oh) != 0 {
+                let mut rc = RECT::default();
+                if GetWindowRect(oh, &mut rc) != 0 && rc.width() >= 200 && rc.height() >= 150 {
+                    Some((oh, rc))
+                } else {
+                    slot
+                }
+            } else {
+                slot
+            };
 
             let Some((hwnd, rc)) = slot else {
                 empty_streak += 1;
