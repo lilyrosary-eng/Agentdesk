@@ -84,10 +84,12 @@ Start-Process .\target\release\agentdesk.exe -ArgumentList '--tasks','1','--laun
 日志与落帧在 `%TEMP%\agentdesk\`：`agentdesk.log`、`frame_selftest.bmp`、`frame_auto20.bmp`…
 
 可调环境变量：`AGENTDESK_FRAME_MS`（忙时抓帧间隔，默认 50）、`AGENTDESK_IDLE_MS`（空闲间隔，默认 400）、
-`AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`）、
-`AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、
+`AGENTDESK_CURSOR_MS`（光标采样间隔，默认 16）、`AGENTDESK_PW_FULL=0`（先试便宜的普通 `PrintWindow`，
+失败再回退 FULL）、`AGENTDESK_OVL_PX`（光标基准像素，默认 32，仅自检时放大看皮肤细节）、
 `AGENTDESK_SKIN`（强制皮肤，见 5.7.1 表）、`AGENTDESK_SHOT=<ms>`（定时自截图）、`AGENTDESK_SHOT_TOP=1`（自截图时才提 Z 序，仍带
 `SWP_NOACTIVATE` 不抢焦点；默认完全不动 Z 序）、`AGENTDESK_PORT`（控制端口，默认 47821）、
+`AGENTDESK_VIS_THUMB=0`（关掉"可见态自动切 DWM 缩略图"）、`AGENTDESK_HQ=1`（缩放用 HALFTONE 高清版，慢 6 倍）、
+`AGENTDESK_PROF=1`（每 20 帧打一行单帧画像）、`AGENTDESK_ALWAYS=1`（无视最小化休眠持续抓帧，仅基准用）、
 `AGENTDESK_NO_CTL=1`（关掉控制接口）。
 
 ## 2. 架构
@@ -145,38 +147,49 @@ Start-Process .\target\release\agentdesk.exe -ArgumentList '--tasks','1','--laun
 
 ## 5. 开销账本（release 构建实测）
 
-"多任务独立桌面"到底有多重——实测（4K 屏上的 notepad，抓帧缩到 1280 宽）：
+最新一轮（2026-11-30）实测，4K / 250% 缩放下 notepad，抓帧上限宽 1920：
 
-| 场景 | 工作集 | CPU（单核占比） |
-|---|---|---|
-| 1 任务，空闲（2.5fps 抓帧） | 20.4 MB | ~10% |
-| 2 任务，只有 1 个活动任务在抓帧 | 20.5 MB | ~16% |
-| 抓帧间隔 50ms → 120ms（缩放前的老版本） | 43.9 MB | 53% → 39% |
+| 场景 | 单核 CPU | 单帧成本 | 画面来源 |
+|---|---|---|---|
+| 最小化 + 无人操作（按需休眠） | **0.0~0.2%** | 0 帧 | — |
+| 最小化 + 外部要帧 | 0.2% | ~130 ms/帧（PrintWindow 95 + 缩放 9 + 读回 6） | PrintWindow 合成 |
+| **可见（PiP 展开）** | **1.2%** | ≈0（只更新元数据） | DWM 缩略图，60Hz 原生合成 |
+| 老版本可见态（单后端 PrintWindow） | 25.7% | ~175 ms/帧 | PrintWindow 合成 |
 
-关键设计：**非活动任务完全停止抓帧**（每任务一个 `AtomicBool`），所以第 2、3 个任务只多一个目标进程，
-不多一份抓帧成本；内存上每任务只多一份"缩到 1280 宽"的帧缓冲（~3 MB）。
+三条降本手段（都在这一版里）：
 
-剩下的固定成本在 `PrintWindow`（DWM 重定向表面，整窗重画），所以再加自适应帧率——有输入时 20fps，
-冷下来 2.5fps。再往下降的路子：脏矩形增量、共享纹理零拷贝、按窗口类型选抓帧后端。
+1. **双后端自动切换**：PiP 可见 → 挂 DWM 缩略图（系统合成，我们只写元数据，60Hz 画面）；
+   PiP 最小化 → 注销缩略图、改用 PrintWindow 抓帧。两条路各用在它便宜的场合。
+   判据是 `IsIconic==0 && IsWindowVisible!=0`（`SW_HIDE` 也要算作不可见，否则画面会停住）。
+2. **缩放算法**：`HALFTONE`（2854→1920 实测 61 ms/帧）改默认 `COLORONCOLOR`（9 ms）。
+   画质肉眼看不出差别（菜单/状态栏/标题栏都清晰），需要极致清晰度时 `AGENTDESK_HQ=1`。
+3. **按需休眠**（上一版）：最小化 + 无人看 → 50ms 粒度小睡，要帧立刻醒。
 
-## 5.5 抓帧后端二：DWM 缩略图（`--thumb`，CPU 归零）
+单帧剩余成本主要在 `PrintWindow`（整窗重画 DWM 重定向表面，95 ms），这也是"最小化态可见"
+这条路的物理下限。再往下只有脏矩形增量 / 共享纹理零拷贝这类更深改造。
+
+## 5.5 抓帧后端二：DWM 缩略图
 
 `DwmRegisterThumbnail(我们的 PiP, 目标窗口)` 让 **DWM 自己**把目标窗口合成到 PiP 上，
-本进程一次 `PrintWindow` 都不做。关键实测结论：**源窗口在非活动桌面上也能被合成**——
-这条以前大家默认不成立，实际是成立的（本机 Win11 24H2）。
+本进程一次 `PrintWindow` 都不做。关键实测结论：**源窗口在非活动桌面上也能被合成**。
 
-| 后端 | 工作集 | 单核 CPU |
-|---|---|---|
-| PrintWindow（默认） | 20.6 MB | ~12.7% |
-| DWM 缩略图（`--thumb`） | 14.8 MB | **~0%（10 秒采样不足 1ms）** |
+| 后端 | 工作集 | 单核 CPU | 何时用 |
+|---|---|---|---|
+| PrintWindow | 20.6 MB | ~0.2%（按需）/ 25.7%（持续） | PiP 最小化时（唯一能后台出画的路） |
+| DWM 缩略图 | 14.8 MB | **~1.2%** | PiP 可见时（自动切换） |
 
 要点：
 
-- 缩略图是 DWM 合成层，`BitBlt(自身窗口 DC)` 读不到它，只能从**屏幕 DC** 读（探针就是这么验的）。
-- 切任务必须**注销**自己的缩略图，否则几张会叠在同一个 PiP 上。
+- 缩略图是 DWM 合成层，`BitBlt(自身窗口 DC)` 读不到它，只能从**屏幕 DC** 读。
+  所以缩略图态下 `ctl frame` 走"屏幕读 PiP 画面区"并标注 `(缩略图层·屏幕读 DWM 合成结果)`，
+  **不会**拿共享缓冲里的旧像素冒充新帧。
+- 切任务 / 切后端必须**注销**自己的缩略图，否则几张会叠在同一个 PiP 上、或盖住 PrintWindow 自绘画面。
+- 挂不上就自动回退 PrintWindow（日志留痕 `挂缩略图失败，回退 PrintWindow`）。
+- `AGENTDESK_VIS_THUMB=0` 可关掉自动切换（全程 PrintWindow，用于对照基准）。
 - 坐标映射变了：缩略图把整窗**铺满**目标矩形（没有 letterbox），所以 `map_pointer` 用比例直算；
   自检里"点进中段再打字"在两种后端下都通过（`tazsk0 ok` / `tazsk1 ok`）。
-- 缩略图模式下 GDI 不能往画面区画东西（会盖住合成层），虚拟光标暂时不显示，见"已知限制"。
+- 缩略图模式下不能往画面区做 GDI 自绘（会盖住合成层）。虚拟光标走的是**独立覆盖层窗口**，
+  不受影响，两种后端下都显示；只有 `ctl frame` 需要额外走"屏幕读画面区"取真帧。
 - 挂不上就自动回退 PrintWindow（日志留痕 `挂缩略图失败，回退 PrintWindow`）。
 
 `--thumbtest` 是这条路线的独立探针：把 PiP 置顶挪到空白区，分别采样"未注册 / 注册后 / 注销后"
