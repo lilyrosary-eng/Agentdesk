@@ -70,6 +70,36 @@ impl Drop for Thumb {
 }
 
 /// 从屏幕 DC 读 PiP 的客户区，统计"有多少像素不是同一个颜色"，用来判断缩略图到底画没画出来。
+/// 整窗屏幕截图（自己按物理坐标读，避免外部脚本的 DPI 缩放误差）
+pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
+    let hwnd = crate::pip_hwnd();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) };
+    let (w, h) = (rc.width(), rc.height());
+    if w <= 0 || h <= 0 {
+        log(&format!("[shot] 窗口尺寸异常 {w}x{h}"));
+        return None;
+    }
+    let (buf, ok) = read_screen(rc.left, rc.top, w, h)?;
+    if !ok {
+        return None;
+    }
+    let path = dir().join(format!("shot_{tag}.bmp"));
+    match save_bmp(&path, w, h, &buf) {
+        Ok(_) => {
+            log(&format!("[shot] 已存 {} ({w}x{h})", path.display()));
+            Some(path)
+        }
+        Err(e) => {
+            log(&format!("[shot] 存图失败 {e}"));
+            None
+        }
+    }
+}
+
 pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
     let hwnd = crate::pip_hwnd();
     if hwnd.is_null() {
@@ -90,40 +120,9 @@ pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
         return None;
     }
 
-    let screen = unsafe { GetDC(std::ptr::null_mut()) };
-    let mem = unsafe { CreateCompatibleDC(screen) };
-    let bmp = unsafe { CreateCompatibleBitmap(screen, w, h) };
-    let old = unsafe { SelectObject(mem, bmp as HANDLE) };
-    // CAPTUREBLT 才能读到分层/合成内容
-    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT) };
-
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // 负数 = 自上而下
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = 0;
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let lines = unsafe {
-        GetDIBits(
-            mem,
-            bmp,
-            0,
-            h as u32,
-            buf.as_mut_ptr() as *mut _,
-            &mut bmi,
-            0,
-        )
-    };
-    unsafe {
-        SelectObject(mem, old);
-        DeleteObject(bmp as HGDIOBJ);
-        DeleteDC(mem);
-        ReleaseDC(std::ptr::null_mut(), screen);
-    }
-    if ok == 0 || lines == 0 {
-        log(&format!("[thumb] probe 读屏失败 BitBlt={ok} lines={lines} tag={tag}"));
+    let (buf, ok) = read_screen(pt.x, pt.y, w, h)?;
+    if !ok {
+        log(&format!("[thumb] probe 读屏失败 tag={tag}"));
         return None;
     }
 
@@ -187,4 +186,50 @@ fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> std::io::Res
     }
     pad.clear();
     std::fs::write(path, out)
+}
+
+/// 缩略图目标矩形：在客户区（标签栏以下）里按源窗口宽高比居中留边，避免变形。
+/// 两个地方要用同一份计算——挂缩略图时，和鼠标坐标反算时。
+pub fn dst_rect(cw: i32, ch: i32, src_w: i32, src_h: i32) -> RECT {
+    let area_h = (ch - crate::TAB_H).max(1);
+    if src_w <= 0 || src_h <= 0 || cw <= 0 {
+        return RECT { left: 0, top: crate::TAB_H, right: cw, bottom: ch };
+    }
+    let scale = (cw as f64 / src_w as f64).min(area_h as f64 / src_h as f64);
+    let dw = (src_w as f64 * scale) as i32;
+    let dh = (src_h as f64 * scale) as i32;
+    let ox = (cw - dw) / 2;
+    let oy = crate::TAB_H + (area_h - dh) / 2;
+    RECT { left: ox, top: oy, right: ox + dw.max(1), bottom: oy + dh.max(1) }
+}
+/// 从屏幕 DC 读一块矩形（物理像素），返回 BGRA（自上而下）与是否成功。
+/// CAPTUREBLT 才能读到分层窗口/合成内容。
+fn read_screen(x: i32, y: i32, w: i32, h: i32) -> Option<(Vec<u8>, bool)> {
+    let screen = unsafe { GetDC(std::ptr::null_mut()) };
+    let mem = unsafe { CreateCompatibleDC(screen) };
+    let bmp = unsafe { CreateCompatibleBitmap(screen, w, h) };
+    let old = unsafe { SelectObject(mem, bmp as HANDLE) };
+    let ok = unsafe { BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) };
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = 0;
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let lines = unsafe {
+        GetDIBits(mem, bmp, 0, h as u32, buf.as_mut_ptr() as *mut _, &mut bmi, 0)
+    };
+    unsafe {
+        SelectObject(mem, old);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), screen);
+    }
+    if ok == 0 || lines == 0 {
+        log(&format!("[read_screen] BitBlt={ok} lines={lines} ({x},{y} {w}x{h})"));
+        return Some((buf, false));
+    }
+    Some((buf, true))
 }

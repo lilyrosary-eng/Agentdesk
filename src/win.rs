@@ -77,6 +77,13 @@ pub const VK_F4: u32 = 0x73;
 pub const VK_F5: u32 = 0x74;
 pub const VK_F6: u32 = 0x75;
 pub const HWND_TOPMOST: isize = -1;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const LWA_COLORKEY: u32 = 0x1;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 
 pub const VK_F7: u32 = 0x76;
@@ -418,6 +425,7 @@ extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: BOOL) -> BOOL;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn SetLayeredWindowAttributes(hWnd: HWND, key: u32, alpha: u8, flags: u32) -> BOOL;
     pub fn SetWindowPos(hWnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
     pub fn SetFocus(hWnd: HWND) -> HWND;
     pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;

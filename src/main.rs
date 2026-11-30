@@ -242,6 +242,27 @@ fn main() {
     if thumbtest {
         std::thread::spawn(thumbtest_thread);
     }
+    // 自截图：AGENTDESK_SHOT=<毫秒>，从屏幕 DC 读自己的窗口（含 DWM 缩略图/覆盖层），避开外部脚本的 DPI 误差
+    if let Ok(ms) = std::env::var("AGENTDESK_SHOT") {
+        if let Ok(ms) = ms.parse::<u64>() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let pip = pip_hwnd();
+                unsafe {
+                    ShowWindow(pip, SW_SHOW);
+                    SetWindowPos(pip, HWND_TOPMOST as HWND, 300, 140, 1100, 760, SWP_SHOWWINDOW);
+                    SetForegroundWindow(pip);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                match thumb::shot_window("pip") {
+                    Some(p) => util::log(&format!("[shot] 完成 {}", p.display())),
+                    None => util::log("[shot] 失败：拿不到画面"),
+                }
+            });
+        } else {
+            util::log(&format!("[main] AGENTDESK_SHOT 不是数字，忽略"));
+        }
+    }
 
     // ---- 4) 显示 + 消息循环 ----
     unsafe {
@@ -843,12 +864,15 @@ fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     }
     let cy = cy - TAB_H;
     if thumb::mode() {
-        // 缩略图把整窗铺满目标区，没有 letterbox
-        if cx as f64 > cw || cy as f64 > ch || cx < 0 || cy < 0 {
+        // 缩略图按等比留边铺在客户区里，反算必须和 dst_rect 用同一份几何
+        let dst = thumb::dst_rect(cw as i32, ch as i32 + TAB_H, s.w as i32, s.h as i32);
+        if cx < dst.left || cx >= dst.right || cy < dst.top || cy >= dst.bottom {
             return None;
         }
-        let dx = s.rect.left + (cx as f64 / cw * s.w as f64) as i32;
-        let dy = s.rect.top + (cy as f64 / ch * s.h as f64) as i32;
+        let fx = (cx - dst.left) as f64 / dst.width() as f64;
+        let fy = (cy - dst.top) as f64 / dst.height() as f64;
+        let dx = s.rect.left + (fx * s.w as f64) as i32;
+        let dy = s.rect.top + (fy * s.h as f64) as i32;
         s.cursor = POINT { x: dx, y: dy };
         return Some((dx, dy));
     }
@@ -871,6 +895,131 @@ fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     Some((dx, dy))
 }
 
+/// 缩略图模式下 GDI 画不到合成层上，所以光标单独开一个 16x16 的置顶分层小窗（点击穿透、不抢焦点）。
+static OVERLAY: AtomicIsize = AtomicIsize::new(0);
+
+fn ensure_overlay() -> HWND {
+    let h = OVERLAY.load(Ordering::SeqCst);
+    if h != 0 {
+        return h as HWND;
+    }
+    let cls = wide("Static");
+    let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    let ov = unsafe {
+        CreateWindowExW(
+            ex,
+            cls.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            16,
+            16,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ov.is_null() {
+        util::log(&format!("[overlay] 建分层窗口失败 err={}", unsafe { GetLastError() }));
+        return std::ptr::null_mut();
+    }
+    // 洋红当透明色键：光标外圈像素保留，其余全透
+    let ok = unsafe { SetLayeredWindowAttributes(ov, rgb(255, 0, 255), 0, LWA_COLORKEY) };
+    if ok == 0 {
+        util::log(&format!("[overlay] 设色键失败 err={}", unsafe { GetLastError() }));
+    }
+    OVERLAY.store(ov as isize, Ordering::SeqCst);
+    redraw_overlay(ov);
+    util::log("[overlay] 光标覆盖层就绪 16x16 色键透传");
+    ov
+}
+
+fn redraw_overlay(ov: HWND) {
+    let (px, d) = cursor_bitmap();
+    let d = *d;
+    let hdc = unsafe { GetDC(ov) };
+    let bg = unsafe { CreateSolidBrush(rgb(255, 0, 255)) };
+    let rc = RECT { left: 0, top: 0, right: 16, bottom: 16 };
+    unsafe {
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg as HANDLE);
+    }
+    for y in 0..d {
+        for x in 0..d {
+            let i = ((y * d + x) * 4) as usize;
+            if px[i + 3] == 0 {
+                continue;
+            }
+            let c = rgb(px[i + 2], px[i + 1], px[i]);
+            let b = unsafe { CreateSolidBrush(c) };
+            let r = RECT { left: x + 1, top: y + 1, right: x + 2, bottom: y + 2 };
+            unsafe {
+                FillRect(hdc, &r, b);
+                DeleteObject(b as HANDLE);
+            }
+        }
+    }
+    unsafe { ReleaseDC(ov, hdc) };
+}
+
+/// 不依赖重绘：抓帧线程（缩略图模式）也会定时调它，保证光标不用等 WM_PAINT 才动
+pub(crate) fn sync_overlay(pip: HWND) {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(pip, &mut rc) };
+    update_overlay(pip, rc.width(), rc.height());
+}
+
+fn update_overlay(pip: HWND, cw: i32, ch: i32) {
+    let Some(sp) = frame::active() else {
+        return;
+    };
+    let Ok(s) = sp.lock() else { return };
+    if s.w == 0 || s.h == 0 {
+        return;
+    }
+    let ov = ensure_overlay();
+    if ov.is_null() {
+        return;
+    }
+    let dst = thumb::dst_rect(cw, ch, s.w as i32, s.h as i32);
+    let fx = (s.cursor.x - s.rect.left) as f64 / s.w as f64;
+    let fy = (s.cursor.y - s.rect.top) as f64 / s.h as f64;
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        util::log(&format!(
+            "[overlay] 第{n}次同步 cursor=({},{}) rect=({},{}) {}x{} dst=({},{}) {}x{} f=({fx:.3},{fy:.3})",
+            s.cursor.x, s.cursor.y, s.rect.left, s.rect.top, s.w, s.h,
+            dst.left, dst.top, dst.width(), dst.height()
+        ));
+    }
+    if !(0.0..=1.0).contains(&fx) || !(0.0..=1.0).contains(&fy) {
+        if n < 5 {
+            util::log(&format!("[overlay] 第{n}次同步：光标在窗口外，隐藏"));
+        }
+        unsafe { ShowWindow(ov, SW_HIDE) };
+        return;
+    }
+    let px = dst.left + (fx * dst.width() as f64) as i32;
+    let py = dst.top + (fy * dst.height() as f64) as i32;
+    // 隐藏窗口上画的 GDI 内容不可靠，每次显示前重画一遍（16x16，成本可忽略）
+    redraw_overlay(ov);
+    let mut origin = POINT { x: 0, y: 0 };
+    unsafe {
+        ClientToScreen(pip, &mut origin);
+        SetWindowPos(
+            ov,
+            HWND_TOPMOST as HWND,
+            origin.x + px - 7,
+            origin.y + py - 7,
+            16,
+            16,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
 fn cursor_bitmap() -> &'static (Vec<u8>, i32) {
     static C: OnceLock<(Vec<u8>, i32)> = OnceLock::new();
     C.get_or_init(|| {
@@ -943,6 +1092,8 @@ fn paint(hwnd: HWND) {
             let bg = CreateSolidBrush(rgb(24, 24, 28));
             FillRect(hdc, &area, bg);
             DeleteObject(bg as HANDLE);
+            // 缩略图是 DWM 合成层，GDI 画不上去 —— 光标用一个独立的置顶分层小窗叠上去
+            sync_overlay(hwnd);
             EndPaint(hwnd, &ps);
             return;
         }

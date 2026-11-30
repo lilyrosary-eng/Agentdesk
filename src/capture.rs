@@ -163,7 +163,7 @@ fn capture_loop(
 
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
             if crate::thumb::mode() {
-                ensure_thumb(&mut thumb, pip, hwnd, task_id);
+                ensure_thumb(&mut thumb, pip, hwnd, rc, task_id);
                 if let Ok(mut s) = shared.lock() {
                     s.hwnd = hwnd as usize;
                     s.rect = rc;
@@ -171,7 +171,19 @@ fn capture_loop(
                     s.w = rc.width().max(1) as u32;
                     s.h = rc.height().max(1) as u32;
                     s.data.clear();
+                    // 光标还不知道在哪儿（初始值 (-1,-1) 或落在窗口外）就放窗口中心，别让它一直躲着
+                    let outside = s.cursor.x < rc.left
+                        || s.cursor.y < rc.top
+                        || s.cursor.x >= rc.right
+                        || s.cursor.y >= rc.bottom;
+                    if outside {
+                        s.cursor = POINT {
+                            x: rc.left + rc.width() / 2,
+                            y: rc.top + rc.height() / 2,
+                        };
+                    }
                 }
+                crate::sync_overlay(pip);
                 Sleep(400);
                 continue;
             }
@@ -322,6 +334,7 @@ fn ensure_thumb(
     slot: &mut Option<(usize, crate::thumb::Thumb)>,
     pip: HWND,
     hwnd: HWND,
+    src: RECT,
     task_id: usize,
 ) {
     if let Some((src, _)) = slot {
@@ -332,12 +345,8 @@ fn ensure_thumb(
     *slot = None; // 先注销旧的
     let mut cr = RECT::default();
     unsafe { GetClientRect(pip, &mut cr) };
-    let dst = RECT {
-        left: 0,
-        top: crate::TAB_H,
-        right: cr.right,
-        bottom: cr.bottom,
-    };
+    // 等比留边：缩略图把源窗口拉伸到目标矩形，不收边就会把 16:9 的窗口压扁
+    let dst = crate::thumb::dst_rect(cr.right, cr.bottom, src.width(), src.height());
     match crate::thumb::attach(hwnd, pip, dst) {
         Some(t) => {
             log(&format!(
