@@ -14,12 +14,22 @@
 param(
     [Parameter(Mandatory = $true)][string[]]$Cmd,
     [string[]]$Name = @(),
-    [string]$AgentDesk = "D:\新建文件夹 (9)\agentdesk\target\release\agentdesk.exe",
+    [string]$AgentDesk = "",
     [int]$WaitSec = 6,
     [switch]$Stop
 )
 
 $ErrorActionPreference = 'Stop'
+
+# exe 位置：发布包里就在上一级目录，开发环境退回 target\release
+if ([string]::IsNullOrWhiteSpace($AgentDesk)) {
+    $cand = Join-Path (Split-Path -Parent $PSScriptRoot) 'agentdesk.exe'
+    if (Test-Path -LiteralPath $cand) {
+        $AgentDesk = (Resolve-Path -LiteralPath $cand).Path
+    } else {
+        $AgentDesk = 'D:\新建文件夹 (9)\agentdesk\target\release\agentdesk.exe'
+    }
+}
 
 if (-not (Test-Path -LiteralPath $AgentDesk)) {
     throw "找不到 agentdesk.exe：$AgentDesk（先 cargo build --release --manifest-path ...）"
