@@ -30,11 +30,23 @@ const SIGKILL: i32 = 9;
 extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
     fn getppid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// 给整个进程组发信号（pgid 就是组长的 pid）。
+pub fn kill_group(pid: u32, sig: i32) {
+    unsafe {
+        kill(-(pid as i32), sig);
+    }
 }
 
 /// 在 fork 之后、exec 之前跑：把"父死子亡"挂上，并补一个竞态检查
 /// （fork 到 prctl 之间父进程可能已经死了，那时 PDEATHSIG 不会再触发）。
 pub fn die_with_parent(cmd: &mut Command) {
+    // 每个子进程独占一个进程组：Chromium 会再起一堆 renderer/GPU 子进程，
+    // 只杀直接 child 会留下几十个孤儿（实测清出来 31 个 msedge）。
+    // 收尾时对 -pgid 发信号就能整组带走，等价于 Windows 的 Job Object。
+    cmd.process_group(0);
     unsafe {
         cmd.pre_exec(|| {
             prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0, 0, 0);

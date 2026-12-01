@@ -814,6 +814,14 @@ file:///tmp/ad_test.html | CLICKED:浏览器里打字
 **手工钉坐标**：`pin <x> <y> [标签]` 把一个屏幕上的点变成 `@eN`，之后照编号点。
 坐标是页面内 client 坐标，点击时走 `document.elementFromPoint`，所以钉在控件上就等价于点控件。
 
+**`click_when <元素名字的一部分>`** 把 `wait → diff → click` 合成一步：
+编号从采集到点击之间不会过期。实测 1.6s 等到动态出现的按钮并点中，页面标题变成 `NEW_CLICKED`。
+
+**进程组回收**：Chromium 会再起十几个 renderer/GPU 子进程。以前只杀直接 child，
+实测留下了 **31 个 msedge 孤儿**；现在每个子进程独占进程组（`process_group(0)`），
+退出时对 `-pgid` 发 TERM+KILL。实测 14 个 msedge → `pkill agentdesk` 后 0 个。
+这是 Windows 侧 Job Object 的 Linux 对应物。
+
 **`goto <url>`** 会等到 `document.readyState == complete`（最多 12s）才返回标题，
 避免 agent 拿着上一页的编号就动手。
 

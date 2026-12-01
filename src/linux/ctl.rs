@@ -172,6 +172,8 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         }
         // 手工钉一个坐标："pin 120 340 登录按钮" → 拿到一个 @eN，之后照编号点
         "pin" => (pin(arg, app), false),
+        // 等到某个名字出现再点：把 wait→diff→click 合成一步，编号不会过期
+        "click_when" => (click_when(arg, app), false),
         // 浏览器专属：打开页面 / 看当前地址
         "goto" => (goto(arg, app), false),
         "url" => (page_info(app), false),
@@ -496,6 +498,44 @@ fn snap_wait(app: &Arc<Mutex<App>>) -> String {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     format!("8s 内没有变化（比较了 {n} 次）")
+}
+
+/// 等到出现名字包含 `needle` 的元素，立刻点它。
+///
+/// 为什么需要它：`snapshot wait` → `snapshot diff` → `click @eN` 这三步之间，
+/// 页面可能又变了，`@eN` 就过期了。合在一条命令里，编号从采集到点击不能过期。
+fn click_when(needle: &str, app: &Arc<Mutex<App>>) -> String {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return "err 用法：click_when <元素名字的一部分>".into();
+    }
+    let t0 = std::time::Instant::now();
+    let mut tries = 0usize;
+    while t0.elapsed() < std::time::Duration::from_secs(8) {
+        tries += 1;
+        let txt = match collect_now(app) {
+            Ok(t) => t,
+            Err(e) => return format!("err {e}"),
+        };
+        for line in txt.lines() {
+            if !line.contains(needle) {
+                continue;
+            }
+            let n = line
+                .strip_prefix('@')
+                .and_then(|t| t.split_whitespace().next())
+                .and_then(|x| x.strip_prefix('e'))
+                .and_then(|x| x.parse::<usize>().ok());
+            if let Some(n) = n {
+                return match cdp_eval(app, &format!("window.__adClick({n})")) {
+                    Ok(r) => format!("{r}（等了 {}ms，试了 {tries} 次）", t0.elapsed().as_millis()),
+                    Err(e) => format!("err 点到但失败：{e}"),
+                };
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    format!("8s 内没出现「{needle}」（比较了 {tries} 次）")
 }
 
 fn ref_of(arg: &str) -> Option<usize> {

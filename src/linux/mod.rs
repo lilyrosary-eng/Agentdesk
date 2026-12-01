@@ -397,10 +397,15 @@ pub fn run() {
     let mut a = app.lock().unwrap();
     for t in a.tasks.iter_mut() {
         if let Some(mut c) = t.child.take() {
+            // 先整组 TERM（让浏览器有机会自己收尾），再兜底 KILL 组长
+            xvfb::kill_group(c.id(), 15);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            xvfb::kill_group(c.id(), 9);
             let _ = c.kill();
             let _ = c.wait();
         }
         for c in t.spawns.iter_mut() {
+            xvfb::kill_group(c.id(), 9);
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -562,7 +567,9 @@ fn spawn_browser(id: usize, url: &str, size: (u32, u32), display: &str) -> Optio
         id
     ));
     let _ = std::fs::create_dir_all(&profile);
-    let child = std::process::Command::new(&exe)
+    let mut cmd = std::process::Command::new(&exe);
+    xvfb::die_with_parent(&mut cmd); // 设进程组 + 父死子亡
+    let child = cmd
         .env("DISPLAY", display)
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("XDG_SESSION_TYPE")
