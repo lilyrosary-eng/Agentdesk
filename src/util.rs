@@ -14,6 +14,41 @@ pub fn dir() -> PathBuf {
     d
 }
 
+static SESSION: OnceLock<String> = OnceLock::new();
+
+/// 会话名（--session 指定）。多实例并存时，帧、轨迹、无障碍凭据按会话分开，
+/// 不然后写的人会直接覆盖前一个人的状态。
+pub fn set_session(name: &str) {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let name = if safe.is_empty() {
+        format!("pid{}", std::process::id())
+    } else {
+        safe
+    };
+    let _ = SESSION.set(name);
+}
+
+pub fn session() -> &'static str {
+    SESSION.get().map(|s| s.as_str()).unwrap_or("default")
+}
+
+/// 本会话私有目录
+pub fn session_dir() -> PathBuf {
+    let d = dir().join("sessions").join(session());
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 pub fn init() {
     START.get_or_init(Instant::now);
     // 多实例并发是这套方案的核心用途，日志必须按实例分开写，否则两个进程

@@ -28,7 +28,7 @@ AGENTDESK_XVFB="$XVFB" timeout 60 ./target/release/agentdesk --selftest 2>&1 | g
 echo "PASS 自检"
 
 echo "=== 3/5 ctl 鉴权 ==="
-AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --launch xterm --no-gui >/tmp/ad_selftest_ctl.log 2>&1 &
+AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --session selftest_a --launch xterm --no-gui >/tmp/ad_selftest_ctl.log 2>&1 &
 CTL_PID=$!
 PIDS+=($CTL_PID)
 F="/tmp/agentdesk/ctl_token_${CTL_PID}.txt"
@@ -55,7 +55,9 @@ assert 'auth' in raw(["state"]), "无 token 没被拒"
 assert 'auth' in raw(["auth deadbeef","state"]), "错 token 没被拒"
 ok=raw(["auth "+tok,"state"])
 assert '任务' in ok, "正确 token 反而不可用: "+ok
-print("PASS ctl 鉴权三态")
+sinfo=raw(["auth "+tok,"session"])
+assert 'selftest_a' in sinfo and '/tmp/agentdesk/sessions/selftest_a' in sinfo, "会话目录不对: "+sinfo
+print("PASS ctl 鉴权三态 + 会话私有目录")
 PY
 
 echo "=== 4/5 CDP 交互闭环 ==="
@@ -71,7 +73,7 @@ HTML
 # 网络日志需要一个真的 HTTP 目标
 python3 -m http.server 8901 --bind 127.0.0.1 --directory /tmp >/dev/null 2>&1 &
 PIDS+=($!)
-AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --browser http://127.0.0.1:8901/ad_smoke.html --no-gui >/tmp/ad_selftest_cdp.log 2>&1 &
+AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --session selftest_b --browser http://127.0.0.1:8901/ad_smoke.html --no-gui >/tmp/ad_selftest_cdp.log 2>&1 &
 CDP_PID=$!
 PIDS+=($CDP_PID)
 F="/tmp/agentdesk/ctl_token_${CDP_PID}.txt"

@@ -59,6 +59,21 @@ fn gdbus(addr: &str, dest: &str, path: &str, method: &str, args: &[&str]) -> Opt
 /// 那个标志的语义是"有读屏软件在跑"，客户端据此决定要不要播报 ——
 /// **绝对不能再碰它**，这条是硬约束。
 pub fn ensure_enabled() {
+    // 全局 D-Bus 属性只能有一个主人：两个会话各存一份"之前是 false"，
+    // 其中一个退出就会把另一个还开着的开关关掉（实测这类竞态很难查）。
+    let owner = crate::util::dir().join("a11y_owner");
+    if let Ok(txt) = std::fs::read_to_string(&owner) {
+        if let Ok(pid) = txt.trim().parse::<u32>() {
+            let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+            if alive && pid != std::process::id() {
+                log(&format!(
+                    "[a11y] 会话 {} 已持有无障碍开关（pid {pid}），本会话跳过；                     关掉那个会话后才能用 --a11y",
+                    crate::util::session()
+                ));
+                return;
+            }
+        }
+    }
     let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
         log("[a11y] 没有 DBUS_SESSION_BUS_ADDRESS，无法开启（应用不会有语义树）");
         return;
@@ -68,19 +83,32 @@ pub fn ensure_enabled() {
         return;
     }
     // 先落一份"我们改过"的凭据：万一进程被强杀，下次启动能还原
-    let guard = crate::util::dir().join("a11y_dirty");
+    let guard = crate::util::session_dir().join("a11y_dirty");
     let _ = std::fs::write(&guard, "false");
     set_status(&session, "IsEnabled", "true");
+    let _ = std::fs::write(&owner, std::process::id().to_string());
     log("[a11y] 已开启 IsEnabled（会话级；退出时会还原）");
 }
 
 /// 启动时调用：上次异常退出把开关留在打开状态的，先还原。
 pub fn restore_if_dirty() {
-    let guard = crate::util::dir().join("a11y_dirty");
+    let guard = crate::util::session_dir().join("a11y_dirty");
     let Ok(prev) = std::fs::read_to_string(&guard) else {
         return;
     };
-    if let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+    // 别的会话还活着并持有开关时，绝不能把全局属性关掉——
+    // 那等于用自己上次崩溃的凭据，去关掉别人正在用的功能。
+    let owner = crate::util::dir().join("a11y_owner");
+    let other_owner = std::fs::read_to_string(&owner)
+        .ok()
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+        .filter(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
+    if let Some(pid) = other_owner {
+        log(&format!(
+            "[a11y] 本会话有遗留凭据，但 pid {pid} 仍持有开关；跳过还原，避免关掉别人"
+        ));
+    } else if let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
         set_status(&session, "IsEnabled", prev.trim());
         log(&format!(
             "[a11y] 上次异常退出留下了无障碍开关，已还原为 {}",
@@ -88,11 +116,21 @@ pub fn restore_if_dirty() {
         ));
     }
     let _ = std::fs::remove_file(&guard);
+    release_owner();
 }
 
 /// 正常退出时调用。
+fn release_owner() {
+    let owner = crate::util::dir().join("a11y_owner");
+    if let Ok(txt) = std::fs::read_to_string(&owner) {
+        if txt.trim().parse::<u32>().ok() == Some(std::process::id()) {
+            let _ = std::fs::remove_file(&owner);
+        }
+    }
+}
+
 pub fn restore_on_exit() {
-    let guard = crate::util::dir().join("a11y_dirty");
+    let guard = crate::util::session_dir().join("a11y_dirty");
     let Ok(prev) = std::fs::read_to_string(&guard) else {
         return;
     };
@@ -101,6 +139,7 @@ pub fn restore_on_exit() {
         log("[a11y] 已还原会话的无障碍开关");
     }
     let _ = std::fs::remove_file(&guard);
+    release_owner();
 }
 
 fn status(session: &str, prop: &str) -> Option<String> {

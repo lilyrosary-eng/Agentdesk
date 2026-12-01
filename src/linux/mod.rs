@@ -117,6 +117,7 @@ pub fn run() {
     let mut serve: Option<u16> = None;
     let mut a11y_on = std::env::var("AGENTDESK_A11Y").ok().as_deref() == Some("1");
     let mut browser_url: Option<String> = None;
+    let mut session_name: Option<String> = None;
     let mut after_launch = false;
 
     let mut i = 0;
@@ -159,6 +160,17 @@ pub fn run() {
             "--selftest" => selftest = true,
             // 语义层（AT-SPI）默认关闭：它会改动整个用户会话的无障碍开关
             "--a11y" => a11y_on = true,
+            "--session" => {
+                let next = argv.get(i + 1).cloned();
+                match next {
+                    Some(v) if !v.starts_with("--") => {
+                        session_name = Some(v);
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             // 浏览器模式：把目标换成 Chromium 系浏览器并开 CDP，snapshot 走页面语义
             "--browser" => {
                 let next = argv.get(i + 1).cloned();
@@ -250,6 +262,18 @@ pub fn run() {
         (Some(m), Some(c)) => Some((m, c)),
         _ => None,
     };
+
+    // 参数解析完才能定会话名（必须在任何模块写文件之前）
+    let sn = session_name.clone().unwrap_or_else(|| {
+        std::env::var("AGENTDESK_SESSION").unwrap_or_else(|_| format!("pid{}", std::process::id()))
+    });
+    std::env::set_var("AGENTDESK_SESSION", &sn);
+    crate::util::set_session(&sn);
+    log(&format!(
+        "[main] 会话 {} 私有目录 {}",
+        crate::util::session(),
+        crate::util::session_dir().display()
+    ));
 
     // 上次被强杀留下的开关先还原，避免把人家的会话一直挂在无障碍模式上
     a11y::restore_if_dirty();

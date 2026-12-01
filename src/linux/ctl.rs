@@ -32,7 +32,14 @@ static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
 
+static ACTUAL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// 实际绑定的端口。47821 被占时会顺延，报基础端口会误导调用方。
 pub fn port() -> u16 {
+    let a = ACTUAL_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    if a != 0 {
+        return a;
+    }
     std::env::var("AGENTDESK_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -66,6 +73,7 @@ pub fn serve(app: Arc<Mutex<App>>) {
         return;
     };
 
+    ACTUAL_PORT.store(used, std::sync::atomic::Ordering::Relaxed);
     let addr = format!("127.0.0.1:{used}");
     let dir = crate::util::dir();
     let who = std::process::id();
@@ -186,7 +194,7 @@ fn handle(stream: TcpStream, app: Arc<Mutex<App>>, token: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(crate::util::dir().join(format!("ctl_trace_{}.log", std::process::id())))
+            .open(crate::util::session_dir().join(format!("ctl_trace_{}.log", std::process::id())))
         {
             let _ = writeln!(f, "{line}");
         }
@@ -235,6 +243,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "trace" => (trace_lines(arg), false),
         "net" => (net_log(arg, app), false),
         "netclear" => (net_clear(app), false),
+        "session" => (session_info(app), false),
         "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
         "key" => (key(arg, app), false),
@@ -789,6 +798,17 @@ fn net_clear(app: &Arc<Mutex<App>>) -> String {
     })
 }
 
+fn session_info(app: &Arc<Mutex<App>>) -> String {
+    let n = app.lock().unwrap().tasks.len();
+    format!(
+        "会话 {} | ctl 端口 {} | 任务 {} | 私有目录 {}",
+        crate::util::session(),
+        port(),
+        n,
+        crate::util::session_dir().display()
+    )
+}
+
 fn ref_of(arg: &str) -> Option<usize> {
     let t = arg.trim();
     let t = t.strip_prefix('@').unwrap_or(t);
@@ -1132,7 +1152,7 @@ pub fn dump_bmp(tag: &str, s: &super::x11::Shot) -> Result<std::path::PathBuf, S
         return Err(format!("帧数据不完整（{} 字节）", s.data.len()));
     }
     let out = bmp_bytes(s.w, s.h, &s.data);
-    let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
+    let path = crate::util::session_dir().join(format!("frame_{tag}.bmp"));
     std::fs::write(&path, &out).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     Ok(path)
 }

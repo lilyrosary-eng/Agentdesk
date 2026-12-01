@@ -767,6 +767,22 @@ cargo build --release
 > 屏幕上只剩一个透明像素。用户从任务栏点回来 → FocusIn → 自动还原成正常大小。
 > 尺寸要用建窗口时记下的"逻辑尺寸"还原，不能用 `w/h`——收起时 WM 回发的 ConfigureNotify 会把它们改成 2。
 
+### 11.54 多会话隔离（`--session`）
+
+```bash
+./target/release/agentdesk --session alpha --launch xterm
+./target/release/agentdesk --session beta  --browser https://example.com
+> session
+会话 alpha | ctl 端口 47821 | 任务 1 | 私有目录 /tmp/agentdesk/sessions/alpha
+```
+
+帧、轨迹、a11y 凭据都按会话分目录写，后起的实例不会覆盖前一个的状态。
+端口天然顺延（47821、47822…），`session` 命令报的是**实际绑定**的端口，不是配置值。
+
+**无障碍开关只能有一个主人**：两会话都开 `--a11y` 时，后起的那个会被拒绝并打日志
+（实测 A 开启、B 跳过；A 退出后 IsEnabled 还原、owner 文件清除）。
+否则两个会话各存一份"之前是 false"，先退出的会把另一个还开着的开关关掉。
+
 ### 11.55 语义层（`snapshot` / `@eN`）：默认关闭，理由很硬
 
 ```bash
