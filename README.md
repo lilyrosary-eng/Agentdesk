@@ -748,11 +748,25 @@ Windows 与 Linux 现在是**两个互不影响的编译分支**：`src/main.rs`
 ```bash
 sudo apt install xvfb            # 或用 AGENTDESK_XVFB 指定绝对路径
 cargo build --release
-./target/release/agentdesk --launch xterm          # 默认目标
+./target/release/agentdesk --launch xterm          # 默认：唤起即收起，不打扰你的桌面
 ./target/release/agentdesk --launch nautilus --size 1600x900
 ./target/release/agentdesk --launch xterm --no-gui # 只开 ctl 通道，不建 PiP
+./target/release/agentdesk --front                 # 启动就把窗口摆出来（自己看的时候用）
 ./target/release/agentdesk --selftest              # 7 项端到端自检
 ```
+
+**唤起即收起**：默认启动后 PiP 窗口是 unmapped 的——不弹窗、不抢焦点、不占任务栏。
+按 `Ctrl+Alt+D` 召回/收起（热键可用 `AGENTDESK_HOTKEY=ctrl+shift+j` 改），
+或者用 ctl 的 `show` / `hide`。
+
+> 为什么不是"最小化到任务栏"：实测 mutter(XWayland) 忽略 `WM_CHANGE_STATE`（ICCCM 的最小化请求），
+> 等 600ms 窗口照样 IsViewable。与其赌各家 WM 的实现，不如直接 unmap——语义确定、所有环境一致。
+> 代价是任务栏图标一起消失，召回只能靠热键/ctl。要保留任务栏图标得接 EWMH 的 `_NET_WM_STATE_HIDDEN`，
+> 这是下一步的事。
+
+**收起时一切照常**：抓帧、点击、打字、`frame` 命令全部不依赖窗口是否可见——
+它们走的是任务桌面（`:9x`）那条连接，和宿主窗口没有关系。只有"把帧贴到窗口上"这一步会跳过
+（往不可见的窗口发 1MB 级 PutImage 纯属浪费），召回时靠 Expose 用缓存的最后一帧重画，不会缺帧。
 
 ctl 协议与 Windows 完全一致（`tabs/use/click/type/key/windows/read/state/frame/quit`），
 端口落盘在 `/tmp/agentdesk/ctl_port_<pid>.txt`。
@@ -764,11 +778,25 @@ ctl 协议与 Windows 完全一致（`tabs/use/click/type/key/windows/read/state
 `PASS 点击/指针`、`PASS 非 ASCII 显式跳过`。
 判据是"链路每一段都真的动了"，不是"进程没崩"。
 
-### 11.4 已知限制（Linux）
+### 11.4 非 ASCII 输入：临时改键映射
 
-- **中文打不进去。** X 的键码表里没有汉字，`XTEST` 只能按物理键。Windows 侧靠 `WM_CHAR` 直投绕过去，
-  X11 没有对应通道。当前**显式报"跳过 N 个"**，不静默丢字；解法是剪贴板 + `Ctrl+V`，
-  或临时改键映射（`xdotool` 的做法），下一步做。
+X 没有 Windows 那种"直投字符"的通道（`WM_CHAR`），`XTEST` 只能按物理键。这里的做法和 `xdotool` 一样：
+借一个空闲键码 → 临时映射成 Unicode keysym（`0x01000000 + 码位`）→ 敲一下 → 还原。
+
+三个必须踩对的地方（都实测过）：
+
+1. **`keysyms_per_keycode` 必须原样传回服务端的值**，随手填一个数等于把整张键盘表重排，
+   之后所有字符都会错位。
+2. **Shift 不能包在 key-up 里**。上一版在抬起字母时又补按了一次 Shift，结果 Shift 卡住，
+   后面整行变成大写（`echo` → `ECHO`）。现在 Shift 只在"按下→抬起"整个键程外面包一层。
+3. **中文字体必须是等宽的**。用 `Noto Sans CJK SC`（比例字体）会让 xterm 的字形挤在一起，
+   看起来像"输入乱码"，实际是渲染问题；正确写法是 `-fa "Noto Sans Mono CJK SC"`。
+
+### 11.5 已知限制（Linux）
+
+- 非 ASCII 走的是"改键映射"路线：改映射那一瞬间，那块桌面上的输入法状态会抖一下。
+  更稳的做法是剪贴板通道（自己持有 selection 并应答 `SelectionRequest`），代价是要在桌面连接上
+  再养一个事件循环，留到下一步。
 - **裸 Xvfb 里 xterm 默认是纯黑。** 没有窗口管理器也没有 X 资源，走核心字体时"窗口在、内容全空"。
   默认目标会自动补 `-fa "DejaVu Sans Mono" -fs 12`；自己传了参数就完全按你的来。
 - **没有标签栏。** 任务切换走 ctl `use N`，窗口标题显示当前任务。Windows 那套 GDI 自绘任务栏

@@ -154,6 +154,15 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "read" => (read(app), false),
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
+        // 窗口的显示/收起。启动默认是收起的（不打扰用户），要用的时候才召回。
+        "show" => {
+            super::request_show(true);
+            ("ok show（召回 PiP 窗口）".into(), false)
+        }
+        "hide" => {
+            super::request_show(false);
+            ("ok hide（收起 PiP 窗口；抓帧与注入照旧）".into(), false)
+        }
         "quit" => ("ok bye".into(), true),
         _ => (format!("err 未知命令：{head}"), false),
     }

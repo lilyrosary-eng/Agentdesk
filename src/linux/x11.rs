@@ -51,6 +51,9 @@ pub struct Desk {
     pub h: u16,
     /// (keysym, keycode, 需不需要 Shift)
     keymap: Vec<(u32, u8, bool)>,
+    /// 服务端的 keysyms_per_keycode。改映射时必须原样传回这个数，
+    /// 否则等于把整张键盘表重排，别的键会一起坏掉。
+    per: u8,
 }
 
 impl Desk {
@@ -59,11 +62,18 @@ impl Desk {
         let s = &conn.setup().roots[screen];
         let (w, h) = (s.width_in_pixels, s.height_in_pixels);
         let root = s.root;
-        let mut d = Desk { conn, screen, root, w, h, keymap: Vec::new() };
+        let per = conn
+            .get_keyboard_mapping(conn.setup().min_keycode, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.keysyms_per_keycode)
+            .unwrap_or(1);
+        let mut d = Desk { conn, screen, root, w, h, keymap: Vec::new(), per };
         d.keymap = d.build_keymap();
         log(&format!(
-            "[x11] 桌面 {name} 已连接，{w}x{h}，键盘映射 {} 条",
-            d.keymap.len()
+            "[x11] 桌面 {name} 已连接，{w}x{h}，键盘映射 {} 条，keysyms_per_keycode={}",
+            d.keymap.len(),
+            d.per
         ));
         Ok(d)
     }
@@ -166,7 +176,13 @@ impl Desk {
     pub fn key_name(&self, name: &str, down: bool) -> Result<(), String> {
         let ks = keysym_of(name).ok_or_else(|| format!("不认识的键名：{name}"))?;
         let (code, shift) = self.lookup(ks).ok_or_else(|| format!("键盘映射里没有 {name}"))?;
-        self.emit(code, shift, down);
+        if down {
+            // 单键名（enter/tab/F1）不涉及 Shift；真需要的话由 tap 包一层
+            let _ = shift;
+            self.keycode_press(code, true);
+        } else {
+            self.keycode_press(code, false);
+        }
         let _ = self.conn.flush();
         Ok(())
     }
@@ -175,8 +191,12 @@ impl Desk {
     /// 返回 false 表示这块桌面的键盘映射里没有这个符号。
     pub fn key_sym(&self, ks: u32, down: bool) -> bool {
         match self.lookup(ks) {
-            Some((code, shift)) => {
-                self.emit(code, shift, down);
+            // 这里只发这个键本身。修饰键由调用方负责：转发真实输入时，
+            // Shift 是作为独立事件来的；自己绕 Shift 会让"按住 Shift 再按字母"变成乱码，
+            // 而且上一版在 key-up 分支里还多按了一次 Shift，导致 Shift 卡住、
+            // 后面所有字母都变大写（实测踩过）。
+            Some((code, _level)) => {
+                self.keycode_press(code, down);
                 let _ = self.conn.flush();
                 true
             }
@@ -184,18 +204,16 @@ impl Desk {
         }
     }
 
-    fn emit(&self, code: u8, shift: bool, down: bool) {
-        // Shift 要自己按下去：XTEST 只发扫描码级别的按键，不替你做修饰键推导。
-        if let Some((sc, _)) = self.lookup(0xffe1) {
-            if shift {
-                self.keycode_press(sc, down);
-            }
+    /// 敲一下（按下再抬起），需要 Shift 的话把 Shift 包在整个过程外面。
+    fn tap(&self, code: u8, shift: bool) {
+        let sc = if shift { self.lookup(0xffe1).map(|(c, _)| c) } else { None };
+        if let Some(sc) = sc {
+            self.keycode_press(sc, true);
         }
-        self.keycode_press(code, down);
-        if let Some((sc, _)) = self.lookup(0xffe1) {
-            if shift {
-                self.keycode_press(sc, !down);
-            }
+        self.keycode_press(code, true);
+        self.keycode_press(code, false);
+        if let Some(sc) = sc {
+            self.keycode_press(sc, false);
         }
     }
 
@@ -216,19 +234,86 @@ impl Desk {
                 continue;
             }
             let Some(ks) = keysym_for_char(ch) else {
-                skipped += 1;
+                // 非 ASCII（中文等）：X 的键码表里没有这个字符，XTEST 只能按物理键。
+                // 做法和 xdotool 一样——临时把一个空闲键码映射到 Unicode keysym
+                // （0x01000000 + 码位），按一下，再恢复。GTK/Qt/Electron 都认这条路。
+                if self.type_unicode(ch) {
+                    ok += 1;
+                } else {
+                    skipped += 1;
+                }
                 continue;
             };
             let Some((code, shift)) = self.lookup(ks) else {
                 skipped += 1;
                 continue;
             };
-            self.emit(code, shift, true);
-            self.emit(code, shift, false);
+            self.tap(code, shift);
             ok += 1;
         }
         let _ = self.conn.flush();
         Ok((ok, skipped))
+    }
+
+    /// 打一个 Unicode 字符：借一个空闲键码，临时改映射，按完还原。
+    ///
+    /// 为什么不开剪贴板通道：剪贴板要自己持有 selection 并应答 SelectionRequest，
+    /// 等于在桌面连接上再养一个事件循环；而改键映射是纯请求，不需要接收事件。
+    /// 代价是改映射期间那块桌面上的输入法状态会抖一下，所以只在非 ASCII 时走这条路。
+    fn type_unicode(&self, ch: char) -> bool {
+        let ks = 0x0100_0000u32 + (ch as u32);
+        let Some(code) = self.spare_keycode() else {
+            log(&format!("[input] 没有空闲键码，放弃输入 {ch:?}"));
+            return false;
+        };
+        // 先写两次同样的 keysym（第 0/1 层），避免按下时落到空层
+        let per = self.per.max(1) as usize;
+        let mut map = vec![0u32; per];
+        map[0] = ks;
+        if per > 1 {
+            map[1] = ks;
+        }
+        if self
+            .conn
+            .change_keyboard_mapping(1, code, per as u8, &map)
+            .is_err()
+        {
+            return false;
+        }
+        // 必须真的往返一次：客户端要靠 MappingNotify 才知道键盘变了
+        let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        self.keycode_press(code, true);
+        self.keycode_press(code, false);
+        let _ = self.conn.flush();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        // 还原成空映射
+        let empty = vec![0u32; per];
+        let _ = self.conn.change_keyboard_mapping(1, code, per as u8, &empty);
+        let _ = self.conn.flush();
+        true
+    }
+
+    /// 找一个当前完全没映射的键码（keysyms 全是 0）。找不到就退而求其次用最大键码。
+    fn spare_keycode(&self) -> Option<u8> {
+        let setup = self.conn.setup();
+        let min = setup.min_keycode;
+        let count = setup.max_keycode - min + 1;
+        let reply = self
+            .conn
+            .get_keyboard_mapping(min, count)
+            .ok()
+            .and_then(|c| c.reply().ok())?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+            if chunk.iter().all(|&k| k == 0) {
+                return Some(min + i as u8);
+            }
+        }
+        None
     }
 
     /// 枚举可见顶层窗口（无窗口管理器时它们直接是 root 的子窗口）。
@@ -367,6 +452,18 @@ fn keysym_for_char(ch: char) -> Option<u32> {
     None
 }
 
+/// 键名 → keysym：先按特殊键名查（enter/tab/…），再按单字符查（d / 1 / 逗号）。
+fn resolve_keysym(name: &str) -> Option<u32> {
+    if let Some(ks) = keysym_of(name) {
+        return Some(ks);
+    }
+    let mut it = name.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => keysym_for_char(c),
+        _ => None,
+    }
+}
+
 fn keysym_of(name: &str) -> Option<u32> {
     Some(match name {
         "enter" | "return" => 0xff0d,
@@ -416,12 +513,18 @@ pub struct Gui {
     pub h: u16,
     wm_delete: xproto::Atom,
     net_wm_name: xproto::Atom,
+    /// WM_CHANGE_STATE / _NET_ACTIVE_WINDOW 这类 EWMH 消息用的原子
+    wm_change_state: xproto::Atom,
+    net_active_window: xproto::Atom,
     pub closed: bool,
+    /// 窗口当前是不是真的显示着（最小化/被隐藏时为 false）。
+    /// 抓帧照旧，只是不往不可见的窗口上贴图——省一次 1MB 级的 PutImage。
+    pub viewable: bool,
     keymap: Vec<(u32, u8, bool)>,
 }
 
 impl Gui {
-    pub fn open(w: u16, h: u16, title: &str) -> Result<Gui, String> {
+    pub fn open(w: u16, h: u16, title: &str, start_hidden: bool) -> Result<Gui, String> {
         let (conn, screen) = open(None)?;
         let s = &conn.setup().roots[screen];
         let (root, depth, visual) = (s.root, s.root_depth, s.root_visual);
@@ -516,11 +619,82 @@ impl Gui {
         )
         .ok();
 
+        let wm_change_state = conn
+            .intern_atom(false, b"WM_CHANGE_STATE")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(0);
+        let net_active_window = conn
+            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(0);
+        let net_user_time = conn
+            .intern_atom(false, b"_NET_WM_USER_TIME")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(0);
+
+        // _NET_WM_USER_TIME = 0 的含义是"这次映射不是用户操作引起的"，
+        // 窗口管理器据此不会把焦点抢给新窗口。启动即最小化的意图靠它兜底。
+        if net_user_time != 0 {
+            let _ = conn.change_property32(
+                xproto::PropMode::REPLACE,
+                win,
+                net_user_time,
+                xproto::AtomEnum::CARDINAL,
+                &[0],
+            );
+        }
+
+        if start_hidden {
+            // 两套都上：WM_HINTS.initial_state = IconicState 是"希望一出来就是最小化"，
+            // 但实测 mutter(XWayland) 不认；所以下面 map 之后再补一条 WM_CHANGE_STATE，
+            // 那是真正生效的"请把它收起来"。两者同时发，各类 WM 都能覆盖。
+            // flags 位 0x2 = StateHint。
+            let hints: [u32; 9] = [0x2, 0, 3, 0, 0, 0, 0, 0, 0];
+            let wm_hints = conn
+                .intern_atom(false, b"WM_HINTS")
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+                .unwrap_or(0);
+            if wm_hints != 0 {
+                let _ = conn.change_property32(
+                    xproto::PropMode::REPLACE,
+                    win,
+                    wm_hints,
+                    wm_hints,
+                    &hints,
+                );
+            }
+        }
+
         conn.map_window(win).map_err(|e| format!("map_window 失败：{e}"))?;
         conn.flush().map_err(|e| format!("flush 失败：{e}"))?;
-        // 无 WM 时要自己抢焦点（有 WM 时这步是多余的，但无害）
-        let _ = conn.set_input_focus(xproto::InputFocus::PARENT, win, CURRENT_TIME);
-        let _ = conn.flush();
+        if start_hidden {
+            // 先等 WM 把 MapRequest 处理完（收到 MapNotify）再收起来，
+            // 否则会有一帧在屏幕上闪一下。
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_millis(600) {
+                match conn.poll_for_event() {
+                    Ok(Some(Event::MapNotify(m))) if m.window == win => break,
+                    Ok(Some(_)) => continue,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            let _ = conn.unmap_window(win);
+            let _ = conn.flush();
+        } else {
+            // 无 WM 时要自己抢焦点；有 WM 时这步多余但无害。
+            // 启动即最小化时**绝不能**调它——那正是"召唤 agent 顺手把你的窗口顶掉"的来源。
+            let _ = conn.set_input_focus(xproto::InputFocus::PARENT, win, CURRENT_TIME);
+            let _ = conn.flush();
+        }
 
         let keymap = build_keymap(&conn);
         log(&format!("[x11] PiP 窗口 0x{win:x} 已创建 {w}x{h}"));
@@ -535,9 +709,21 @@ impl Gui {
             h,
             wm_delete,
             net_wm_name,
+            wm_change_state,
+            net_active_window,
             closed: false,
+            viewable: !start_hidden,
             keymap,
         })
+    }
+
+    /// 键名 → keycode（热键注册用）。
+    pub fn keycode_of(&self, name: &str) -> Option<u8> {
+        let ks = resolve_keysym(name)?;
+        self.keymap
+            .iter()
+            .find(|(k, _, s)| *k == ks && !*s)
+            .map(|(_, c, _)| *c)
     }
 
     /// 宿主侧 keycode → keysym。`shift` 决定取第几层符号。
@@ -552,6 +738,100 @@ impl Gui {
                     .find(|(_, c, _)| *c == code)
                     .map(|(k, _, _)| *k)
             })
+    }
+
+    /// 收起窗口（对外叫"最小化"）。
+    ///
+    /// 为什么不用 ICCCM 的 WM_CHANGE_STATE：实测在 mutter(XWayland) 上发过去没反应，
+    /// 窗口照样 IsViewable（等 600ms 也不变）。与其赌各家 WM 的实现，不如直接 unmap——
+    /// 语义明确、所有环境一致，代价是任务栏图标一起消失，召回只能靠热键 / ctl show。
+    /// 想保留任务栏图标的话，接上 EWMH 的 _NET_WM_STATE_HIDDEN 是下一步的事。
+    pub fn iconify(&mut self) {
+        let _ = self.conn.unmap_window(self.win);
+        let _ = self.conn.flush();
+        self.viewable = false;
+        log("[gui] 窗口已收起（unmap；抓帧与注入不受影响）");
+    }
+
+    /// 召回窗口：先 map（可能处于 unmap 状态），再用 _NET_ACTIVE_WINDOW 请求激活。
+    /// 有些 WM 对已映射但被遮挡的窗口不会因为 map 而置顶，所以要两条一起发。
+    pub fn activate(&mut self) {
+        let _ = self.conn.map_window(self.win);
+        if self.net_active_window != 0 {
+            let ev = xproto::ClientMessageEvent::new(
+                32,
+                self.win,
+                self.net_active_window,
+                [1u32, CURRENT_TIME, 0, 0, 0],
+            );
+            let _ = self.conn.send_event(
+                false,
+                self.root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            );
+        }
+        let _ = self.conn.set_input_focus(xproto::InputFocus::PARENT, self.win, CURRENT_TIME);
+        let _ = self.conn.flush();
+        self.viewable = true;
+        log("[gui] 窗口已召回");
+    }
+
+    pub fn toggle(&mut self) {
+        if self.viewable {
+            self.iconify();
+        } else {
+            self.activate();
+        }
+    }
+
+    /// 抓一个全局热键。`mods` 是 X 的修饰位（ControlMask=4、Mod1Mask=8…），
+    /// `name` 是键名（enter/space/d 这种）。
+    ///
+    /// 要把 CapsLock/NumLock 的组合也一并抓掉，否则用户开着大写锁就按不出来。
+    pub fn grab_hotkey(&self, mods: xproto::ModMask, name: &str) -> bool {
+        let Some(ks) = resolve_keysym(name) else {
+            log(&format!("[gui] 热键名不认识：{name}"));
+            return false;
+        };
+        let Some((code, _)) = self
+            .keymap
+            .iter()
+            .find(|(k, _, s)| *k == ks && !*s)
+            .map(|(_, c, s)| (*c, *s))
+        else {
+            log(&format!("[gui] 键盘映射里没有 {name}"));
+            return false;
+        };
+        let mut ok = true;
+        for extra in [
+            xproto::ModMask::default(),
+            xproto::ModMask::LOCK,
+            xproto::ModMask::M2,
+            xproto::ModMask::LOCK | xproto::ModMask::M2,
+        ] {
+            if self
+                .conn
+                .grab_key(
+                    false,
+                    self.root,
+                    mods | extra,
+                    code,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )
+                .is_err()
+            {
+                ok = false;
+            }
+        }
+        let _ = self.conn.flush();
+        if ok {
+            log(&format!("[gui] 已抓热键 mods={mods:?} key={name}(code={code})"));
+        } else {
+            log(&format!("[gui] 热键 {name} 抓取失败（多半被别的程序占了）"));
+        }
+        ok
     }
 
     pub fn set_title(&self, title: &str) {

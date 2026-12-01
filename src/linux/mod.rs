@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use x11rb::protocol::xproto;
+
 use crate::util::log;
 
 type DeskRef = Arc<Mutex<x11::Desk>>;
@@ -62,6 +64,8 @@ static PH: AtomicUsize = AtomicUsize::new(760);
 static DESK_W: AtomicUsize = AtomicUsize::new(1600);
 static DESK_H: AtomicUsize = AtomicUsize::new(900);
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// ctl 请求显示/收起窗口：0 不动，1 召回，2 收起。主线程每轮消费一次。
+static SHOW_REQ: AtomicUsize = AtomicUsize::new(0);
 
 pub fn run() {
     crate::util::init();
@@ -74,6 +78,7 @@ pub fn run() {
     let mut selftest = false;
     let mut size: Option<(u32, u32)> = None;
     let mut no_gui = false;
+    let mut front = false;
     let mut after_launch = false;
 
     let mut i = 0;
@@ -115,8 +120,10 @@ pub fn run() {
             }
             "--selftest" => selftest = true,
             "--no-gui" => no_gui = true,
+            // 默认"唤起即最小化"：不弹窗、不抢焦点。--front 是给你自己看的时候用的。
+            "--front" => front = true,
             // 兼容 Windows 侧参数：Linux 上没有对应行为，收了别报错，也别透传
-            "--front" | "--thumb" | "--pw" => {}
+            "--thumb" | "--pw" => {}
             _ if after_launch && !a.starts_with("--") => extra.push(a.clone()),
             _ => log(&format!("[main] 忽略未知参数 {a}")),
         }
@@ -147,13 +154,37 @@ pub fn run() {
         log("[main] --no-gui：不建 PiP 窗口，只提供 ctl 通道");
         None
     } else {
-        match x11::Gui::open(pw as u16, ph as u16, "AgentDesk") {
+        match x11::Gui::open(pw as u16, ph as u16, "AgentDesk", !front) {
             Ok(g) => Some(g),
             Err(e) => {
                 log(&format!("[main] PiP 建不出来（{e}）——降级为无窗口模式，ctl 仍可用"));
                 None
             }
         }
+    };
+
+    // 全局热键：默认 Ctrl+Alt+D 召回/收起。抓不到（被别的程序占了）就降级为
+    // "只能通过 ctl show/hide 或窗口管理器切换"，并明确写进日志。
+    let (hk_mods, hk_code) = if let Some(g) = gui.as_ref() {
+        let (mods, key) = parse_hotkey(
+            &std::env::var("AGENTDESK_HOTKEY").unwrap_or_else(|_| "ctrl+alt+d".into()),
+        );
+        match g.keycode_of(&key) {
+            Some(code) => {
+                g.grab_hotkey(mods, &key);
+                (Some(mods), Some(code))
+            }
+            None => {
+                log(&format!("[gui] 热键键名 {key} 在本机键盘映射里找不到"));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let hotkey = match (hk_mods, hk_code) {
+        (Some(m), Some(c)) => Some((m, c)),
+        _ => None,
     };
 
     let mut tasks = Vec::new();
@@ -188,7 +219,13 @@ pub fn run() {
                 events.push(ev);
             }
             for ev in events {
-                handle_event(&app, g, ev);
+                handle_event(&app, g, ev, hotkey);
+            }
+            // ctl 发来的显示/收起请求
+            match SHOW_REQ.swap(0, Ordering::Relaxed) {
+                1 => g.activate(),
+                2 => g.iconify(),
+                _ => {}
             }
             if g.closed {
                 log("[main] PiP 窗口被关闭，退出");
@@ -246,8 +283,13 @@ pub fn run() {
                     };
                     if changed {
                         if let Some(g) = gui.as_ref() {
-                            let dst = x11::fit_rect(g.w, g.h, shot.w as u16, shot.h as u16);
-                            g.blit(shot.w, shot.h, &shot.data, dst);
+                            // 最小化时不贴图：抓帧必须继续（ctl frame / agent 观察都靠它），
+                            // 但往一个不可见的窗口上发 1MB 级 PutImage 纯属浪费。
+                            // 召回时 Expose 会拿 last 重画，不会缺帧。
+                            if g.viewable {
+                                let dst = x11::fit_rect(g.w, g.h, shot.w as u16, shot.h as u16);
+                                g.blit(shot.w, shot.h, &shot.data, dst);
+                            }
                         }
                         last_sent = Some((shot.w as u16, shot.h as u16, shot.data.clone()));
                         sent_frames += 1;
@@ -288,9 +330,23 @@ pub fn run() {
     log("[main] 已退出");
 }
 
-fn handle_event(app: &Arc<Mutex<App>>, gui: &mut x11::Gui, ev: x11rb::protocol::Event) {
+fn handle_event(
+    app: &Arc<Mutex<App>>,
+    gui: &mut x11::Gui,
+    ev: x11rb::protocol::Event,
+    hotkey: Option<(xproto::ModMask, u8)>,
+) {
     use x11rb::protocol::Event;
     match ev {
+        Event::MapNotify(_) => gui.viewable = true,
+        Event::UnmapNotify(_) => gui.viewable = false,
+        Event::Error(e) => {
+            // 抓热键被占用之类会以 X 错误的形式回来，别静默吞掉
+            log(&format!(
+                "[gui] X 错误：code={} major={} minor={}",
+                e.error_code, e.major_opcode, e.minor_opcode
+            ));
+        }
         Event::Expose(e) => {
             if e.count == 0 {
                 // 重画：把缓存最后一帧再贴一次。必须**先取数据、后贴**，
@@ -312,7 +368,18 @@ fn handle_event(app: &Arc<Mutex<App>>, gui: &mut x11::Gui, ev: x11rb::protocol::
             gui.w = e.width;
             gui.h = e.height;
         }
-        Event::KeyPress(e) => forward_key(app, gui, e.detail, e.state.bits(), true),
+        Event::KeyPress(e) => {
+            // 全局热键：抓在 root 上，事件里的 window 是 root，和窗口内的按键区分开
+            if let Some((mods, code)) = hotkey {
+                let mask = xproto::ModMask::CONTROL | xproto::ModMask::M1;
+                let _ = mask;
+                if e.detail == code && (e.state.bits() & 0x0f) == mods.into() {
+                    gui.toggle();
+                    return;
+                }
+            }
+            forward_key(app, gui, e.detail, e.state.bits(), true)
+        }
         Event::KeyRelease(e) => forward_key(app, gui, e.detail, e.state.bits(), false),
         Event::ButtonPress(e) => {
             let (x, y) = (e.event_x as i32, e.event_y as i32);
@@ -495,6 +562,28 @@ pub fn set_active(i: usize) {
     ACTIVE.store(i, Ordering::Relaxed);
 }
 
+/// 解析 "ctrl+alt+d" 这种写法。认的修饰键：ctrl/control、alt/meta、shift、super/win。
+pub fn parse_hotkey(spec: &str) -> (xproto::ModMask, String) {
+    let mut mods = xproto::ModMask::default();
+    let mut key = String::from("d");
+    for tok in spec.split('+') {
+        let t = tok.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "" => {}
+            "ctrl" | "control" => mods |= xproto::ModMask::CONTROL,
+            "alt" | "meta" => mods |= xproto::ModMask::M1,
+            "shift" => mods |= xproto::ModMask::SHIFT,
+            "super" | "win" | "mod4" => mods |= xproto::ModMask::M4,
+            other => key = other.to_string(),
+        }
+    }
+    (mods, key)
+}
+
+pub fn request_show(show: bool) {
+    SHOW_REQ.store(if show { 1 } else { 2 }, Ordering::Relaxed);
+}
+
 pub fn pip_client() -> (u16, u16) {
     (
         PW.load(Ordering::Relaxed) as u16,
@@ -596,13 +685,24 @@ fn selftest_run(exe: &str) -> i32 {
     let ptr = xs.pointer();
     say(ptr == (200, 200), "点击/指针", format!("指针停在 {ptr:?}"));
 
+    // 非 ASCII：要么真的注进去了（画面必须变），要么显式报"跳过"。
+    // 不允许"声称成功了但画面没动"——那是 silent lie，比丢字更坏。
+    let before = xs.grab().ok();
     match xs.type_text("中文") {
-        Ok((ok, skipped)) => say(
-            ok == 0 && skipped == 2,
-            "非 ASCII 显式跳过",
-            format!("ok={ok} skipped={skipped}"),
-        ),
-        Err(e) => say(false, "非 ASCII 显式跳过", e),
+        Ok((ok, skipped)) => {
+            std::thread::sleep(Duration::from_millis(500));
+            let changed = match (&before, xs.grab().ok()) {
+                (Some(a), Some(b)) => diff_ratio(a, &b) > 0.0002,
+                _ => false,
+            };
+            let good = if ok > 0 { changed } else { skipped == 2 };
+            say(
+                good,
+                "非 ASCII 注入",
+                format!("ok={ok} skipped={skipped} 画面变化={changed}"),
+            );
+        }
+        Err(e) => say(false, "非 ASCII 注入", e),
     }
 
     let _ = child.kill();
