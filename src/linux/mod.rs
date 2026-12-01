@@ -18,6 +18,7 @@
 //! 2. **没有窗口消息就没有免费的重绘通知**，画面变化只能靠轮询抓帧，
 //!    于是"什么时候抓、抓了要不要发"必须自己算，否则 PiP 会变成一台抽水机。
 
+pub mod a11y;
 pub mod ctl;
 pub mod http;
 pub mod x11;
@@ -48,6 +49,19 @@ pub struct Task {
 }
 
 impl Task {
+    /// 这块桌面上的进程 pid（目标程序 + --spawn 的同显示进程）。
+    /// 语义快照靠它把"用户的应用"和"我们的应用"分开——无障碍总线是全用户共享的。
+    pub fn pids(&self) -> Vec<u32> {
+        let mut v = Vec::new();
+        if let Some(c) = self.child.as_ref() {
+            v.push(c.id());
+        }
+        for c in self.spawns.iter() {
+            v.push(c.id());
+        }
+        v
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.desk.size.0 as u16, self.desk.size.1 as u16)
     }
@@ -200,6 +214,9 @@ pub fn run() {
         (Some(m), Some(c)) => Some((m, c)),
         _ => None,
     };
+
+    // 必须在 spawn 之前：GTK 在启动时才决定要不要接 AT-SPI（晚一步就得重启应用）
+    a11y::ensure_enabled();
 
     let mut tasks = Vec::new();
     for id in 0..task_count {

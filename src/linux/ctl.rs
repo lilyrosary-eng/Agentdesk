@@ -15,8 +15,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use super::a11y::El;
 use super::{active_index, pip_client, set_active, App};
 use crate::util::log;
+
+/// 最近一次 snapshot 的结果。`@eN` 就是这个表里的下标 +1。
+/// 和 agent-browser 一样：**引用只对那一次快照有效**，页面/界面变了要重新 snapshot。
+static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
@@ -154,6 +159,8 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "read" => (read(app), false),
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
+        "snapshot" => (snapshot(app), false),
+        "focus" => (focus_el(arg, app), false),
         // 窗口的显示/收起。启动默认是收起的（不打扰用户），要用的时候才召回。
         "show" => {
             super::request_show(true);
@@ -210,7 +217,88 @@ fn tabs(app: &Arc<Mutex<App>>) -> String {
     s
 }
 
+/// 语义快照：把桌面读成"带编号的可点元素"。
+/// 输出刻意紧凑——每行一条，agent 直接照编号下手，不用猜坐标、不用看像素。
+fn snapshot(app: &Arc<Mutex<App>>) -> String {
+    let pids = {
+        let a = app.lock().unwrap();
+        if a.tasks.is_empty() {
+            return "err 没有任务".into();
+        }
+        let idx = active_index().min(a.tasks.len() - 1);
+        a.tasks[idx].pids()
+    };
+    match super::a11y::snapshot(&pids, 120) {
+        Ok(list) => {
+            let mut s = format!(
+                "共 {} 个元素（@eN 只对这次快照有效；界面变了要重新 snapshot）\n",
+                list.len()
+            );
+            for el in &list {
+                let (x, y, w, h) = el.rect;
+                let pad = "  ".repeat(el.depth.min(6));
+                let act = if el.actions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {{{}}}", el.actions.join(","))
+                };
+                s.push_str(&format!(
+                    "@e{} {pad}{} \"{}\" ({x},{y} {w}x{h}){act}\n",
+                    el.idx, el.role, el.name
+                ));
+            }
+            *REFS.lock().unwrap() = list;
+            s.trim_end().to_string()
+        }
+        Err(e) => format!("err {e}"),
+    }
+}
+
+fn ref_of(arg: &str) -> Option<usize> {
+    let t = arg.trim();
+    let t = t.strip_prefix('@').unwrap_or(t);
+    let n = t.strip_prefix('e').unwrap_or(t);
+    n.parse::<usize>().ok().filter(|v| *v >= 1)
+}
+
+fn focus_el(arg: &str, _app: &Arc<Mutex<App>>) -> String {
+    let Some(n) = ref_of(arg) else {
+        return "err 用法：focus @e3".into();
+    };
+    let el = {
+        let r = REFS.lock().unwrap();
+        r.iter().find(|e| e.idx == n).cloned()
+    };
+    let Some(el) = el else {
+        return format!("err 没有 @e{n}（先 snapshot）");
+    };
+    if super::a11y::grab_focus(&el) {
+        format!("ok 已聚焦 {}「{}」", el.role, el.name)
+    } else {
+        format!("err 聚焦失败：{}「{}」", el.role, el.name)
+    }
+}
+
 fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    // 语义点击：click @e3 —— 按元素身份下手，不碰坐标
+    if arg.trim().starts_with('@') {
+        let Some(n) = ref_of(arg) else {
+            return "err 用法：click @e3".into();
+        };
+        let el = {
+            let r = REFS.lock().unwrap();
+            r.iter().find(|e| e.idx == n).cloned()
+        };
+        let Some(el) = el else {
+            return format!("err 没有 @e{n}（先 snapshot）");
+        };
+        if super::a11y::do_action(&el) {
+            return format!("ok 触发 {}「{}」的动作", el.role, el.name);
+        }
+        // 没有可执行动作就退到"点几何中心"——两条都失败才算真失败
+        let (x, y) = el.center();
+        return click_xy(x, y, app, format!("{}「{}」中心", el.role, el.name));
+    }
     let nums: Vec<i32> = arg
         .split_whitespace()
         .filter_map(|v| v.parse::<i32>().ok())
@@ -238,7 +326,42 @@ fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
     format!("ok click ({cx},{cy}) → 桌面 ({x},{y})")
 }
 
+/// 桌面坐标直点（语义点击的兜底路径）。
+fn click_xy(x: i32, y: i32, app: &Arc<Mutex<App>>, what: String) -> String {
+    let Some((xs, _, _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    d.move_to(x, y);
+    d.button(1, true);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    d.button(1, false);
+    format!("ok 点中 {what} ({x},{y})")
+}
+
 fn type_text(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    // type @e3 hello —— 先聚焦那个控件再打字
+    let (arg, focus) = match arg.split_once(' ') {
+        Some((head, rest)) if head.starts_with('@') => (rest, ref_of(head)),
+        _ => (arg, None),
+    };
+    if let Some(n) = focus {
+        let el = {
+            let r = REFS.lock().unwrap();
+            r.iter().find(|e| e.idx == n).cloned()
+        };
+        match el {
+            Some(el) => {
+                if !super::a11y::grab_focus(&el) {
+                    return format!("err 聚焦 @e{n} 失败");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            None => return format!("err 没有 @e{n}（先 snapshot）"),
+        }
+    }
     let s = unquote(arg);
     let Some((xs, _, _)) = active_of(app) else {
         return "err 没有任务".into();
