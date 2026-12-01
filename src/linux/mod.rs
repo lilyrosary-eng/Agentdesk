@@ -411,7 +411,9 @@ fn spawn_task(id: usize, exe: &str, extra: &[String], spawns: &[String]) -> Opti
         extra.to_vec()
     };
 
-    let child = match Command::new(exe)
+    let mut cmd = Command::new(exe);
+    xvfb::die_with_parent(&mut cmd);
+    let child = match cmd
         .args(&args)
         .env("DISPLAY", &desk.name)
         .env_remove("WAYLAND_DISPLAY")
@@ -436,7 +438,9 @@ fn spawn_task(id: usize, exe: &str, extra: &[String], spawns: &[String]) -> Opti
 
     let mut sp = Vec::new();
     for s in spawns {
-        match Command::new(s)
+        let mut c2 = Command::new(s);
+        xvfb::die_with_parent(&mut c2);
+        match c2
             .env("DISPLAY", &desk.name)
             .env_remove("WAYLAND_DISPLAY")
             .stdout(Stdio::null())

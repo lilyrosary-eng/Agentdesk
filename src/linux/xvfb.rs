@@ -10,6 +10,7 @@
 //! 用 `-noreset` 是必须的：默认的 reset 行为会在最后一个客户端断开时
 //! 把整块显示重置，窗口全没。`-nolisten tcp` 保证不对外开端口。
 
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -18,6 +19,33 @@ use std::time::{Duration, Instant};
 use crate::util::log;
 
 static NEXT_NUM: AtomicU32 = AtomicU32::new(90);
+
+// PR_SET_PDEATHSIG：父进程一死，内核给子进程发指定信号。
+// 没有它的话，agentdesk 被 SIGKILL/SIGTERM 干掉时，Xvfb 和桌面里的程序会全部留成孤儿
+// （实测：pkill 掉主进程后残留 7 个 Xvfb，还占着显示号）。
+// 这就是 Windows 侧 Job Object 的 Linux 对应物——同样的坑，两边都要堵。
+const PR_SET_PDEATHSIG: i32 = 1;
+const SIGKILL: i32 = 9;
+
+extern "C" {
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn getppid() -> i32;
+}
+
+/// 在 fork 之后、exec 之前跑：把"父死子亡"挂上，并补一个竞态检查
+/// （fork 到 prctl 之间父进程可能已经死了，那时 PDEATHSIG 不会再触发）。
+pub fn die_with_parent(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            prctl(PR_SET_PDEATHSIG, SIGKILL as usize, 0, 0, 0);
+            if getppid() == 1 {
+                // 已经被 init 收养，说明父进程在 fork 后就没了
+                std::process::exit(1);
+            }
+            Ok(())
+        });
+    }
+}
 
 pub struct Desk {
     pub num: u32,
@@ -39,6 +67,19 @@ impl Desk {
             let sock = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
             if !lock.exists() && !sock.exists() {
                 return Some(n);
+            }
+            // 有残留：能连上才是真被占；连不上就是上次被强杀留下的空壳（socket 文件还在，
+            // 但服务端早没了）。这种壳不清掉的话，显示号会一个个被吃掉。
+            if sock.exists() {
+                match std::os::unix::net::UnixStream::connect(&sock) {
+                    Ok(_) => continue,
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&sock);
+                        let _ = std::fs::remove_file(&lock);
+                        log(&format!("[xvfb] 清掉 :{n} 的残留 socket（上次被强杀留下的）"));
+                        return Some(n);
+                    }
+                }
             }
         }
         None
@@ -88,7 +129,9 @@ impl Desk {
         let name = format!(":{num}");
         log(&format!("[xvfb] 启动 {name} ({w}x{h}) ← {}", bin.display()));
 
-        let child = Command::new(&bin)
+        let mut cmd = Command::new(&bin);
+        die_with_parent(&mut cmd);
+        let child = cmd
             .arg(&name)
             .arg("-screen")
             .arg("0")
