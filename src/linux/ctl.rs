@@ -42,7 +42,7 @@ static ALLOW_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
-const MAX_CONN: usize = 8;
+const MAX_CONN: usize = 32;
 
 /// 回执结束标记。客户端读到以它开头的行就知道这条命令回执完整了。
 pub const END_MARK: &str = "<END:agentdesk>";
@@ -145,7 +145,16 @@ pub fn serve(app: Arc<Mutex<App>>) {
         {
             let mut n = live.lock().unwrap();
             if *n >= MAX_CONN {
+                // 不能一声不吭把连接丢掉：客户端只会看到 BrokenPipe，
+                // 查半天以为是网络问题。给一条带 END 的明确回执再关。
                 log(&format!("[ctl] 连接数已达上限 {MAX_CONN}，拒绝新连接"));
+                let mut s = s;
+                use std::io::Write;
+                let _ = write!(
+                    s,
+                    "err 连接数已达上限 {MAX_CONN}；请复用连接（with Desk() batch）或稍后重试\n{END_MARK}\n"
+                );
+                let _ = s.flush();
                 continue;
             }
             *n += 1;

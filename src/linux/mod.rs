@@ -98,6 +98,23 @@ unsafe extern "C" {
 }
 
 pub fn run() {
+    // --help 不该先写日志、更不该建桌面。放在 init 之前。
+    let argv0: Vec<String> = std::env::args().skip(1).collect();
+    if argv0.iter().any(|a| a == "--help" || a == "-h") {
+        println!("AgentDesk 0.1.0 (Linux)\n\
+  --session NAME        实例隔离（帧/轨迹/凭据分目录，端口顺延）\n\
+  --tasks N             一块桌面里起 N 个任务（最多 6）\n\
+  --launch EXE          目标程序（默认 xterm）\n\
+  --browser URL         用 Edge 打开页面，启用 CDP 语义层\n\
+  --no-gui              不建 PiP 窗口、不抓热键，纯后台 ctl 通道\n\
+  --serve PORT           HTTP 无窗口预览（MJPEG）\n\
+  --selftest             端到端自检\n\
+  --ctltest / --envtest  控制通道 / 环境隔离自检\n\
+  --a11y                 会话级无障碍开关（同时只允一个实例）\n\
+  --help                 本帮助\n\
+控制端：python3 tools/agentdesk.py help（连上实例后看 26 条命令）");
+        return;
+    }
     crate::util::init();
     // 让 pkill 也能走正常收尾（还原无障碍开关、回收子进程）
     unsafe {
