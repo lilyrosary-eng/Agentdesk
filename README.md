@@ -800,6 +800,17 @@ cargo build --release
 file:///tmp/ad_test.html | CLICKED:浏览器里打字
 ```
 
+**ctl 也要鉴权**（P0-3）：启动后随机 token 写到 `/tmp/agentdesk/ctl_token_<pid>.txt`（权限 600），
+并打进日志；每条 TCP 连接**首行**必须发 `auth <token>`。之前 ctl 端口对本地任意进程裸开，
+任何脚本都能发 `click`——门锁了窗户开着，这个洞补上了。
+
+**`@eN` 跨快照稳定**：页面里用 WeakMap 把元素绑到持久编号，元素不变编号就不变；
+消失的编号不复用。agent 可以缓存计划，不必每次快照后重排指令。
+
+**穿透 shadow DOM 与同源 iframe**：`querySelectorAll` 不进这两个根，
+真实页面里按钮藏在里面就等于看不见。现在递归收集（最多 5 层，仅同源）。
+实测：影子按钮 → title `SHADOW_CLICKED`；iframe 里的按钮 → `IFRAME_CLICKED`。
+
 **快照带状态**，一次就够 agent 判断要不要点，不用反复试：
 
 ```
@@ -809,7 +820,7 @@ file:///tmp/ad_test.html | CLICKED:浏览器里打字
 状态位：`disabled` / `checked` / `unchecked` / `expanded=..` / `focus` / `offscreen` / `val=..`。
 
 **`snapshot full`** 额外展开标题、label、列表项等结构节点（默认只给可交互的）。
-注意 `@eN` 只对**那一次**快照有效——`full` 会重新编号。
+`full` 不改变已有元素的编号（`@eN` 跨快照稳定），只会多展开结构节点。
 
 **手工钉坐标**：`pin <x> <y> [标签]` 把一个屏幕上的点变成 `@eN`，之后照编号点。
 坐标是页面内 client 坐标，点击时走 `document.elementFromPoint`，所以钉在控件上就等价于点控件。
@@ -866,6 +877,9 @@ ok 点了 button
 |---|---|
 | 整页快照 | 4012 |
 | 无变化的 diff | **35** |
+
+**回归脚本**：`tools/selftest.sh` 一条命令跑完：两端编译、Linux 端到端自检、
+ctl 鉴权三态、CDP 快照/输入/策略/稳定编号/trace、进程与会话清理。
 
 **开销实测**（本地回环，取 5 次平均）：
 

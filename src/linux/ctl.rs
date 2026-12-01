@@ -70,9 +70,20 @@ pub fn serve(app: Arc<Mutex<App>>) {
     let dir = crate::util::dir();
     let who = std::process::id();
     let _ = std::fs::write(dir.join(format!("ctl_port_{who}.txt")), addr.as_bytes());
+
+    // P0-3：ctl 才是真正驱动桌面的通道，不能裸着。
+    // token 落盘给 agent 读取，同时打进日志（本机用户自己能看到）。
+    let token = super::http::make_token();
+    let token_file = dir.join(format!("ctl_token_{who}.txt"));
+    let _ = std::fs::write(&token_file, token.as_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600));
+    }
     log(&format!(
-        "[ctl] 就绪 tcp://{addr}（端口记录在 {}）",
-        dir.display()
+        "[ctl] 就绪 tcp://{addr}，首行需发 `auth {token}`（token 文件 {}，权限 600）",
+        token_file.display()
     ));
 
     let live = Arc::new(Mutex::new(0usize));
@@ -91,8 +102,9 @@ pub fn serve(app: Arc<Mutex<App>>) {
         }
         let app = app.clone();
         let live2 = live.clone();
+        let tk = token.clone();
         std::thread::spawn(move || {
-            handle(s, app);
+            handle(s, app, &tk);
             *live2.lock().unwrap() -= 1;
         });
     }
@@ -112,7 +124,7 @@ fn chrono_stamp() -> String {
     )
 }
 
-fn handle(stream: TcpStream, app: Arc<Mutex<App>>) {
+fn handle(stream: TcpStream, app: Arc<Mutex<App>>, token: &str) {
     let peer = stream
         .peer_addr()
         .map(|a| a.to_string())
@@ -127,6 +139,26 @@ fn handle(stream: TcpStream, app: Arc<Mutex<App>>) {
     };
     let mut rd = BufReader::new(stream);
     let mut line = String::new();
+
+    // 鉴权握手：第一条必须是 `auth <token>`（或裸 token）。
+    // 不放在每条命令里，是为了让现有脚本只加一行就能用。
+    line.clear();
+    match rd.read_line(&mut line) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(_) => return,
+    }
+    let first = line.trim();
+    let supplied = first.strip_prefix("auth ").unwrap_or(first);
+    if supplied != token {
+        let _ = out.write_all("err 需要 auth <token>；token 在启动日志或 /tmp/agentdesk/ctl_token_<pid>.txt\n".as_bytes());
+        let _ = out.flush();
+        log(&format!("[ctl] 拒绝未授权连接 {peer}"));
+        return;
+    }
+    let _ = out.write_all(b"ok authenticated\n");
+    let _ = out.flush();
+
     loop {
         line.clear();
         match rd.read_line(&mut line) {
@@ -327,7 +359,7 @@ fn snapshot(record: bool, full: bool, app: &Arc<Mutex<App>>) -> String {
                 if record {
                     *LAST_SNAP.lock().unwrap() = txt.clone();
                 }
-                return format!("[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot\n{txt}");
+                return format!("[页面语义] @eN 跨快照稳定（页面元素消失后编号不复用）；DOM 变了重新 snapshot\n{txt}");
             }
             Err(e) => return format!("err CDP 取页面失败：{e}"),
         }
@@ -390,7 +422,7 @@ fn pin(arg: &str, app: &Arc<Mutex<App>>) -> String {
         super::cdp::json_str(&label)
     );
     match cdp_eval(app, &expr) {
-        Ok(t) => format!("{t}（要看到它请重新 snapshot）"),
+        Ok(t) => t,
         Err(e) => format!("err {e}"),
     }
 }

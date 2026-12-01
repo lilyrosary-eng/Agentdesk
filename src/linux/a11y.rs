@@ -28,6 +28,7 @@ pub struct El {
     pub actionable: bool,
 }
 
+#[allow(dead_code)]
 impl El {
     pub fn center(&self) -> (i32, i32) {
         let (x, y, w, h) = self.rect;
@@ -165,6 +166,7 @@ fn list_buses(addr: &str) -> Vec<String> {
 }
 
 /// 解析 `([(':1.2', objectpath '/x'), (':1.2', '/y')],)` 这种返回。
+#[allow(dead_code)]
 fn parse_children(raw: &str, default_bus: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for chunk in raw.split("), (").collect::<Vec<_>>() {
@@ -241,6 +243,7 @@ fn last_u32(raw: &str) -> Option<u32> {
 struct Raw {
     path: String,
     parent: String,
+    #[allow(dead_code)]
     index: i32,
     ifaces: Vec<String>,
     name: String,
