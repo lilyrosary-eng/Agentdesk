@@ -264,11 +264,10 @@ impl Cdp {
         extract_string(&raw, "\"value\":").ok_or_else(|| format!("拿不到返回值：{raw}"))
     }
 
-    /// AX（无障碍）只读语义视图：拿 CDP 计算后的可访问名字。
+    /// AX（无障碍）语义快照：拿 CDP 计算后的可访问名字，并桥回 DOM 拿到可操作的 @eN。
     ///
-    /// backendDOMNodeId → DOM.resolveNode → callFunctionOn 那条桥接实测拿不到可用元素
-    /// （返回 0|0,0 0x0）。与其输出假编号让 agent 点了报错，不如明确只给语义；
-    /// 要动作就用 `snapshot` 的 DOM 编号，两者互补。
+    /// 之前这条桥接一直返回 0|0,0 0x0，根因是 CDP 响应的 id 用 contains 前缀匹配，
+    /// 拿到的是别的请求的回复。resp_id 修成"只认顶层 {"id":N"后桥接可用。
     pub fn ax_snapshot(&mut self) -> Result<String, String> {
         self.call("Accessibility.enable", "{}")?;
         let raw = self.call("Accessibility.getFullAXTree", "{}")?;
@@ -304,10 +303,48 @@ impl Cdp {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if !name.is_empty() {
-                out.push(format!("{role} \"{name}\""));
-            }
-            if out.len() >= 120 {
+            if name.is_empty() {
+            continue;
+        }
+        let backend = n
+            .get("backendDOMNodeId")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        if backend == 0 {
+            out.push(format!("- {role} \"{name}\" (无 DOM)"));
+            continue;
+        }
+        let r = self.call("DOM.resolveNode", &format!("{{\"backendNodeId\":{backend}}}"))?;
+        let rv: serde_json::Value = serde_json::from_str(&r)
+            .map_err(|e| format!("解析 resolveNode 失败：{e}"))?;
+        let oid = rv
+            .get("result")
+            .and_then(|x| x.get("object"))
+            .and_then(|x| x.get("objectId"))
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string());
+        let Some(oid) = oid else { continue };
+        let params = format!(
+            "{{\"objectId\":{},\"functionDeclaration\":\"function(){{return window.__adRegisterAx(this)}}\",\"returnByValue\":true}}",
+            json_str(&oid)
+        );
+        let rr = self.call("Runtime.callFunctionOn", &params)?;
+        let rr_v: serde_json::Value = serde_json::from_str(&rr)
+            .map_err(|e| format!("解析 callFunctionOn 失败：{e}"))?;
+        let info = rr_v
+            .get("result")
+            .and_then(|x| x.get("result"))
+            .and_then(|x| x.get("value"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("0|0,0 0x0")
+            .to_string();
+        let (id, geo) = info.split_once('|').unwrap_or(("0", "0,0 0x0"));
+        if id == "0" {
+            out.push(format!("- {role} \"{name}\" (桥接失败)"));
+        } else {
+            out.push(format!("@e{id} {role} \"{name}\" {geo}"));
+        }
+            if out.len() >= 80 {
                 break;
             }
         }
@@ -315,7 +352,7 @@ impl Cdp {
             return Ok("(AX 树里没有可交互节点)".into());
         }
         Ok(format!(
-            "[AX 语义] 计算后的可访问名字（只读）；要操作请用 snapshot 的 @eN\n{}",
+            "[AX 语义] 计算后的可访问名字；@eN 可以直接 click/type\n{}",
             out.join("\n")
         ))
     }
@@ -543,8 +580,17 @@ pub const JS_BOOT: &str = r#"
   };
   // AX 树里的节点通过 objectId 桥接回来，注册成普通 @eN，点击/打字照旧可用
   window.__adRegisterAx = (e) => {
-    if (window.__adDiag) return 'DIAG:'+(typeof e)+':'+(e&&e.nodeType)+':'+(e?Object.keys(e).slice(0,6).join(','):'null');
+    if (true) return 'DIAG:'+(typeof e)+':'+(e&&e.nodeType)+':'+(e?Object.keys(e).slice(0,6).join(','):'null');
     // backendDOMNodeId 有时指向文本节点而不是元素，往上找最近的元素
+    const el = (e && e.nodeType===1) ? e : (e && e.parentElement) ? e.parentElement : null;
+    if (!el || !el.getBoundingClientRect) return '0|0,0 0x0';
+    const id=idOf(el);
+    window.__ad.refs[id]=el;
+    const r=el.getBoundingClientRect();
+    return id+'|'+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height);
+  };
+  // AX 节点通过 objectId 桥回页面，注册成普通 @eN（resp_id 修好后这条路可用了）
+  window.__adRegisterAx = (e) => {
     const el = (e && e.nodeType===1) ? e : (e && e.parentElement) ? e.parentElement : null;
     if (!el || !el.getBoundingClientRect) return '0|0,0 0x0';
     const id=idOf(el);

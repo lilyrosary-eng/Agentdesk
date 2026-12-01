@@ -835,8 +835,12 @@ DOM 快照:  @e1 div "点我"
 AX 快照:   button "带标签的按钮"      ← aria-labelledby 的计算结果
 ```
 
-**刻意只读**：`backendDOMNodeId → DOM.resolveNode → callFunctionOn` 那条桥接实测拿不到可用元素
-（返回 `0|0,0 0x0`），与其输出假编号让 agent 点了报错，不如只给语义；操作仍用 `snapshot` 的 `@eN`。
+桥接路径：`backendDOMNodeId → DOM.resolveNode → callFunctionOn → __adRegisterAx`，
+拿到的 `@eN` 和 DOM 快照共用一套编号，可以直接 `click` / `type`。
+
+> 两个血案：① CDP 响应 id 用 `contains` 前缀匹配会把 id=15/100 当成 id=1，
+> 拿到别的请求结果（已加单测钉住）；② `Runtime.callFunctionOn` 把 objectId
+> 绑到 **`this`**，不是第一个参数——写成 `function(e){...}` 时 e 恒为 undefined。
 
 **快照带状态**，一次就够 agent 判断要不要点，不用反复试：
 

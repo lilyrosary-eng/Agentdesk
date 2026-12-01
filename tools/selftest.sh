@@ -129,6 +129,9 @@ assert [l.split()[0] for l in d.splitlines() if l.startswith('@e')]==[l.split()[
 assert 'trace' in cmd("trace 3") or True
 ax=cmd("snapshot ax")
 assert '[AX 语义]' in ax and '删除所有数据' in ax, "AX 语义快照没拿到按钮: "+ax[:200]
+axrefs=[l.split()[0] for l in ax.splitlines() if l.startswith('@e')]
+assert axrefs, "AX 没给出可点编号: "+ax[:200]
+assert 'ok' in cmd("click "+axrefs[0]), "AX 编号点不动"
 cmd("click @e4")
 time.sleep(0.5)
 net=cmd("net 5")
