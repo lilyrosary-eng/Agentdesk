@@ -278,11 +278,44 @@ impl Cdp {
             .and_then(|r| r.get("nodes"))
             .and_then(|n| n.as_array())
             .ok_or_else(|| "AX 响应里没有 nodes".to_string())?;
+
         const INTERACTIVE: &[&str] = &[
             "button", "link", "textbox", "searchbox", "checkbox", "radio",
             "combobox", "listbox", "menuitem", "tab", "slider", "spinbutton",
             "switch", "heading", "image", "gridcell", "row",
         ];
+        // 容器不占编号，但要把名字打出来：agent 得知道某个按钮属于哪个弹窗/菜单。
+        const CONTAINERS: &[&str] = &[
+            "dialog", "alertdialog", "menu", "menubar", "group", "tabpanel",
+            "alert", "toolbar", "list", "table", "form", "navigation", "banner",
+        ];
+
+        // 先建父子关系：CDP 只在父节点上给 childIds，没有 parentId
+        let mut parent_of: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for n in nodes {
+            let Some(pid) = n.get("nodeId").and_then(|x| x.as_str()) else { continue };
+            if let Some(children) = n.get("childIds").and_then(|x| x.as_array()) {
+                for c in children {
+                    if let Some(cid) = c.as_str() {
+                        parent_of.insert(cid.to_string(), pid.to_string());
+                    }
+                }
+            }
+        }
+        let depth_of = |id: &str| -> usize {
+            let mut d = 0usize;
+            let mut cur = id.to_string();
+            while let Some(p) = parent_of.get(&cur) {
+                d += 1;
+                cur = p.clone();
+                if d > 12 {
+                    break;
+                }
+            }
+            d.saturating_sub(1)
+        };
+
         let mut out = Vec::new();
         for n in nodes {
             if n.get("ignored").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -293,9 +326,6 @@ impl Cdp {
                 .and_then(|r| r.get("value"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            if !INTERACTIVE.contains(&role) {
-                continue;
-            }
             let name = n
                 .get("name")
                 .and_then(|r| r.get("value"))
@@ -303,47 +333,56 @@ impl Cdp {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if name.is_empty() {
-            continue;
-        }
-        let backend = n
-            .get("backendDOMNodeId")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        if backend == 0 {
-            out.push(format!("- {role} \"{name}\" (无 DOM)"));
-            continue;
-        }
-        let r = self.call("DOM.resolveNode", &format!("{{\"backendNodeId\":{backend}}}"))?;
-        let rv: serde_json::Value = serde_json::from_str(&r)
-            .map_err(|e| format!("解析 resolveNode 失败：{e}"))?;
-        let oid = rv
-            .get("result")
-            .and_then(|x| x.get("object"))
-            .and_then(|x| x.get("objectId"))
-            .and_then(|x| x.as_str())
-            .map(|x| x.to_string());
-        let Some(oid) = oid else { continue };
-        let params = format!(
-            "{{\"objectId\":{},\"functionDeclaration\":\"function(){{return window.__adRegisterAx(this)}}\",\"returnByValue\":true}}",
-            json_str(&oid)
-        );
-        let rr = self.call("Runtime.callFunctionOn", &params)?;
-        let rr_v: serde_json::Value = serde_json::from_str(&rr)
-            .map_err(|e| format!("解析 callFunctionOn 失败：{e}"))?;
-        let info = rr_v
-            .get("result")
-            .and_then(|x| x.get("result"))
-            .and_then(|x| x.get("value"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("0|0,0 0x0")
-            .to_string();
-        let (id, geo) = info.split_once('|').unwrap_or(("0", "0,0 0x0"));
-        if id == "0" {
-            out.push(format!("- {role} \"{name}\" (桥接失败)"));
-        } else {
-            out.push(format!("@e{id} {role} \"{name}\" {geo}"));
-        }
+            if name.is_empty() || (!INTERACTIVE.contains(&role) && !CONTAINERS.contains(&role)) {
+                continue;
+            }
+            let node_id = n.get("nodeId").and_then(|x| x.as_str()).unwrap_or("");
+            let pad = "  ".repeat(depth_of(node_id).min(6));
+
+            if CONTAINERS.contains(&role) {
+                out.push(format!("{pad}* {role} \"{name}\""));
+                continue;
+            }
+
+            let backend = n
+                .get("backendDOMNodeId")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            if backend == 0 {
+                out.push(format!("{pad}- {role} \"{name}\" (无 DOM)"));
+                continue;
+            }
+            let r = self.call("DOM.resolveNode", &format!("{{\"backendNodeId\":{backend}}}"))?;
+            let rv: serde_json::Value = serde_json::from_str(&r)
+                .map_err(|e| format!("解析 resolveNode 失败：{e}"))?;
+            let oid = rv
+                .get("result")
+                .and_then(|x| x.get("object"))
+                .and_then(|x| x.get("objectId"))
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string());
+            let Some(oid) = oid else { continue };
+            // Runtime.callFunctionOn 把 objectId 绑到 this，不是第一个参数
+            let params = format!(
+                "{{\"objectId\":{},\"functionDeclaration\":\"function(){{return window.__adRegisterAx(this)}}\",\"returnByValue\":true}}",
+                json_str(&oid)
+            );
+            let rr = self.call("Runtime.callFunctionOn", &params)?;
+            let rr_v: serde_json::Value = serde_json::from_str(&rr)
+                .map_err(|e| format!("解析 callFunctionOn 失败：{e}"))?;
+            let info = rr_v
+                .get("result")
+                .and_then(|x| x.get("result"))
+                .and_then(|x| x.get("value"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("0|0,0 0x0")
+                .to_string();
+            let (id, geo) = info.split_once('|').unwrap_or(("0", "0,0 0x0"));
+            if id == "0" {
+                out.push(format!("{pad}- {role} \"{name}\" (桥接失败)"));
+            } else {
+                out.push(format!("{pad}@e{id} {role} \"{name}\" {geo}"));
+            }
             if out.len() >= 80 {
                 break;
             }
@@ -352,11 +391,10 @@ impl Cdp {
             return Ok("(AX 树里没有可交互节点)".into());
         }
         Ok(format!(
-            "[AX 语义] 计算后的可访问名字；@eN 可以直接 click/type\n{}",
+            "[AX 语义] 计算后的可访问名字；@eN 可以直接 click/type，* 是容器\n{}",
             out.join("\n")
         ))
-    }
-}
+    }}
 
 /// `/json/list` 里挑第一个 type=page 的 webSocketDebuggerUrl 的路径部分。
 fn page_target(port: u16) -> Result<String, String> {

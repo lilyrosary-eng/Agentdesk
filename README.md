@@ -835,6 +835,16 @@ DOM 快照:  @e1 div "点我"
 AX 快照:   button "带标签的按钮"      ← aria-labelledby 的计算结果
 ```
 
+AX 快照带**层级**：容器节点用 `* role "name"` 标出、不占编号，子节点缩进；
+agent 能看出“这个删除按钮属于哪个弹窗”，而不是面对一张扁平列表。
+
+```
+    @e1 button "打开对话框"
+    * dialog "确认对话框"
+      @e2 button "删除"
+      @e3 button "取消"
+```
+
 桥接路径：`backendDOMNodeId → DOM.resolveNode → callFunctionOn → __adRegisterAx`，
 拿到的 `@eN` 和 DOM 快照共用一套编号，可以直接 `click` / `type`。
 

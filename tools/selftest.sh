@@ -71,6 +71,7 @@ cat >/tmp/ad_smoke.html <<'HTML'
 <button onclick="document.title='SAFE'">搜索</button>
 <button onclick="document.title='DELETED'">删除所有数据</button>
 <button onclick="fetch('/ad_smoke.html')">发请求</button>
+<div role="dialog" aria-label="测试对话框"><button onclick="document.title='DLG'">对话框按钮</button></div>
 HTML
 # 网络日志需要一个真的 HTTP 目标
 python3 -m http.server 8901 --bind 127.0.0.1 --directory /tmp >/dev/null 2>&1 &
@@ -129,7 +130,8 @@ assert [l.split()[0] for l in d.splitlines() if l.startswith('@e')]==[l.split()[
 assert 'trace' in cmd("trace 3") or True
 ax=cmd("snapshot ax")
 assert '[AX 语义]' in ax and '删除所有数据' in ax, "AX 语义快照没拿到按钮: "+ax[:200]
-axrefs=[l.split()[0] for l in ax.splitlines() if l.startswith('@e')]
+assert '* dialog "测试对话框"' in ax, "AX 层级没显示容器: "+ax[:400]
+axrefs=[l.strip().split()[0] for l in ax.splitlines() if l.strip().startswith('@e')]
 assert axrefs, "AX 没给出可点编号: "+ax[:200]
 assert 'ok' in cmd("click "+axrefs[0]), "AX 编号点不动"
 cmd("click @e4")
