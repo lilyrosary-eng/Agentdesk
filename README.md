@@ -931,7 +931,15 @@ GET http://127.0.0.1:8901/missing.json -> 404
 | 整页快照 | 4012 |
 | 无变化的 diff | **35** |
 
-**回归脚本**：`tools/selftest.sh` 一条命令跑完：两端编译、Linux 端到端自检、
+**工具层**：`tools/ctl_schema.json` 列出 22 条命令及参数；`tools/agentdesk.py` 是最小 Python 客户端——自动找 token、鉴权、发命令，多实例用 AGENTDESK_PID 指定。
+
+```python
+from agentdesk import Desk
+d = Desk()
+print(d.cmd("snapshot"))
+```
+
+**回归脚本**：`tools/selftest.sh` 一条命令跑完（会先 cargo build --release，否则会拿旧二进制跑出假结果）：两端编译、Linux 端到端自检、
 ctl 鉴权三态、CDP 快照/输入/策略/稳定编号/trace、进程与会话清理。
 
 **开销实测**（本地回环，取 5 次平均）：
