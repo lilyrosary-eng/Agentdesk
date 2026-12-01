@@ -34,16 +34,38 @@ const MAX_CAPTURE_W_DEFAULT: i32 = 1920;
 /// 抓帧宽度上限（`AGENTDESK_CAP_W` 覆盖，8..4096）
 fn max_capture_w() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("AGENTDESK_CAP_W").ok().and_then(|s| s.parse::<i32>().ok()) {
-        Some(n) if (320..=4096).contains(&n) => {
-            log(&format!("[capture] AGENTDESK_CAP_W={n}（覆盖默认 {MAX_CAPTURE_W_DEFAULT}）"));
-            n
+    *V.get_or_init(|| {
+        // 优先级：--res 写进来的 AGENTDESK_RES > AGENTDESK_CAP_W > 默认
+        // `AGENTDESK_RES=native` = 按主屏物理宽度 1:1 抓（豆包工作那种"模拟真实分辨率"），
+        // 代价是帧缓冲涨到 4 倍、PrintWindow 更贵，所以默认仍是 1920。
+        if let Ok(res) = std::env::var("AGENTDESK_RES") {
+            let native = if res.eq_ignore_ascii_case("native") {
+                Some(unsafe { GetSystemMetrics(SM_CXSCREEN) })
+            } else {
+                res.parse::<i32>().ok()
+            };
+            if let Some(n) = native {
+                if n >= 320 {
+                    let n = n.min(4096);
+                    log(&format!(
+                        "[capture] AGENTDESK_RES={res} → 抓帧宽 {n}（1:1 原始分辨率，帧缓冲更大）"
+                    ));
+                    return n;
+                }
+            }
+            log(&format!("[capture] AGENTDESK_RES={res} 无法识别（native 或 320..4096），继续看 CAP_W"));
         }
-        Some(n) => {
-            log(&format!("[capture] AGENTDESK_CAP_W={n} 越界（320..4096），用默认"));
-            MAX_CAPTURE_W_DEFAULT
+        match std::env::var("AGENTDESK_CAP_W").ok().and_then(|s| s.parse::<i32>().ok()) {
+            Some(n) if (320..=4096).contains(&n) => {
+                log(&format!("[capture] AGENTDESK_CAP_W={n}（覆盖默认 {MAX_CAPTURE_W_DEFAULT}）"));
+                n
+            }
+            Some(n) => {
+                log(&format!("[capture] AGENTDESK_CAP_W={n} 越界（320..4096），用默认"));
+                MAX_CAPTURE_W_DEFAULT
+            }
+            None => MAX_CAPTURE_W_DEFAULT,
         }
-        None => MAX_CAPTURE_W_DEFAULT,
     })
 }
 

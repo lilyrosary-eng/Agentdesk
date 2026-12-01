@@ -74,6 +74,7 @@ function Launch-One([string]$extraArgs) {
     $before = @(Get-Process agentdesk -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     $proc = Start-Process $Exe -ArgumentList $extraArgs -WindowStyle Hidden -PassThru
     $pid5 = $proc.Id
+    $script:mine += $pid5   # 记下来：收尾时只杀自己启动的
     # 等端口凭据落盘
     $portFile = Join-Path $env:TEMP "agentdesk\ctl_port_$pid5.txt"
     $t0 = Get-Date
@@ -111,14 +112,47 @@ function Frame-Pixels([int]$port, [string]$tag) {
 }
 
 # ============ A. 清场 ============
-Get-Process agentdesk, notepad, mspaint -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
-Start-Sleep -Seconds 3
+# 只清理**本脚本自己启动过**的进程（$script:mine）和明显属于本仓目录的实例。
+# 以前这里按进程名一锅端 `Get-Process agentdesk | Stop-Process`，会把**别的会话/别的对话**
+# 正在跑的 AgentDesk 一起杀掉（实测踩到过：别的会话的游戏因此变成孤儿、单实例锁被占），
+# 这是绝对不能有的行为。
+$script:mine = @()
+if ($env:AGENTDESK_TEST_KILL_ALL -eq '1') {
+    "警告：AGENTDESK_TEST_KILL_ALL=1，按进程名清理全部 agentdesk（仅限确认无其他会话时使用）"
+    Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
+} else {
+    $others = @(Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID })
+    if ($others.Count -gt 0) {
+        "注意：检测到 $($others.Count) 个别的 agentdesk 实例（pid=$((($others | ForEach-Object { $_.Id }) -join ','))），**不动它们**"
+        "      如果它们占用了 47821-47830，测试会明确报端口冲突，而不是误杀"
+    }
+}
+Start-Sleep -Seconds 2
+$portBusy = $false
 foreach ($pt in 47821..47830) {
     $conn = Get-NetTCPConnection -LocalPort $pt -ErrorAction SilentlyContinue
-    if ($conn) { throw "端口 $pt 仍被占用（pid=$($conn.OwningProcess)），测试会错连" }
+    if ($conn) {
+        $owner = $conn.OwningProcess | Select-Object -First 1
+        $op = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        # 端口被占是"环境不干净"，不是被测程序的缺陷：跳过而不是 throw，
+        # 否则整个脚本中断、已启动的实例也不会被收尾清理。
+        "跳过：端口 $pt 被 pid=$owner($($op.Name)) 占用（不按名字杀，建议自行处理后再跑）"
+        $portBusy = $true
+    }
 }
-Get-ChildItem "$env:TEMP\agentdesk\ctl_port_*.txt" -ErrorAction SilentlyContinue | Remove-Item -Force
-"清场完成：无残留进程、47821-47830 全空闲"
+# 只删本仓自己的端口凭据文件；别的实例的凭据留着，免得把它们的"地址"抹掉
+$myExe = (Resolve-Path $Exe).Path
+Get-ChildItem "$env:TEMP\agentdesk\ctl_port_*.txt" -ErrorAction SilentlyContinue | ForEach-Object {
+    $ownPid = [int]($_.BaseName -replace 'ctl_port_', '')
+    $p = Get-Process -Id $ownPid -ErrorAction SilentlyContinue
+    if (-not $p) { Remove-Item $_.FullName -Force }
+}
+# 只要 47821..47830 里还有空闲端口就继续：程序本身支持端口顺延（占用自动 +1，最多顺延 80 个），
+# 而且脚本后续一律从 ctl_port_<pid>.txt 读**实际**端口，不做任何硬编码假设。
+# 这是多会话并发下的正常状态，不该让测试直接崩。
+$free = @(47821..47830 | Where-Object { -not (Get-NetTCPConnection -LocalPort $_ -ErrorAction SilentlyContinue) })
+if ($free.Count -eq 0) { throw "47821-47830 全被占用，无法启动（没有杀死任何进程）" }
+"清场完成：还有 $($free.Count) 个空闲端口（首用 $($free[0])），未按进程名误杀"
 
 # ============ B. 启动（后台）============
 $a = Launch-One "--tasks $Tasks --launch notepad.exe"
@@ -238,4 +272,25 @@ Check '全程 PiP 成为前台的次数为 0' ($fgHits -eq 0) "采样命中 $fgH
 "`n==== 结果：PASS=$pass  FAIL=$fail ===="
 "A: pid=$($a.Pid) 端口=$($a.Port) 日志=$($a.Log)"
 "B: pid=$($b.Pid) 端口=$($b.Port) 日志=$($b.Log)"
+
+# ============ I. 收尾：只清理本脚本自己启动的实例 ============
+# 绝不按进程名杀：别的会话/别的对话可能正在跑自己的 AgentDesk。
+$killed = @()
+foreach ($id in ($script:mine | Select-Object -Unique)) {
+    if (Get-Process -Id $id -ErrorAction SilentlyContinue) {
+        Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
+        $killed += $id
+    }
+}
+Start-Sleep -Seconds 2
+$left = @(Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $script:mine -contains $_.Id })
+if ($left.Count -eq 0) {
+    "收尾：已清理本次启动的实例（$($killed -join ',')），未触碰其他会话"
+} else {
+    "警告：本次启动的实例仍有残留 pid=$((($left | ForEach-Object { $_.Id }) -join ','))"
+}
+$others = @(Get-Process agentdesk -ErrorAction SilentlyContinue)
+if ($others.Count -gt 0) {
+    "        另外还有 $($others.Count) 个非本次启动的 agentdesk 在运行（pid=$((($others | ForEach-Object { $_.Id }) -join ','))），保持不动"
+}
 if ($fail -gt 0) { exit 1 }

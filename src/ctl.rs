@@ -285,20 +285,43 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
         }
         "shot" => {
-            // 屏幕法是"读屏幕像素"，最小化/被遮挡时只会读到一片白，唯一救法是把窗口
-            // 抬起来 —— 那正是用户最反感的行为。所以直接拦住并指向 frame。
-            let pip = pip_hwnd();
-            if !pip.is_null() && unsafe { IsIconic(pip) } != 0 {
-                (
-                    "err shot 最小化中取不到（改用 frame [tag]，从共享帧落盘，不需要窗口可见）"
-                        .into(),
-                    false,
-                )
-            } else {
-                match crate::thumb::shot_window(if rest.is_empty() { "ctl" } else { rest }) {
-                    Some(p) => (format!("ok shot {}", p.display()), false),
-                    None => ("err shot 截不出来（窗口句柄或屏幕 DC 有问题，看日志）".into(), false),
+            // 屏幕法会把压在 PiP 上的任何窗口、桌面图标、窗口阴影一起截进来（实测左侧 23px、
+            // 底部 50px 全是别的程序），取证完全不可信。而且最小化时根本读不到。
+            // 现在 shot 一律走 frame 的同一条路：从抓帧线程的**真像素**落盘，与窗口可见性无关。
+            let tag = if rest.is_empty() { "shot" } else { rest };
+            if crate::thumb::mode() {
+                crate::capture::force_pw_once();
+            }
+            let seq_before = active_seq();
+            crate::capture::demand();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_millis() < 1200 && active_seq() == seq_before {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            let fresh = active_seq() > seq_before;
+            let got = with_app(|a| {
+                let t = a.tasks.get(a.active)?;
+                let s = t.shared.lock().ok()?;
+                if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
+                    return None;
                 }
+                let p = crate::util::dir().join(format!("shot_{tag}.bmp"));
+                crate::thumb::save_bmp(&p, s.w as i32, s.h as i32, &s.data).ok()?;
+                Some((p, s.w, s.h))
+            });
+            match got.flatten() {
+                Some((p, w, h)) => (
+                    format!(
+                        "ok shot {} ({w}x{h}，与 frame 同源：抓帧真像素，不含遮挡物{})",
+                        p.display(),
+                        if fresh { "" } else { " 复用上一帧" }
+                    ),
+                    false,
+                ),
+                None => (
+                    "err shot 取不到帧（没有活动任务/还没出第一帧）；屏幕截取法已废弃".into(),
+                    false,
+                ),
             }
         }
         "shotpw" => match crate::thumb::shot_printwindow(if rest.is_empty() { "ctl" } else { rest }) {

@@ -203,6 +203,22 @@ pub fn launch(
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNORMAL as u16;
 
+    // 子进程工作目录 = 目标 exe 所在目录。
+    // 不设的话继承本进程的 cwd，很多程序（游戏/工具链）会去 cwd 里找相对路径资源，
+    // 从别的目录启动就"能跑但找不到文件"。AGENTDESK_CWD 可显式覆盖。
+    let cwd_str = std::env::var("AGENTDESK_CWD").unwrap_or_else(|_| {
+        std::path::Path::new(exe)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let cwd = wide(&cwd_str);
+    let cwd_ptr = if cwd_str.is_empty() {
+        std::ptr::null()
+    } else {
+        cwd.as_ptr()
+    };
+
     let mut pi = PROCESS_INFORMATION::default();
     let ok = unsafe {
         CreateProcessW(
@@ -213,14 +229,14 @@ pub fn launch(
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE,
             env_block.as_mut_ptr() as *const c_void,
-            std::ptr::null(),
+            cwd_ptr,
             &si,
             &mut pi,
         )
     };
     if ok == 0 {
         let e = unsafe { GetLastError() };
-        log(&format!("[desktop] 启动 {cmd} 失败 err={e}"));
+        log(&format!("[desktop] 启动 {cmd} 失败 err={e}（cwd={cwd_str}）"));
         return Err(e);
     }
     // 立刻挂到 job 上：这之后即使本进程立刻死掉，子进程也不会变成孤儿。

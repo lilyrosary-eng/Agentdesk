@@ -121,6 +121,10 @@ pub fn collect(desks: &[(usize, String)], target: usize, per_task: usize) -> Vec
 
 const DI_NORMAL: u32 = 0x0003;
 
+/// 上次"放不下"的状态，用于日志去重
+static LAYOUT_WARNED: std::sync::Mutex<Option<(usize, usize, i32, i32)>> =
+    std::sync::Mutex::new(None);
+
 /// 布局：先按"宽度均分"定按钮宽，再顺序排；换任务时插一条竖线。
 /// 放不下时按最小宽度排，超出的窗口不画（并打日志），不做横向滚动 ——
 /// 这条栏只是切换器，不是桌面。
@@ -184,12 +188,20 @@ pub fn layout(items: &[Item], cw: i32, sc: f64, active: usize) -> Vec<Cell> {
         });
         x += per + gap;
     }
+    // 只在"状态变了"时打日志。这条布局每帧都跑，实测最小化时会每 150ms
+    // 刷一行同样的字，把日志淹掉——报错要显式，但不是刷屏。
     if hidden > 0 {
-        util::log(&format!(
-            "[ui] 任务栏放不下：隐藏 {hidden} 个窗口按钮（共 {} 个，按钮宽 {per}，可用 {}）",
-            items.len(),
-            cw
-        ));
+        let state = (hidden, items.len(), per, cw);
+        let mut g = LAYOUT_WARNED.lock().unwrap();
+        if *g != Some(state) {
+            util::log(&format!(
+                "[ui] 任务栏放不下：隐藏 {hidden} 个窗口按钮（共 {} 个，按钮宽 {per}，可用 {cw}）",
+                items.len()
+            ));
+            *g = Some(state);
+        }
+    } else if let Ok(mut g) = LAYOUT_WARNED.try_lock() {
+        *g = None;
     }
     cells.push(Cell {
         rect: RECT {

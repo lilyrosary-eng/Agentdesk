@@ -415,9 +415,14 @@ pub(crate) fn save_bmp(path: &std::path::Path, w: i32, h: i32, bgra: &[u8]) -> s
         let o = (y * w * 4) as usize;
         for x in 0..w as usize {
             let p = o + x * 4;
-            out.push(bgra[p + 2]);
-            out.push(bgra[p + 1]);
+            // 输入是 BGRA（GetDIBits + BI_RGB 的约定：p+0=B p+1=G p+2=R p+3=A），
+            // BMP 要的是 B,G,R —— 直接顺序拷贝即可。
+            // **这里以前写成了 (p+2, p+1, p)**，等于把 R 写进 B 位、B 写进 R 位，
+            // 所有落盘的 frame/shot 都是红蓝互换了；白底黑字看不出来，粉色调就变成紫色调。
+            // `--colorbmp` 自检专门钉这条。
             out.push(bgra[p]);
+            out.push(bgra[p + 1]);
+            out.push(bgra[p + 2]);
         }
         out.extend_from_slice(&pad);
     }

@@ -222,6 +222,7 @@ pub fn run() {
     let mut focustest = false;
     let mut geomtest = false;
     let mut bartest = false;
+    let mut colorbmp = false;
     let mut barshot = false;
     let mut front = false;
     let mut task_count = 1usize;
@@ -263,6 +264,21 @@ pub fn run() {
         } else if a == "--bartest" {
             // 自检：往 PiP 投 WM_LBUTTONDOWN 的任务栏坐标，验证"点任务 2 真的切过去、点＋真的新建"
             bartest = true;
+        } else if a == "--colorbmp" {
+            // 自检：验证"抓帧缓冲 → save_bmp 落盘"这一环的**通道顺序**。
+            // "粉色变紫色"就是 R/B 互换的症状，必须有一条不依赖外部程序的自检钉住它。
+            colorbmp = true;
+        } else if a == "--res" {
+            // --res native   按主屏物理分辨率 1:1 抓（"模拟真实分辨率"）
+            // --res 2560     指定抓帧宽度
+            if i + 1 < argv.len() {
+                let v = argv[i + 1].clone();
+                std::env::set_var("AGENTDESK_RES", &v);
+                util::log(&format!("[main] --res {v} → 抓帧分辨率（native 或 320..4096）"));
+                i += 2;
+                continue;
+            }
+            util::log("[main] --res 后面缺少取值（native 或像素宽），忽略");
         } else if a == "--selftest" {
             selftest = true;
         } else if a == "--hivetest" {
@@ -419,6 +435,9 @@ pub fn run() {
     if envtest {
         std::thread::spawn(envtest_thread);
     }
+    if colorbmp {
+        std::thread::spawn(color_bmp_selftest);
+    }
     if thumbtest {
         std::thread::spawn(thumbtest_thread);
     }
@@ -441,11 +460,9 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&dir);
             let cw = with_app(|_| 0).unwrap_or(0);
             let _ = cw;
-            let pip = PIP.load(Ordering::SeqCst) as HWND;
-            let mut crc = RECT::default();
-            unsafe { GetClientRect(pip, &mut crc) };
-            let w = crc.width().max(1200);
-            taskbar::render_bmp(&dir.join("bar_render.bmp"), w, dpi_scale());
+            // 用缓存尺寸：最小化时 GetClientRect 是 0x0，否则任务栏会按 0 宽排版
+            let (cw_r, _ch_r) = capture::client_size(PIP.load(Ordering::SeqCst) as HWND);
+            taskbar::render_bmp(&dir.join("bar_render.bmp"), cw_r.max(1200), dpi_scale());
         });
     }
     if hivetest {
@@ -787,15 +804,14 @@ pub(crate) fn select_window(hwnd: usize) {
 ///
 /// 布局和绘制共用 `taskbar::layout`，自检也走这一条 —— 不存在"自检过了、手点不行"。
 pub(crate) fn taskbar_click(hwnd: HWND, x: i32, y: i32) -> bool {
-    let mut crc = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut crc) };
-    let ch = crc.height();
+    // 最小化时 GetClientRect=0x0，用缓存尺寸，否则任务栏命中区整体错位
+    let (cw_c, ch) = capture::client_size(hwnd);
     let bar_top = ch - tab_h();
     if y < bar_top {
         return false; // 不在任务栏里
     }
     let (items, active, _target) = bar_snapshot();
-    let cells = taskbar::layout(&items, crc.width(), dpi_scale(), active);
+    let cells = taskbar::layout(&items, cw_c, dpi_scale(), active);
     match taskbar::hit(&cells, x, y, bar_top) {
         Some(taskbar::Kind::Plus) => {
             let n = with_app(|a| a.tasks.len()).unwrap_or(0);
@@ -825,6 +841,64 @@ pub(crate) fn taskbar_click(hwnd: HWND, x: i32, y: i32) -> bool {
     }
 }
 
+/// `--colorbmp`：验证"BGRA 抓帧缓冲 → save_bmp → 标准 BMP"的通道顺序。
+///
+/// 为什么要有它：屏幕读路径会经过系统色彩管理（宽色域/HDR），R/B 还可能被写反，
+/// 表现出来就是"粉色调变紫色调"。这类错误用肉眼看图很容易被蒙混过去，
+/// 必须有一份**不依赖任何外部程序**的确定性自检：写已知颜色 → 落盘 → 按 BMP 规范读回比对。
+fn color_bmp_selftest() {
+    use std::thread::sleep;
+    use std::time::Duration;
+    sleep(Duration::from_millis(300));
+    let dir = std::env::temp_dir().join("agentdesk");
+    let _ = std::fs::create_dir_all(&dir);
+    let w = 8i32;
+    let h = 8i32;
+    // 取一个"三通道各不相同"的颜色：互换任意两个通道都会被立刻发现
+    let (r, g, b) = (255u8, 128u8, 64u8);
+    let mut buf = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        // 抓帧缓冲是 BGRA（GetDIBits + BI_RGB 的约定）
+        buf.extend_from_slice(&[b, g, r, 0]);
+    }
+    let path = dir.join("color_selftest.bmp");
+    match crate::thumb::save_bmp(&path, w, h, &buf) {
+        Ok(_) => {}
+        Err(e) => {
+            util::log(&format!("[colorbmp] 失败：写盘 {e}"));
+            return;
+        }
+    }
+    // 按 BMP 规范读回：54 字节头之后是自下而上的 BGR（每行 4 字节对齐）
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            util::log(&format!("[colorbmp] 失败：读回 {e}"));
+            return;
+        }
+    };
+    if data.len() < 54 + (w * h * 3) as usize {
+        util::log(&format!("[colorbmp] 失败：文件太小 {} 字节", data.len()));
+        return;
+    }
+    let row = ((w * 3 + 3) & !3) as usize;
+    // 取最下面一行最左边一个像素（BMP 自下而上，所以是文件里第一行数据）
+    let off = 54;
+    let (pb, pg, pr) = (data[off], data[off + 1], data[off + 2]);
+    let ok = pr == r && pg == g && pb == b;
+    util::log(&format!(
+        "[colorbmp] 期望 R={r} G={g} B={b} ｜ 读回 R={pr} G={pg} B={pb} ｜ 行宽对齐={row} ｜ {}",
+        if ok { "PASS 通道顺序正确" } else { "FAIL 通道错位（粉→紫就是这种）" }
+    ));
+    if !ok {
+        util::log(&format!(
+            "[colorbmp] 诊断：R/B 互换={} ；头={:02x?}",
+            pr == b && pb == r,
+            &data[..18]
+        ));
+    }
+}
+
 /// `--bartest`：用和真实鼠标同一条路径（往 PiP 投 WM_LBUTTONDOWN）验证任务栏。
 /// 判据取"和绘制同一份 layout 里第 k 个按钮的中心"，不由测试自己另算一套坐标。
 fn bartest_thread() {
@@ -836,9 +910,8 @@ fn bartest_thread() {
         util::log("[bartest] 拿不到 PiP 窗口");
         return;
     }
-    let mut crc = RECT::default();
-    unsafe { GetClientRect(pip, &mut crc) };
-    let ch = crc.height();
+    let (cw_c, ch) = capture::client_size(pip);
+    let crc = RECT { left: 0, top: 0, right: cw_c, bottom: ch };
     let by = ch - tab_h() / 2;
     util::log(&format!(
         "[bartest] 客户区 {0}x{1} 任务栏高={2} 按钮中心 y={by}",
@@ -1457,8 +1530,28 @@ fn thumbtest_thread() {
     sleep(Duration::from_millis(400));
     std::process::exit(0);
 }
-fn selftest_thread() {    use std::thread::sleep;
+fn selftest_thread() {
+    use std::sync::atomic::{AtomicUsize, Ordering as O};
+    use std::thread::sleep;
     use std::time::Duration;
+
+    // 自检必须有明确的成败计数与退出码：跑完不退出、只靠 grep 日志判断，
+    // 等于没有可自动化的结论（Linux 侧同样的问题已经踩过一次）。
+    static PASS: AtomicUsize = AtomicUsize::new(0);
+    static FAIL: AtomicUsize = AtomicUsize::new(0);
+    fn say(ok: bool, name: &str, detail: String) {
+        if ok {
+            PASS.fetch_add(1, O::Relaxed);
+            println!("PASS {name}：{detail}");
+        } else {
+            FAIL.fetch_add(1, O::Relaxed);
+            println!("FAIL {name}：{detail}");
+        }
+        util::log(&format!(
+            "[selftest] {} {name}：{detail}",
+            if ok { "PASS" } else { "FAIL" }
+        ));
+    }
 
     let snap: Vec<(usize, usize, Sender<Action>)> =
         with_app(|a| {
@@ -1474,14 +1567,14 @@ fn selftest_thread() {    use std::thread::sleep;
         switch_task(*id);
         sleep(Duration::from_millis(1800));
         let Some((h, _)) = desktop::top_window(*desk as HDESK) else {
-            util::log(&format!("[selftest] 任务{id} 没找到窗口，跳过"));
+            say(false, &format!("任务{id} 窗口"), "桌面里找不到顶层窗口".into());
             continue;
         };
-        util::log(&format!(
-            "[selftest] 任务{id} 目标 0x{:x} title='{}'",
-            h as usize,
-            desktop::window_title(h)
-        ));
+        say(
+            true,
+            &format!("任务{id} 目标窗口"),
+            format!("0x{:x} title='{}'", h as usize, desktop::window_title(h)),
+        );
 
         // 任务内窗口切换自检：列可视图窗口；若有两个（--extra-win 起的），切到第二个再确认抓帧跟着换
         let ws = desktop::window_list(*desk as HDESK);
@@ -1503,10 +1596,11 @@ fn selftest_thread() {    use std::thread::sleep;
             })
             .flatten()
             .unwrap_or_default();
-            util::log(&format!(
-                "[selftest] 任务{id} 切到 0x{th:x} '{ttitle}' 后抓帧标题='{now}' 通过={}",
-                now == ttitle
-            ));
+            say(
+                now == ttitle,
+                &format!("任务{id} 窗口切换"),
+                format!("切到 0x{th:x} '{ttitle}' 后抓帧标题='{now}'"),
+            );
         }
         let _ = tx.send(Action::Target(h as usize));
         let _ = tx.send(Action::Focus(h as usize));
@@ -1560,10 +1654,11 @@ fn selftest_thread() {    use std::thread::sleep;
             sleep(Duration::from_millis(600));
             let after = get_text(eh).unwrap_or_default();
             let mid = after.contains('z') && !after.ends_with('z') && after.len() == before.len() + 1;
-            util::log(&format!(
-                "[selftest] 任务{id} 鼠标点击{c2s}：'{before}' → '{after}'  {}",
-                if mid { "通过（插在中段）" } else { "未通过" }
-            ));
+            say(
+                mid,
+                &format!("任务{id} 鼠标点击"),
+                format!("c2s={c2s} '{before}' → '{after}'"),
+            );
         }
     }
 
@@ -1583,15 +1678,22 @@ fn selftest_thread() {    use std::thread::sleep;
         let base = t.replacen('z', "", 1);
         let others: Vec<usize> = snap.iter().map(|(o, _, _)| *o).filter(|o| *o != *id).collect();
         let cross = others.iter().any(|o| t.contains(&format!("task{o}")));
-        util::log(&format!(
-            "[selftest] 任务{id} 文本='{t}' 期望以'{expected}'开头={} 串台={cross}",
-            base.starts_with(&expected)
-        ));
+        say(
+            base.starts_with(&expected) && !cross,
+            &format!("任务{id} 文本与串台"),
+            format!("文本='{t}' 期望前缀'{expected}' 串台={cross}"),
+        );
     }
 
     switch_task(0);
     frame::dump_bmp("selftest");
-    util::log("[selftest] 结束");
+    let p = PASS.load(O::Relaxed);
+    let f = FAIL.load(O::Relaxed);
+    println!("---- selftest 结束：通过 {p} 项，失败 {f} 项 ----");
+    util::log(&format!("[selftest] 结束：通过 {p}，失败 {f}"));
+    // 自检是批处理入口，必须自己退出；留在消息循环里等外部 timeout 杀，
+    // 拿到的退出码永远是超时码，脚本判不出真假。
+    std::process::exit(if f == 0 { 0 } else { 1 });
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -2489,9 +2591,9 @@ fn paint(hwnd: HWND) {
 /// 于是 Alt-Tab 预览、任务栏预览、外部截图工具看这个窗口全是空白。
 unsafe fn paint_into(hwnd: HWND, hdc: HDC) {
     {
-        let mut rc = RECT::default();
-        GetClientRect(hwnd, &mut rc);
-        let (cw, ch) = (rc.width(), rc.height());
+        // PiP 最小化后 GetClientRect 返回 0x0，任务栏就会被算成"可用 0、按钮全隐藏"
+        // （日志里那串 `[ui] 任务栏放不下：… 可用 0` 就是这么来的）。统一走带缓存的尺寸。
+        let (cw, ch) = capture::client_size(hwnd);
 
         // ---- 底部任务栏 ----
         // 照系统任务栏的样子：**每个窗口一个按钮**（程序图标 + 窗口标题），
