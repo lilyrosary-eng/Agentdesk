@@ -624,8 +624,14 @@ fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
         }
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
+    // 换页 = 整个 DOM 换掉，旧 @eN 全部失效。不递增世代时 agent 拿旧编号点，
+    // 收到的是页面 JS 的底层 err，而不是明确的"请重新 snapshot"。
+    let e = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    REFS.lock().unwrap().clear();
+    vgrid().lock().unwrap().clear();
+    *LAST_SNAP.lock().unwrap() = String::new();
     let title = cdp_eval(app, "document.title").unwrap_or_default();
-    format!("ok goto {url} · {title}")
+    format!("ok goto {url} · {title}（编号已失效，请重新 snapshot，世代 {e}）")
 }
 
 fn page_info(app: &Arc<Mutex<App>>) -> String {
@@ -820,11 +826,17 @@ fn click_when(needle: &str, app: &Arc<Mutex<App>>) -> String {
                     return reason;
                 }
                 return match cdp_eval(app, &format!("window.__adClick({n})")) {
-                    Ok(r) => format!(
-                        "{r}（等了 {}ms，试了 {tries} 次）{}",
-                        t0.elapsed().as_millis(),
-                        click_feedback(app)
-                    ),
+                    Ok(r) => {
+                        if r.starts_with("err ") {
+                            r
+                        } else {
+                            format!(
+                                "{r}（等了 {}ms，试了 {tries} 次）{}",
+                                t0.elapsed().as_millis(),
+                                click_feedback(app)
+                            )
+                        }
+                    },
                     Err(e) => format!("err 点到但失败：{e}"),
                 };
             }
@@ -1095,7 +1107,7 @@ fn stale_ref_error() -> Option<String> {
         Some("err 还没有 snapshot，@eN 不可用；先 snapshot".into())
     } else {
         Some(format!(
-            "err @eN 属于上一个任务（快照世代 {snap}，当前 {cur}）；请重新 snapshot"
+            "err @eN 已过期（快照世代 {snap}，当前 {cur}；可能是切任务或换页）；请重新 snapshot"
         ))
     }
 }
@@ -1175,7 +1187,13 @@ fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
             }
             let _ = cdp_eval(app, super::cdp::JS_BOOT);
             return match cdp_eval(app, &format!("window.__adClick({n})")) {
-                Ok(t) => format!("{t}{}", click_feedback(app)),
+                Ok(t) => {
+                    if t.starts_with("err ") {
+                        t
+                    } else {
+                        format!("{t}{}", click_feedback(app))
+                    }
+                }
                 Err(e) => format!("err CDP 点击失败：{e}"),
             };
         }
