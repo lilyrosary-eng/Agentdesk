@@ -516,10 +516,21 @@ pub struct Gui {
     /// WM_CHANGE_STATE / _NET_ACTIVE_WINDOW 这类 EWMH 消息用的原子
     wm_change_state: xproto::Atom,
     net_active_window: xproto::Atom,
+    net_wm_state: xproto::Atom,
+    net_wm_state_hidden: xproto::Atom,
+    net_client_list: xproto::Atom,
+    net_wm_opacity: xproto::Atom,
+    wm_state_atom: xproto::Atom,
     pub closed: bool,
     /// 窗口当前是不是真的显示着（最小化/被隐藏时为 false）。
     /// 抓帧照旧，只是不往不可见的窗口上贴图——省一次 1MB 级的 PutImage。
     pub viewable: bool,
+    /// 是否处于"收起"态（1x1 透明，保留任务栏图标）
+    parked: bool,
+    /// 逻辑尺寸：收起时窗口会被缩到 1x1，WM 回发的 ConfigureNotify 会把 w/h 改小，
+    /// 所以还原必须用这份建窗口时记下的值，不能用 w/h。
+    logic_w: u16,
+    logic_h: u16,
     keymap: Vec<(u32, u8, bool)>,
 }
 
@@ -631,6 +642,18 @@ impl Gui {
             .and_then(|c| c.reply().ok())
             .map(|r| r.atom)
             .unwrap_or(0);
+        let atom_of = |name: &[u8]| -> xproto::Atom {
+            conn.intern_atom(false, name)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+                .unwrap_or(0)
+        };
+        let net_wm_state = atom_of(b"_NET_WM_STATE");
+        let net_wm_state_hidden = atom_of(b"_NET_WM_STATE_HIDDEN");
+        let net_client_list = atom_of(b"_NET_CLIENT_LIST");
+        let wm_state_atom = atom_of(b"WM_STATE");
+        let net_wm_opacity = atom_of(b"_NET_WM_WINDOW_OPACITY");
         let net_user_time = conn
             .intern_atom(false, b"_NET_WM_USER_TIME")
             .ok()
@@ -640,7 +663,10 @@ impl Gui {
 
         // _NET_WM_USER_TIME = 0 的含义是"这次映射不是用户操作引起的"，
         // 窗口管理器据此不会把焦点抢给新窗口。启动即最小化的意图靠它兜底。
-        if net_user_time != 0 {
+        if net_user_time != 0 && !start_hidden {
+            // 只有"摆出来"的场景才声明 user_time=0（表示不是用户操作、别抢焦点）。
+            // 启动即收起的场景不能写它：mutter 会因此把后续的最小化请求当成
+            // "非用户发起的"而忽略。这条是试出来的，别想当然。
             let _ = conn.change_property32(
                 xproto::PropMode::REPLACE,
                 win,
@@ -650,46 +676,20 @@ impl Gui {
             );
         }
 
-        if start_hidden {
-            // 两套都上：WM_HINTS.initial_state = IconicState 是"希望一出来就是最小化"，
-            // 但实测 mutter(XWayland) 不认；所以下面 map 之后再补一条 WM_CHANGE_STATE，
-            // 那是真正生效的"请把它收起来"。两者同时发，各类 WM 都能覆盖。
-            // flags 位 0x2 = StateHint。
-            let hints: [u32; 9] = [0x2, 0, 3, 0, 0, 0, 0, 0, 0];
-            let wm_hints = conn
-                .intern_atom(false, b"WM_HINTS")
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|r| r.atom)
-                .unwrap_or(0);
-            if wm_hints != 0 {
-                let _ = conn.change_property32(
-                    xproto::PropMode::REPLACE,
-                    win,
-                    wm_hints,
-                    wm_hints,
-                    &hints,
-                );
-            }
-        }
-
         conn.map_window(win).map_err(|e| format!("map_window 失败：{e}"))?;
         conn.flush().map_err(|e| format!("flush 失败：{e}"))?;
-        if start_hidden {
-            // 先等 WM 把 MapRequest 处理完（收到 MapNotify）再收起来，
-            // 否则会有一帧在屏幕上闪一下。
-            let t0 = std::time::Instant::now();
-            while t0.elapsed() < std::time::Duration::from_millis(600) {
-                match conn.poll_for_event() {
-                    Ok(Some(Event::MapNotify(m))) if m.window == win => break,
-                    Ok(Some(_)) => continue,
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    Err(_) => break,
-                }
+        // 先等 WM 把 MapRequest 处理完（收到 MapNotify）再谈收起，
+        // 否则会有一帧在屏幕上闪一下，收起请求也可能被当成噪音丢掉。
+        let t0 = std::time::Instant::now();
+        while start_hidden && t0.elapsed() < std::time::Duration::from_millis(600) {
+            match conn.poll_for_event() {
+                Ok(Some(Event::MapNotify(m))) if m.window == win => break,
+                Ok(Some(_)) => continue,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(_) => break,
             }
-            let _ = conn.unmap_window(win);
-            let _ = conn.flush();
-        } else {
+        }
+        if !start_hidden {
             // 无 WM 时要自己抢焦点；有 WM 时这步多余但无害。
             // 启动即最小化时**绝不能**调它——那正是"召唤 agent 顺手把你的窗口顶掉"的来源。
             let _ = conn.set_input_focus(xproto::InputFocus::PARENT, win, CURRENT_TIME);
@@ -698,7 +698,7 @@ impl Gui {
 
         let keymap = build_keymap(&conn);
         log(&format!("[x11] PiP 窗口 0x{win:x} 已创建 {w}x{h}"));
-        Ok(Gui {
+        let mut g = Gui {
             conn,
             screen,
             root,
@@ -711,10 +711,43 @@ impl Gui {
             net_wm_name,
             wm_change_state,
             net_active_window,
+            net_wm_state,
+            net_wm_state_hidden,
+            net_client_list,
+            wm_state_atom,
+            net_wm_opacity,
             closed: false,
-            viewable: !start_hidden,
+            viewable: true,
+            parked: false,
+            logic_w: w,
+            logic_h: h,
             keymap,
-        })
+        };
+        if start_hidden {
+            // 时间线探针：map 之后 mutter 到底按什么顺序处理（调试用，AGENTDESK_TRACE=1 才打）
+            if std::env::var("AGENTDESK_TRACE").ok().as_deref() == Some("1") {
+                for i in 0..8 {
+                    let st = g
+                        .conn
+                        .get_window_attributes(g.win)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|a| format!("{:?}", a.map_state))
+                        .unwrap_or_else(|| "?".into());
+                    log(&format!(
+                        "[probe] t={}00ms map_state={st} WM_STATE={} client_list={}",
+                        i,
+                        g.wm_state_str(),
+                        g.in_client_list()
+                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            // 建好之后再按"多策略"收起：能进任务栏就进任务栏，
+            // WM 不认才退到 unmap。这条路径和 ctl hide 完全同一份代码。
+            g.iconify();
+        }
+        Ok(g)
     }
 
     /// 键名 → keycode（热键注册用）。
@@ -740,23 +773,102 @@ impl Gui {
             })
     }
 
-    /// 收起窗口（对外叫"最小化"）。
+    /// 收起窗口：缩到 1×1 + 全透明，**不 unmap**。
     ///
-    /// 为什么不用 ICCCM 的 WM_CHANGE_STATE：实测在 mutter(XWayland) 上发过去没反应，
-    /// 窗口照样 IsViewable（等 600ms 也不变）。与其赌各家 WM 的实现，不如直接 unmap——
-    /// 语义明确、所有环境一致，代价是任务栏图标一起消失，召回只能靠热键 / ctl show。
-    /// 想保留任务栏图标的话，接上 EWMH 的 _NET_WM_STATE_HIDDEN 是下一步的事。
-    pub fn iconify(&mut self) {
-        let _ = self.conn.unmap_window(self.win);
-        let _ = self.conn.flush();
+    /// 三条路都试过，只有这条能同时满足"留任务栏图标"和"屏幕上不出现"：
+    /// - `unmap`：窗口变 Withdrawn，直接从 `_NET_CLIENT_LIST` 消失，任务栏/Alt-Tab 都没了（xprop 实测）；
+    /// - `WM_CHANGE_STATE(IconicState)`：mutter 忽略（root/窗口/no-event 三种写法都试过）；
+    /// - 移到屏幕外：mutter 会把位置夹回屏幕内（configure 发了，xwininfo 仍是 x=0）。
+    ///
+    /// 1×1 + opacity=0 的好处是全部由客户端说了算，不依赖 WM 配合：
+    /// 窗口仍是 Normal、仍在 client list（任务栏里有它），但屏幕上只有一个透明像素，
+    /// 鼠标也几乎点不到。用户从任务栏点它 → FocusIn → 我们自动还原成正常大小。
+    pub fn iconify(&mut self) -> &'static str {
+        self.parked = true;
         self.viewable = false;
-        log("[gui] 窗口已收起（unmap；抓帧与注入不受影响）");
+        let _ = self.conn.configure_window(
+            self.win,
+            &xproto::ConfigureWindowAux::new().x(0).y(0).width(1).height(1),
+        );
+        if self.net_wm_opacity != 0 {
+            let _ = self.conn.change_property32(
+                xproto::PropMode::REPLACE,
+                self.win,
+                self.net_wm_opacity,
+                xproto::AtomEnum::CARDINAL,
+                &[0],
+            );
+        }
+        let _ = self.conn.flush();
+        log(&format!(
+            "[gui] 已收起为 1x1 透明（任务栏保留：WM_STATE={} client_list={}）",
+            self.wm_state_str(),
+            self.in_client_list()
+        ));
+        "parked"
+    }
+
+    fn wm_state_str(&self) -> String {
+        if self.wm_state_atom == 0 {
+            return "?".into();
+        }
+        match self
+            .conn
+            .get_property(false, self.win, self.wm_state_atom, self.wm_state_atom, 0, 2)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            Some(r) => match r.value32().and_then(|mut it| it.next()) {
+                Some(0) => "Withdrawn".into(),
+                Some(1) => "Normal".into(),
+                Some(3) => "Iconic".into(),
+                Some(v) => format!("{v}"),
+                None => "空".into(),
+            },
+            None => "读不到".into(),
+        }
+    }
+
+    /// 窗口是否还在 WM 的客户端列表里（在 = 任务栏/Alt-Tab 里找得到它）。
+    fn in_client_list(&self) -> bool {
+        if self.net_client_list == 0 {
+            return false;
+        }
+        let Some(r) = self
+            .conn
+            .get_property(false, self.root, self.net_client_list, xproto::AtomEnum::WINDOW, 0, 512)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        r.value32().map(|mut it| it.any(|w| w == self.win)).unwrap_or(false)
     }
 
     /// 召回窗口：先 map（可能处于 unmap 状态），再用 _NET_ACTIVE_WINDOW 请求激活。
     /// 有些 WM 对已映射但被遮挡的窗口不会因为 map 而置顶，所以要两条一起发。
     pub fn activate(&mut self) {
         let _ = self.conn.map_window(self.win);
+        if self.parked {
+            let _ = self.conn.configure_window(
+                self.win,
+                &xproto::ConfigureWindowAux::new()
+                    .x(60)
+                    .y(60)
+                    .width(u32::from(self.logic_w))
+                    .height(u32::from(self.logic_h)),
+            );
+            if self.net_wm_opacity != 0 {
+                let _ = self.conn.change_property32(
+                    xproto::PropMode::REPLACE,
+                    self.win,
+                    self.net_wm_opacity,
+                    xproto::AtomEnum::CARDINAL,
+                    &[0xffff_ffff],
+                );
+            }
+            self.parked = false;
+        }
         if self.net_active_window != 0 {
             let ev = xproto::ClientMessageEvent::new(
                 32,
@@ -777,9 +889,13 @@ impl Gui {
         log("[gui] 窗口已召回");
     }
 
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
     pub fn toggle(&mut self) {
         if self.viewable {
-            self.iconify();
+            let _ = self.iconify();
         } else {
             self.activate();
         }
@@ -920,6 +1036,11 @@ impl Gui {
         }
         Some(Shot { w, h, data: out })
     }
+}
+
+/// 给外部（HTTP 预览）用的缩放入口。
+pub fn scale_to(s: &Shot, dw: usize, dh: usize) -> Vec<u8> {
+    scale(s.w, s.h, &s.data, dw, dh)
 }
 
 /// 双线性缩放到目标尺寸，输出 BGRA。

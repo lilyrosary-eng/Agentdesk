@@ -759,10 +759,28 @@ cargo build --release
 按 `Ctrl+Alt+D` 召回/收起（热键可用 `AGENTDESK_HOTKEY=ctrl+shift+j` 改），
 或者用 ctl 的 `show` / `hide`。
 
-> 为什么不是"最小化到任务栏"：实测 mutter(XWayland) 忽略 `WM_CHANGE_STATE`（ICCCM 的最小化请求），
-> 等 600ms 窗口照样 IsViewable。与其赌各家 WM 的实现，不如直接 unmap——语义确定、所有环境一致。
-> 代价是任务栏图标一起消失，召回只能靠热键/ctl。要保留任务栏图标得接 EWMH 的 `_NET_WM_STATE_HIDDEN`，
-> 这是下一步的事。
+> **"收起"= 缩到 2×2 + `_NET_WM_WINDOW_OPACITY=0`，不是 unmap。**
+> 三条路都实测过：`unmap` 会让窗口变 Withdrawn、从 `_NET_CLIENT_LIST` 消失（任务栏和 Alt-Tab 都没了）；
+> `WM_CHANGE_STATE(IconicState)` 发到 root 被 mutter 忽略（root / 窗口 / NoEventMask 三种写法都试过）；
+> 移到屏幕外会被 mutter 夹回屏幕内（configure 发了，xwininfo 仍 x=0）。
+> 只有"缩小 + 全透明"完全由客户端说了算：窗口仍是 Normal、仍在 client list（**任务栏图标保留**），
+> 屏幕上只剩一个透明像素。用户从任务栏点回来 → FocusIn → 自动还原成正常大小。
+> 尺寸要用建窗口时记下的"逻辑尺寸"还原，不能用 `w/h`——收起时 WM 回发的 ConfigureNotify 会把它们改成 2。
+
+### 11.6 无窗口预览（`--serve`）：主桌面上一个窗口都不出现
+
+```bash
+./target/release/agentdesk --launch xterm --no-gui --serve 7788
+# 浏览器打开 http://127.0.0.1:7788/ ，可以看、可以点、可以打字（支持中文）
+# 手机/另一台机器：把 127.0.0.1 换成这台机器的地址即可
+```
+
+这是"完全不影响主桌面"最彻底的形态：**不建任何 X 窗口**，帧通过
+`multipart/x-mixed-replace` 推给浏览器，输入走普通 GET 请求。
+
+- 不需要 WebSocket，不需要图像编码库——浏览器 `<img>` 直接认 BMP，我们已经有 BMP 写头了。
+- 代价是体积：900 宽一帧约 1.8MB，7fps 约 12MB/s。只在回环/局域网用，别往公网暴露。
+- 不带 `--no-gui` 时，PiP 窗口仍然会建出来（默认收起），两条通道可以同时用。
 
 **收起时一切照常**：抓帧、点击、打字、`frame` 命令全部不依赖窗口是否可见——
 它们走的是任务桌面（`:9x`）那条连接，和宿主窗口没有关系。只有"把帧贴到窗口上"这一步会跳过

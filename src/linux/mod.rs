@@ -19,6 +19,7 @@
 //!    于是"什么时候抓、抓了要不要发"必须自己算，否则 PiP 会变成一台抽水机。
 
 pub mod ctl;
+pub mod http;
 pub mod x11;
 pub mod xvfb;
 
@@ -79,6 +80,7 @@ pub fn run() {
     let mut size: Option<(u32, u32)> = None;
     let mut no_gui = false;
     let mut front = false;
+    let mut serve: Option<u16> = None;
     let mut after_launch = false;
 
     let mut i = 0;
@@ -120,6 +122,18 @@ pub fn run() {
             }
             "--selftest" => selftest = true,
             "--no-gui" => no_gui = true,
+            // 无窗口预览：主桌面上一个窗口都不出现，浏览器/手机打开看和操作
+            "--serve" => {
+                let next = argv.get(i + 1).and_then(|v| v.parse::<u16>().ok());
+                match next {
+                    Some(p) => {
+                        serve = Some(p);
+                        i += 2;
+                        continue;
+                    }
+                    None => serve = Some(7788),
+                }
+            }
             // 默认"唤起即最小化"：不弹窗、不抢焦点。--front 是给你自己看的时候用的。
             "--front" => front = true,
             // 兼容 Windows 侧参数：Linux 上没有对应行为，收了别报错，也别透传
@@ -203,6 +217,11 @@ pub fn run() {
     let app_ctl = app.clone();
     std::thread::spawn(move || ctl::serve(app_ctl));
 
+    if let Some(port) = serve {
+        let app_http = app.clone();
+        std::thread::spawn(move || http::serve(app_http, port));
+    }
+
     let trace = std::env::var("AGENTDESK_TRACE").ok().as_deref() == Some("1");
     let mut last_grab = Instant::now() - Duration::from_secs(1);
     let mut last_active = usize::MAX;
@@ -224,7 +243,9 @@ pub fn run() {
             // ctl 发来的显示/收起请求
             match SHOW_REQ.swap(0, Ordering::Relaxed) {
                 1 => g.activate(),
-                2 => g.iconify(),
+                2 => {
+                    let _ = g.iconify();
+                }
                 _ => {}
             }
             if g.closed {
@@ -339,6 +360,13 @@ fn handle_event(
     use x11rb::protocol::Event;
     match ev {
         Event::MapNotify(_) => gui.viewable = true,
+        // 用户从任务栏/Alt-Tab 点回来时，把 1x1 透明的"收起态"还原成正常窗口。
+        // 没有这一条，从任务栏召回会得到一个看不见的窗口。
+        Event::FocusIn(_) => {
+            if gui.is_parked() {
+                gui.activate();
+            }
+        }
         Event::UnmapNotify(_) => gui.viewable = false,
         Event::Error(e) => {
             // 抓热键被占用之类会以 X 错误的形式回来，别静默吞掉
@@ -365,8 +393,11 @@ fn handle_event(
             }
         }
         Event::ConfigureNotify(e) => {
-            gui.w = e.width;
-            gui.h = e.height;
+            // 收起态下窗口是 1x1，这时候的尺寸不能当客户区用，否则还原时会还原成 2x2
+            if !gui.is_parked() {
+                gui.w = e.width;
+                gui.h = e.height;
+            }
         }
         Event::KeyPress(e) => {
             // 全局热键：抓在 root 上，事件里的 window 是 root，和窗口内的按键区分开

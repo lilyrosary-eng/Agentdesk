@@ -360,11 +360,9 @@ fn frame(tag: &str, app: &Arc<Mutex<App>>) -> String {
     }
 }
 
-/// 落成 BMP。和 Windows 侧同一个格式：无压缩 32bpp，任何工具都能直接打开。
-/// 缺点也继承下来了——一帧 1600x900 就是 5.7MB，当 agent 的观察通道太贵，
-/// 后面要换 PNG/WebP 或干脆只回"结构性描述"。
-pub fn dump_bmp(tag: &str, s: &super::x11::Shot) -> Result<std::path::PathBuf, String> {
-    let (w, h) = (s.w, s.h);
+/// BMP 字节流。`dump_bmp` 与 HTTP 预览共用这份格式，避免两条路画出来的东西不一样。
+/// 无压缩 32bpp：任何工具都能直接打开，代价是一帧 1600x900 就 5.7MB。
+pub fn bmp_bytes(w: usize, h: usize, data: &[u8]) -> Vec<u8> {
     let row = w * 4;
     let image_size = row * h;
     let mut out = Vec::with_capacity(54 + image_size);
@@ -385,7 +383,15 @@ pub fn dump_bmp(tag: &str, s: &super::x11::Shot) -> Result<std::path::PathBuf, S
     out.extend_from_slice(&2835i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&s.data);
+    out.extend_from_slice(&data[..image_size.min(data.len())]);
+    out
+}
+
+pub fn dump_bmp(tag: &str, s: &super::x11::Shot) -> Result<std::path::PathBuf, String> {
+    if s.data.len() < s.w * s.h * 4 {
+        return Err(format!("帧数据不完整（{} 字节）", s.data.len()));
+    }
+    let out = bmp_bytes(s.w, s.h, &s.data);
     let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
     std::fs::write(&path, &out).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     Ok(path)
