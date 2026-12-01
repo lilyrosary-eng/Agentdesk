@@ -785,6 +785,31 @@ cargo build --release
 > "有读屏软件在运行"，客户端据此决定要不要播报——结果 systemd 拉起了 speech-dispatcher，
 > 用户那边鼠标悬停什么都开始朗读。**这个标志一个字节都不能碰。**
 
+### 11.58 浏览器任务（`--browser`）：真正的"指哪打哪"
+
+```bash
+./target/release/agentdesk --browser https://example.com
+> snapshot
+[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot
+@e1 input[text] "搜索框" 8,93 185x21
+@e2 button[submit] "搜索按钮" 197,90 69x25
+@e3 a "一个链接" 270,94 64x17
+> type @e1 浏览器里打字
+> click @e2
+> url
+file:///tmp/ad_test.html | CLICKED:浏览器里打字
+```
+
+浏览器跑在**虚拟桌面里**（`DISPLAY=:9x`），不是你的桌面。CDP 走
+`--remote-debugging-port=0`（真实端口写进 `DevToolsActivePort`），传输是手写的
+WebSocket，不引库；`snapshot` 的文本由页面里的 JS 拼好，Rust 只搬运字符串——
+省 token，也省掉一整层 JSON 解析。编号（`@eN`）由页面里的 `window.__ad.refs` 持有，
+点击/输入都按编号，坐标不出页面。
+
+> **血案**：第一版 `spawn_browser` 忘了设 `DISPLAY`，浏览器直接开到了用户的 `:0` 上，
+> 窗口在 PiP 里一片空白、`windows` 命令说"桌面里没有窗口"才暴露出来。
+> 现在这个函数必须传 display，空值直接拒绝启动。
+
 ### 11.6 无窗口预览（`--serve`）：主桌面上一个窗口都不出现
 
 ```bash

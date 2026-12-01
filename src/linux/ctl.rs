@@ -160,6 +160,9 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
         "snapshot" => (snapshot(app), false),
+        // 浏览器专属：打开页面 / 看当前地址
+        "goto" => (goto(arg, app), false),
+        "url" => (page_info(app), false),
         "focus" => (focus_el(arg, app), false),
         // 窗口的显示/收起。启动默认是收起的（不打扰用户），要用的时候才召回。
         "show" => {
@@ -173,6 +176,35 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "quit" => ("ok bye".into(), true),
         _ => (format!("err 未知命令：{head}"), false),
     }
+}
+
+/// 浏览器任务的 CDP 连接（懒建，失败返回错误文本）。
+fn cdp_of(app: &Arc<Mutex<App>>) -> Result<Arc<Mutex<Option<super::cdp::Cdp>>>, String> {
+    let a = app.lock().unwrap();
+    if a.tasks.is_empty() {
+        return Err("没有任务".into());
+    }
+    let idx = active_index().min(a.tasks.len() - 1);
+    let t = &a.tasks[idx];
+    match t.browser {
+        Some(_) => Ok(t.cdp.clone()),
+        None => Err("这个任务不是浏览器（用 --browser 启动才有页面语义）".into()),
+    }
+}
+
+fn cdp_eval(app: &Arc<Mutex<App>>, expr: &str) -> Result<String, String> {
+    let port = {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        a.tasks.get(idx).and_then(|t| t.browser).ok_or("不是浏览器任务")?
+    };
+    let cell = cdp_of(app)?;
+    let mut guard = cell.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(super::cdp::Cdp::connect(port)?);
+    }
+    let c = guard.as_mut().unwrap();
+    c.eval(expr)
 }
 
 /// 取活动任务的桌面连接与尺寸，**取完立刻放锁**。
@@ -220,6 +252,14 @@ fn tabs(app: &Arc<Mutex<App>>) -> String {
 /// 语义快照：把桌面读成"带编号的可点元素"。
 /// 输出刻意紧凑——每行一条，agent 直接照编号下手，不用猜坐标、不用看像素。
 fn snapshot(app: &Arc<Mutex<App>>) -> String {
+    // 浏览器任务优先走 CDP：DOM 保证树是完整的，比 AT-SPI 靠谱得多
+    if cdp_of(app).is_ok() {
+        let _ = cdp_eval(app, super::cdp::JS_BOOT);
+        match cdp_eval(app, "window.__adCollect()") {
+            Ok(txt) => return format!("[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot\n{txt}"),
+            Err(e) => return format!("err CDP 取页面失败：{e}"),
+        }
+    }
     let pids = {
         let a = app.lock().unwrap();
         if a.tasks.is_empty() {
@@ -260,6 +300,45 @@ fn snapshot(app: &Arc<Mutex<App>>) -> String {
     }
 }
 
+fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let url = unquote(arg);
+    if url.is_empty() {
+        return "err 用法：goto <url>".into();
+    }
+    let port = {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        match a.tasks.get(idx).and_then(|t| t.browser) {
+            Some(p) => p,
+            None => return "err 这个任务不是浏览器".into(),
+        }
+    };
+    let cell = match cdp_of(app) {
+        Ok(c) => c,
+        Err(e) => return format!("err {e}"),
+    };
+    let mut guard = cell.lock().unwrap();
+    if guard.is_none() {
+        match super::cdp::Cdp::connect(port) {
+            Ok(c) => *guard = Some(c),
+            Err(e) => return format!("err {e}"),
+        }
+    }
+    let c = guard.as_mut().unwrap();
+    let params = format!("{{\"url\":{}}}", super::cdp::json_str(&url));
+    match c.call("Page.navigate", &params) {
+        Ok(_) => format!("ok goto {url}"),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+fn page_info(app: &Arc<Mutex<App>>) -> String {
+    match cdp_eval(app, "location.href + ' | ' + document.title") {
+        Ok(t) => t,
+        Err(e) => format!("err {e}"),
+    }
+}
+
 fn ref_of(arg: &str) -> Option<usize> {
     let t = arg.trim();
     let t = t.strip_prefix('@').unwrap_or(t);
@@ -291,6 +370,15 @@ fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
         let Some(n) = ref_of(arg) else {
             return "err 用法：click @e3".into();
         };
+        // 浏览器任务：@eN 是页面里 __ad.refs 的下标，直接让页面自己点，
+        // 不查 REFS（那是 a11y 的表，两套编号别混）
+        if cdp_of(app).is_ok() {
+            let _ = cdp_eval(app, super::cdp::JS_BOOT);
+            return match cdp_eval(app, &format!("window.__adClick({n})")) {
+                Ok(t) => t,
+                Err(e) => format!("err CDP 点击失败：{e}"),
+            };
+        }
         let el = {
             let r = REFS.lock().unwrap();
             r.iter().find(|e| e.idx == n).cloned()
@@ -359,6 +447,22 @@ fn click_xy(x: i32, y: i32, app: &Arc<Mutex<App>>, what: String) -> String {
 }
 
 fn type_text(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    // 浏览器任务：type @e3 文字 —— 让页面自己填
+    if let Some((head, rest)) = arg.split_once(' ') {
+        if head.starts_with('@') && cdp_of(app).is_ok() {
+            if let Some(n) = ref_of(head) {
+                let _ = cdp_eval(app, super::cdp::JS_BOOT);
+                let expr = format!(
+                    "window.__adType({n}, {})",
+                    super::cdp::json_str(&unquote(rest))
+                );
+                return match cdp_eval(app, &expr) {
+                    Ok(t) => t,
+                    Err(e) => format!("err CDP 输入失败：{e}"),
+                };
+            }
+        }
+    }
     // type @e3 hello —— 先聚焦那个控件再打字
     let (arg, focus) = match arg.split_once(' ') {
         Some((head, rest)) if head.starts_with('@') => (rest, ref_of(head)),

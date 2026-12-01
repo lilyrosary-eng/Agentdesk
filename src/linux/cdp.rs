@@ -1,0 +1,313 @@
+//! CDP 通道：把"浏览器里的页面"读成一串 @eN，用编号点、用编号打字。
+//!
+//! 这是 agent-browser 那套体验在桌面这边的**确定性版本**：DOM 保证交互树是完整的，
+//! 不像 AT-SPI 要看应用心情。所以浏览器任务优先走这条，a11y 只当兜底。
+//!
+//! 实现上尽量薄：
+//! - 传输是 WebSocket（`--remote-debugging-port` 暴露的），握手 + 帧编解码手写，不引库；
+//! - **页面负责格式化**：`snapshot` 的文本由页面里的一段 JS 拼好，Rust 只搬运字符串，
+//!   不解析 JSON 树——这样既省 token 也省一堆解析代码；
+//! - 编号（`@eN`）由页面里的 `window.__ad.refs` 持有，点击/输入都用编号，坐标不出页面。
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use crate::util::log;
+
+pub struct Cdp {
+    stream: TcpStream,
+    next_id: u64,
+}
+
+impl Cdp {
+    /// 从 `<user-data-dir>/DevToolsActivePort` 里读到真实端口，再连页面。
+    pub fn connect(port: u16) -> Result<Cdp, String> {
+        let ws_path = page_target(port)?;
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .map_err(|e| format!("连不上 CDP 端口 {port}：{e}"))?;
+        stream.set_nodelay(true).ok();
+        // 一定要有超时：CDP 是长连接，对端不吭声时不能把整个 ctl 线程挂死（真挂死过）
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .ok();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        let mut cdp = Cdp { stream, next_id: 1 };
+        cdp.handshake(&ws_path)?;
+        Ok(cdp)
+    }
+
+    fn handshake(&mut self, path: &str) -> Result<(), String> {
+        // 固定 key 也能过：服务端不校验它的来源，只要格式合法。
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        self.stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("WS 握手写失败：{e}"))?;
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        // 读到头部结束
+        while !buf.ends_with(b"\r\n\r\n") {
+            if self.stream.read(&mut byte).map_err(|e| format!("WS 握手读失败：{e}"))? == 0 {
+                return Err("WS 握手被对端关闭".into());
+            }
+            buf.push(byte[0]);
+            if buf.len() > 8192 {
+                return Err("WS 握手响应过长".into());
+            }
+        }
+        let head = String::from_utf8_lossy(&buf);
+        if !head.starts_with("HTTP/1.1 101") {
+            return Err(format!("WS 握手失败：{}", head.lines().next().unwrap_or("")));
+        }
+        Ok(())
+    }
+
+    fn send_text(&mut self, payload: &str) -> Result<(), String> {
+        let data = payload.as_bytes();
+        let mut frame = Vec::with_capacity(data.len() + 14);
+        frame.push(0x81); // FIN + text
+        let len = data.len();
+        if len < 126 {
+            frame.push(0x80 | len as u8);
+        } else if len < 65536 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        frame.extend_from_slice(&mask);
+        for (i, b) in data.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream
+            .write_all(&frame)
+            .map_err(|e| format!("WS 发送失败：{e}"))
+    }
+
+    /// 读一条完整的文本消息（跳过 ping/pong）。
+    fn recv_text(&mut self) -> Result<String, String> {
+        loop {
+            let mut h = [0u8; 2];
+            self.stream
+                .read_exact(&mut h)
+                .map_err(|e| format!("WS 读头失败：{e}"))?;
+            let opcode = h[0] & 0x0f;
+            let masked = h[1] & 0x80 != 0;
+            let mut len = (h[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.stream.read_exact(&mut b).map_err(|e| e.to_string())?;
+                len = u16::from_be_bytes(b) as usize;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.stream.read_exact(&mut b).map_err(|e| e.to_string())?;
+                len = u64::from_be_bytes(b) as usize;
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                self.stream.read_exact(&mut m).map_err(|e| e.to_string())?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut data = vec![0u8; len];
+            self.stream
+                .read_exact(&mut data)
+                .map_err(|e| format!("WS 读体失败：{e}"))?;
+            if let Some(m) = mask {
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+            match opcode {
+                0x1 => return Ok(String::from_utf8_lossy(&data).to_string()),
+                0x8 => return Err("CDP 连接被对端关闭".into()),
+                _ => continue, // ping/pong/binary 都忽略
+            }
+        }
+    }
+
+    /// 发一条 CDP 命令，等它的回复，返回原始 JSON 文本。
+    pub fn call(&mut self, method: &str, params: &str) -> Result<String, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = format!("{{\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}");
+        self.send_text(&msg)?;
+        loop {
+            let txt = self.recv_text()?;
+            // 跳过事件（没有 id 的），只认自己那条回复
+            if !txt.contains(&format!("\"id\":{id}")) {
+                continue;
+            }
+            return Ok(txt);
+        }
+    }
+
+    /// Runtime.evaluate 一个表达式，返回它的字符串值（或错误文本）。
+    pub fn eval(&mut self, expr: &str) -> Result<String, String> {
+        let params = format!(
+            "{{\"expression\":{},\"returnByValue\":true,\"awaitPromise\":false}}",
+            json_str(expr)
+        );
+        let raw = self.call("Runtime.evaluate", &params)?;
+        if let Some(e) = extract_string(&raw, "\"exceptionDetails\"") {
+            let _ = e;
+        }
+        if raw.contains("\"exceptionDetails\"") {
+            return Err(format!(
+                "页面里报错：{}",
+                extract_string(&raw, "\"description\":").unwrap_or_else(|| "（无详情）".into())
+            ));
+        }
+        extract_string(&raw, "\"value\":").ok_or_else(|| format!("拿不到返回值：{raw}"))
+    }
+}
+
+/// `/json/list` 里挑第一个 type=page 的 webSocketDebuggerUrl 的路径部分。
+fn page_target(port: u16) -> Result<String, String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("连不上 {port}：{e}"))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    s.set_write_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    let req = format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    // 不用 read_to_string：Chromium 的 DevTools HTTP 服务不一定按 Connection: close 收尾，
+    // 会一直挂着等下一个请求（实测把 ctl 线程卡了 60 秒）。超时就当读完。
+    let mut body = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => body.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+        if body.contains("]") && body.contains("webSocketDebuggerUrl") {
+            break;
+        }
+    }
+    log(&format!("[cdp] /json/list 收到 {} 字节", body.len()));
+
+    // 简单扫：每遇到 "type": "page" 就往前找最近的 ws 地址
+    let mut best: Option<String> = None;
+    for chunk in body.split('{') {
+        if !chunk.contains("\"type\": \"page\"") && !chunk.contains("\"type\":\"page\"") {
+            continue;
+        }
+        if let Some(i) = chunk.find("ws://") {
+            let rest = &chunk[i..];
+            if let Some(j) = rest.find('"') {
+                best = Some(rest[..j].to_string());
+            }
+        }
+    }
+    let url = best.ok_or_else(|| {
+        "CDP 里没有可用的页面目标（浏览器可能还没开标签页）".to_string()
+    })?;
+    // ws://host:port/devtools/page/xxx → 取路径
+    let path = url
+        .splitn(4, '/')
+        .nth(3)
+        .map(|p| format!("/{p}"))
+        .ok_or_else(|| format!("WS 地址格式不对：{url}"))?;
+    log(&format!("[cdp] 页面目标 {path}"));
+    Ok(path)
+}
+
+pub fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 从 JSON 文本里取 `"key":"..."` 的字符串值（跳过转义）。
+fn extract_string(raw: &str, key: &str) -> Option<String> {
+    let i = raw.find(key)?;
+    let rest = &raw[i + key.len()..];
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                        if let Some(ch) = char::from_u32(v) {
+                            out.push(ch);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// 页面里注入的采集/操作函数。放在字符串里是为了"一次 evaluate 建好，后续只调用"。
+pub const JS_BOOT: &str = r#"
+(()=>{
+  const SEL='a,button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=combobox],[onclick],[contenteditable=true]';
+  window.__ad = window.__ad || {refs:[]};
+  window.__adCollect = () => {
+    const out=[]; window.__ad.refs=[];
+    for (const e of document.querySelectorAll(SEL)) {
+      const r=e.getBoundingClientRect();
+      if (r.width<2 || r.height<2) continue;
+      const st=getComputedStyle(e);
+      if (st.visibility==='hidden' || st.display==='none' || st.opacity==='0') continue;
+      const nm=(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||e.getAttribute('title')||e.value||'').trim().replace(/\s+/g,' ').slice(0,48);
+      window.__ad.refs.push(e);
+      const tag=e.tagName.toLowerCase();
+      const ty=e.type?('['+e.type+']'):'';
+      out.push('@e'+window.__ad.refs.length+' '+tag+ty+' "'+nm+'" '+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+(e.disabled?' [disabled]':''));
+      if(out.length>=150) break;
+    }
+    return out.length? out.join('\n') : '(页面上没有可交互元素)';
+  };
+  window.__adClick = (n) => {
+    const e=window.__ad.refs[n-1]; if(!e) return 'err 没有 @e'+n;
+    e.scrollIntoView({block:'center'});
+    const r=e.getBoundingClientRect();
+    const o={bubbles:true,cancelable:true,clientX:r.x+r.width/2,clientY:r.y+r.height/2};
+    e.dispatchEvent(new MouseEvent('mousedown',o));
+    e.dispatchEvent(new MouseEvent('mouseup',o));
+    e.dispatchEvent(new MouseEvent('click',o));
+    return 'ok 点了 '+e.tagName.toLowerCase();
+  };
+  window.__adType = (n,s) => {
+    const e=window.__ad.refs[n-1]; if(!e) return 'err 没有 @e'+n;
+    e.focus();
+    if (e.isContentEditable) { e.textContent=s; }
+    else if ('value' in e) { e.value=s; }
+    e.dispatchEvent(new Event('input',{bubbles:true}));
+    e.dispatchEvent(new Event('change',{bubbles:true}));
+    return 'ok 输入了 '+s.length+' 字符';
+  };
+  return 'boot ok';
+})()
+"#;

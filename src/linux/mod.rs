@@ -19,6 +19,7 @@
 //!    于是"什么时候抓、抓了要不要发"必须自己算，否则 PiP 会变成一台抽水机。
 
 pub mod a11y;
+pub mod cdp;
 pub mod ctl;
 pub mod http;
 pub mod x11;
@@ -46,6 +47,9 @@ pub struct Task {
     pub spawns: Vec<Child>,
     /// 最近一帧（ctl frame 直接落盘这个，不额外抓）
     pub last: Arc<Mutex<Option<x11::Shot>>>,
+    /// 浏览器任务的 CDP 端口（`--browser` 模式才有）。有它时 snapshot/click/type 走页面语义。
+    pub browser: Option<u16>,
+    pub cdp: Arc<Mutex<Option<cdp::Cdp>>>,
 }
 
 impl Task {
@@ -112,6 +116,7 @@ pub fn run() {
     let mut front = false;
     let mut serve: Option<u16> = None;
     let mut a11y_on = std::env::var("AGENTDESK_A11Y").ok().as_deref() == Some("1");
+    let mut browser_url: Option<String> = None;
     let mut after_launch = false;
 
     let mut i = 0;
@@ -154,6 +159,18 @@ pub fn run() {
             "--selftest" => selftest = true,
             // 语义层（AT-SPI）默认关闭：它会改动整个用户会话的无障碍开关
             "--a11y" => a11y_on = true,
+            // 浏览器模式：把目标换成 Chromium 系浏览器并开 CDP，snapshot 走页面语义
+            "--browser" => {
+                let next = argv.get(i + 1).cloned();
+                match next {
+                    Some(u) if !u.starts_with("--") => {
+                        browser_url = Some(u);
+                        i += 2;
+                        continue;
+                    }
+                    _ => browser_url = Some("about:blank".into()),
+                }
+            }
             "--no-gui" => no_gui = true,
             // 无窗口预览：主桌面上一个窗口都不出现，浏览器/手机打开看和操作
             "--serve" => {
@@ -243,7 +260,7 @@ pub fn run() {
 
     let mut tasks = Vec::new();
     for id in 0..task_count {
-        match spawn_task(id, &exe, &extra, &spawns) {
+        match spawn_task(id, &exe, &extra, &spawns, browser_url.as_deref()) {
             Some(t) => tasks.push(t),
             None => log(&format!("[task{id}] 起不来，跳过")),
         }
@@ -521,7 +538,67 @@ fn forward_key(app: &Arc<Mutex<App>>, gui: &x11::Gui, code: u8, state: u16, down
     });
 }
 
-fn spawn_task(id: usize, exe: &str, extra: &[String], spawns: &[String]) -> Option<Task> {
+/// 起一个 Chromium 系浏览器并等它就绪，返回 (进程, CDP 端口)。
+fn spawn_browser(id: usize, url: &str, size: (u32, u32), display: &str) -> Option<(Child, u16)> {
+    // 血案：第一版忘了设 DISPLAY，浏览器直接开到了用户的 :0 上——
+    // 这等于把"绝不碰主桌面"的承诺当场破掉。这里必须有 display 参数，空值直接拒绝。
+    if display.is_empty() {
+        log(&format!("[task{id}] 内部错误：没有传 DISPLAY，拒绝启动浏览器"));
+        return None;
+    }
+    let exe = ["microsoft-edge", "google-chrome", "chromium", "chromium-browser"]
+        .iter()
+        .find(|b| {
+            std::process::Command::new("which")
+                .arg(b)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .map(|s| s.to_string())?;
+    let profile = std::env::temp_dir().join(format!(
+        "agentdesk_browser_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = std::fs::create_dir_all(&profile);
+    let child = std::process::Command::new(&exe)
+        .env("DISPLAY", display)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("XDG_SESSION_TYPE")
+        .arg("--remote-debugging-port=0")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-gpu")
+        .arg("--disable-dev-shm-usage")
+        .arg(format!("--window-size={},{}", size.0, size.1))
+        .arg(url)
+        .spawn()
+        .ok()?;
+    // Chromium 会把真实端口写进 DevToolsActivePort（第一行）
+    let f = profile.join("DevToolsActivePort");
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(15) {
+        if let Ok(txt) = std::fs::read_to_string(&f) {
+            if let Some(p) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
+                log(&format!("[task{id}] 浏览器 CDP 端口 {p}（{exe}）"));
+                return Some((child, p));
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    log(&format!("[task{id}] 浏览器 15s 内没写出 DevToolsActivePort"));
+    Some((child, 0))
+}
+
+fn spawn_task(
+    id: usize,
+    exe: &str,
+    extra: &[String],
+    spawns: &[String],
+    browser_url_for_task: Option<&str>,
+) -> Option<Task> {
     let (w, h) = desk_size();
     let desk = match xvfb::Desk::start(w, h) {
         Ok(d) => d,
@@ -554,28 +631,45 @@ fn spawn_task(id: usize, exe: &str, extra: &[String], spawns: &[String]) -> Opti
         extra.to_vec()
     };
 
-    let mut cmd = Command::new(exe);
-    xvfb::die_with_parent(&mut cmd);
-    let child = match cmd
-        .args(&args)
-        .env("DISPLAY", &desk.name)
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("XDG_SESSION_TYPE")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => {
-            log(&format!(
-                "[task{id}] 已启动 {exe} pid={} on {}",
-                c.id(),
-                desk.name
-            ));
-            Some(c)
+    let mut browser_port: Option<u16> = None;
+    let child = if let Some(url) = browser_url_for_task {
+        // 浏览器模式：进程换成 Chromium 系，并开 CDP
+        match spawn_browser(id, url, (w, h), &desk.name) {
+            Some((c, port)) => {
+                browser_port = if port > 0 { Some(port) } else { None };
+                Some(c)
+            }
+            None => {
+                log(&format!(
+                    "[task{id}] 找不到 Chromium 系浏览器（edge/chrome/chromium）"
+                ));
+                None
+            }
         }
-        Err(e) => {
-            log(&format!("[task{id}] 启动 {exe} 失败：{e}"));
-            None
+    } else {
+        let mut cmd = Command::new(exe);
+        xvfb::die_with_parent(&mut cmd);
+        match cmd
+            .args(&args)
+            .env("DISPLAY", &desk.name)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => {
+                log(&format!(
+                    "[task{id}] 已启动 {exe} pid={} on {}",
+                    c.id(),
+                    desk.name
+                ));
+                Some(c)
+            }
+            Err(e) => {
+                log(&format!("[task{id}] 启动 {exe} 失败：{e}"));
+                None
+            }
         }
     };
 
@@ -609,6 +703,8 @@ fn spawn_task(id: usize, exe: &str, extra: &[String], spawns: &[String]) -> Opti
         child,
         spawns: sp,
         last: Arc::new(Mutex::new(None)),
+        browser: browser_port,
+        cdp: Arc::new(Mutex::new(None)),
     })
 }
 
