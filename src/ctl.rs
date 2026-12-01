@@ -192,11 +192,24 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
         }
         "key" => match key_vk(rest) {
             Some(vk) => {
-                send(Action::Key { vk, scan: 0, ext: false, up: false });
-                send(Action::Key { vk, scan: 0, ext: false, up: true });
-                (format!("ok key {rest}"), false)
+                // 按键语义：必须发 **WM_KEYDOWN + WM_KEYUP**（带扫描码），不能走 WM_CHAR。
+                // 以前可打印键被转成 WM_CHAR，记事本这类控件能插字，但 Electron/Chromium
+                // （游戏/RMMZ 这类）只认 keydown 事件，键盘就"半通"了。
+                let scan = unsafe { MapVirtualKeyW(vk as u32, 0) as u16 };
+                send(Action::Key { vk, scan, ext: false, up: false });
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                send(Action::Key { vk, scan, ext: false, up: true });
+                (
+                    format!("ok key {rest}（VK=0x{vk:02x} scan=0x{scan:02x}）"),
+                    false,
+                )
             }
-            None => (format!("err 不认识的键 {rest}（enter/tab/back/esc/up/down/left/right/space）"), false),
+            None => (
+                format!(
+                    "err 不认识的键 {rest}（字母/数字/f1-f12/enter/tab/back/esc/up/down/left/right/space/del/shift/ctrl/alt，或原始 vk:0x5a）"
+                ),
+                false,
+            ),
         },
         // 从"共享帧"直接落盘：**完全不碰窗口**（不显示、不置顶、不读屏幕），
         // 所以窗口最小化/隐藏/被完全遮挡时照样能取到当前画面。
@@ -204,16 +217,11 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
         "frame" => {
             let tag = if rest.is_empty() { "frame" } else { rest };
             // 缩略图后端下画面是 DWM 直接画到 PiP 表面的，共享缓冲里没有像素。
-            // 这时从屏幕读 PiP 客户区（CAPTUREBLT 能读到合成层）才是"当前真画面"，
-            // 否则会拿上一帧旧像素冒充新帧 —— 那是验收里最难发现的一类假通过。
-            if crate::thumb::mode() {
-                let pip = pip_hwnd();
-                if !pip.is_null() && unsafe { IsIconic(pip) } == 0 {
-                    if let Some(p) = crate::thumb::capture_pip_to(&format!("{tag}")) {
-                        return (format!("ok frame {} (缩略图层·屏幕读 DWM 合成结果)", p.display()), false);
-                    }
-                    return ("err frame 缩略图层读屏失败（看日志 read_screen）".into(), false);
-                }
+            // 用屏幕读会被压在上面的窗口污染（实测截到过别的程序），所以这里请抓帧线程
+            // 强制跑一轮 PrintWindow，把**真像素**写回共享帧 —— 不依赖 PiP 可见、不怕遮挡。
+            let need_real_px = crate::thumb::mode();
+            if need_real_px {
+                crate::capture::force_pw_once();
             }
             // 窗口最小化 + 没人操作时，抓帧线程是整体休眠的（省 CPU）。这里先叫它抓一帧，
             // 最多等 1.2s；等不到就复用上一帧并明确标注，绝不让调用方拿到"过期的还说是新的"。
@@ -424,7 +432,38 @@ fn unquote(s: &str) -> String {
 }
 
 fn key_vk(name: &str) -> Option<u16> {
-    Some(match name.to_ascii_lowercase().as_str() {
+    let n = name.trim().to_ascii_lowercase();
+    // 原始虚拟键：`key vk:0x5a`（游戏/Chromium 这类只认 KEYDOWN 的目标最省事）
+    if let Some(rest) = n.strip_prefix("vk:") {
+        let v = if let Some(h) = rest.strip_prefix("0x") {
+            u16::from_str_radix(h, 16).ok()
+        } else {
+            rest.parse::<u16>().ok()
+        };
+        return match v {
+            Some(v) if v > 0 && v < 0x100 => Some(v),
+            _ => None,
+        };
+    }
+    // f1..f12
+    if let Some(num) = n.strip_prefix('f') {
+        if let Ok(i) = num.parse::<u32>() {
+            if (1..=12).contains(&i) {
+                return Some((VK_F1 + i - 1) as u16);
+            }
+        }
+    }
+    // 单字母 a-z / 单数字 0-9：VK 就是大写字母 / 数字本身的码位
+    let mut it = n.chars();
+    if let (Some(c), None) = (it.next(), it.next()) {
+        if c.is_ascii_lowercase() {
+            return Some(c.to_ascii_uppercase() as u16);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u16);
+        }
+    }
+    Some(match n.as_str() {
         "enter" | "return" => VK_RETURN as u16,
         "tab" => VK_TAB as u16,
         "back" | "backspace" => VK_BACK as u16,
@@ -435,6 +474,13 @@ fn key_vk(name: &str) -> Option<u16> {
         "right" => VK_RIGHT as u16,
         "space" => VK_SPACE as u16,
         "del" | "delete" => VK_DELETE as u16,
+        "shift" => VK_SHIFT as u16,
+        "ctrl" | "control" => VK_CONTROL as u16,
+        "alt" => VK_MENU as u16,
+        "home" => VK_HOME as u16,
+        "end" => VK_END as u16,
+        "pgup" | "pageup" => VK_PRIOR as u16,
+        "pgdn" | "pagedown" => VK_NEXT as u16,
         _ => return None,
     })
 }
@@ -528,7 +574,7 @@ fn state() -> Option<String> {
             s.h,
             s.cursor.x,
             s.cursor.y,
-            if crate::thumb::mode() { "dwm-thumbnail" } else { "printwindow" },
+            crate::capture::backend_now(),
             s.seq,
             s.views.len(),
             s.title

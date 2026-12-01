@@ -70,6 +70,66 @@ pub fn demand() {
     DEMAND.store(true, Ordering::Relaxed);
 }
 
+/// "请用 PrintWindow 真实抓一帧"：缩略图后端下共享缓冲里没有像素（画面是 DWM 合成的），
+/// 而屏幕读会被任何压在 PiP 上的窗口污染（实测截到过别的程序）。所以 ctl `frame` 走这条：
+/// 让抓帧线程无视当前后端，临时跑一轮 PrintWindow，把真像素写回共享帧。
+static FORCE_PW: AtomicBool = AtomicBool::new(false);
+
+pub fn force_pw_once() {
+    FORCE_PW.store(true, Ordering::Relaxed);
+    DEMAND.store(true, Ordering::Relaxed);
+}
+
+/// 启动即锁定缩略图后端（`--thumb`，探针用），不参与自动切换
+static THUMB_LOCKED: AtomicBool = AtomicBool::new(false);
+/// 可见态是否自动切缩略图（`AGENTDESK_VIS_THUMB=0` 关）
+static VIS_THUMB: AtomicBool = AtomicBool::new(true);
+
+/// 当前"会走哪个后端"的**实时**判定。
+/// 不能用抓帧线程写进共享态的字段：最小化后抓帧线程整体休眠，那个字段会停在旧值，
+/// `state` 就会报出过期的后端（验收里踩过一次）。
+pub fn backend_now() -> &'static str {
+    if THUMB_LOCKED.load(Ordering::Relaxed) {
+        return "dwm-thumbnail";
+    }
+    let pip = crate::pip_hwnd();
+    let live = !pip.is_null()
+        && unsafe { IsIconic(pip) } == 0
+        && unsafe { IsWindowVisible(pip) } != 0;
+    if live && VIS_THUMB.load(Ordering::Relaxed) {
+        "dwm-thumbnail"
+    } else {
+        "printwindow"
+    }
+}
+
+/// PiP 客户区尺寸，带缓存。
+/// PiP 最小化后 `GetClientRect` 返回 **0x0**，任何依赖它反算坐标的路径都会整条失效
+/// （"最小化时 click 完全不可用"就是这么来的）。所以拿不到就把上次的有效值记下来复用。
+static CLIENT_SIZE: std::sync::Mutex<(i32, i32)> = std::sync::Mutex::new((0, 0));
+
+pub fn client_size(pip: HWND) -> (i32, i32) {
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(pip, &mut rc) };
+    let (w, h) = (rc.width(), rc.height());
+    if w > 0 && h > 0 {
+        if let Ok(mut g) = CLIENT_SIZE.lock() {
+            *g = (w, h);
+        }
+        return (w, h);
+    }
+    let cached = CLIENT_SIZE.lock().map(|g| *g).unwrap_or((0, 0));
+    // 只在"第一次发现拿不到"时打一条：这里每帧都会被调到，一直打会把日志冲爆
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        log(&format!(
+            "[geom] PiP 客户区读到 {w}x{h}（最小化），改用缓存 {}x{}；后续不再重复提示",
+            cached.0, cached.1
+        ));
+    }
+    cached
+}
+
 /// 每个任务一条抓帧线程：只有 `active` 为真时才抓，非活动任务几乎不耗 CPU。
 pub fn start(
     desk: HDESK,
@@ -139,6 +199,8 @@ fn capture_loop(
     // --thumb 启动即锁定缩略图后端（探针用）；否则按 PiP 可见性自动切换
     let thumb_locked = crate::thumb::mode();
     let vis_thumb_on = std::env::var("AGENTDESK_VIS_THUMB").ok().as_deref() != Some("0");
+    THUMB_LOCKED.store(thumb_locked, Ordering::Relaxed);
+    VIS_THUMB.store(vis_thumb_on, Ordering::Relaxed);
     log(&format!(
         "[capture#{task_id}] 双后端：{}，可见态自动切缩略图={}",
         if thumb_locked { "锁定 --thumb" } else { "自动" },
@@ -206,10 +268,32 @@ fn capture_loop(
             // 现在只有三种情况会抓：有人操作（WAKE_UNTIL 内）、窗口可见（用户在看）、
             // 或者外部显式要帧（ctl frame / 自截图 / F9）。其余时间 CPU 趋近 0。
             let now = GetTickCount64();
+            let live_vis = IsIconic(pip) == 0 && IsWindowVisible(pip) != 0;
+            // ---- 双后端自动切换（放在休眠判断之前，休眠唤醒后一进来就对齐）----
+            // 实测单帧成本：PrintWindow 90ms + 合成缩放 9ms ≈ 100ms（可见时最多 ~10fps）。
+            // 而 DWM 缩略图由系统合成，本进程只更新元数据 → 单帧 ≈ 0ms，画面还能吃到 DWM 的 60Hz。
+            // 代价是缩略图只在 PiP 可见时才渲染，所以**可见走缩略图、最小化走 PrintWindow**。
+            // AGENTDESK_VIS_THUMB=0 可关掉自动切换。
+            if !thumb_locked {
+                let want = vis_thumb_on && live_vis;
+                if want != crate::thumb::mode() {
+                    crate::thumb::set_mode(want);
+                    if !want && !thumbs.is_empty() {
+                        // 切回 PrintWindow：必须先撤掉缩略图，否则它还会叠在我们自绘的画面上
+                        thumbs.clear();
+                    }
+                    log(&format!(
+                        "[capture#{task_id}] 后端切换 → {}（PiP {}）",
+                        if want { "DWM 缩略图" } else { "PrintWindow" },
+                        if want { "可见" } else { "最小化" }
+                    ));
+                }
+            }
             let hot = now < WAKE_UNTIL.load(Ordering::Relaxed);
-            let visible = (IsIconic(pip) == 0 && IsWindowVisible(pip) != 0) || always;
+            let visible = live_vis || always;
             let wanted = DEMAND.swap(false, Ordering::Relaxed);
-            if !hot && !visible && !wanted {
+            let force_pw = FORCE_PW.swap(false, Ordering::Relaxed);
+            if !hot && !visible && !wanted && !force_pw {
                 // 不能用一次 Sleep(off_ms)：那样"外部突然要一帧"要等到整段睡完（实测 1.2s+）。
                 // 改成 50ms 粒度的小睡，随时检查需求，醒了立刻上去抓 —— 空闲仍几乎不耗 CPU。
                 let mut slept = 0u32;
@@ -217,6 +301,7 @@ fn capture_loop(
                     Sleep(50);
                     slept += 50;
                     if DEMAND.load(Ordering::Relaxed)
+                        || FORCE_PW.load(Ordering::Relaxed)
                         || WAKE_UNTIL.load(Ordering::Relaxed) > GetTickCount64()
                         || IsIconic(pip) == 0
                     {
@@ -225,8 +310,11 @@ fn capture_loop(
                 }
                 continue;
             }
-            if wanted {
-                log(&format!("[capture#{task_id}] 按需抓帧（外部请求了一帧）"));
+            if wanted || force_pw {
+                log(&format!(
+                    "[capture#{task_id}] 按需抓帧（外部请求了一帧{}）",
+                    if force_pw { "，强制 PrintWindow" } else { "" }
+                ));
             }
             let mut slot: Option<(HWND, RECT)> = None;
             EnumDesktopWindows(desk, Some(enum_cb), &mut slot as *mut _ as LPARAM);
@@ -254,29 +342,9 @@ fn capture_loop(
             };
             empty_streak = 0;
 
-            // ---- 双后端自动切换：可见态交 DWM，最小化态自己 PrintWindow ----
-            // 实测单帧成本：PrintWindow 90ms + 合成缩放 9ms ≈ 100ms（可见时最多 ~10fps）。
-            // 而 DWM 缩略图由系统合成，本进程只更新元数据 → 单帧 ≈ 0ms，画面还能吃到 DWM 的 60Hz。
-            // 代价是缩略图只在 PiP 可见时才渲染，所以**可见走缩略图、最小化走 PrintWindow**，
-            // 两条路各自用在它便宜的场合，谁都不将就。AGENTDESK_VIS_THUMB=0 可关掉自动切换。
-            if !thumb_locked {
-                let want = vis_thumb_on && IsIconic(pip) == 0 && IsWindowVisible(pip) != 0;
-                if want != crate::thumb::mode() {
-                    crate::thumb::set_mode(want);
-                    if !want && !thumbs.is_empty() {
-                        // 切回 PrintWindow：必须先撤掉缩略图，否则它还会叠在我们自绘的画面上
-                        thumbs.clear();
-                    }
-                    log(&format!(
-                        "[capture#{task_id}] 后端切换 → {}（PiP {}）",
-                        if want { "DWM 缩略图" } else { "PrintWindow" },
-                        if want { "可见" } else { "最小化" }
-                    ));
-                }
-            }
-
             // ---- 缩略图模式：画面交给 DWM 合成，本进程一次 PrintWindow 都不做 ----
-            if crate::thumb::mode() {
+            // `force_pw` 例外：外部要真像素（ctl frame）时，本轮临时改走 PrintWindow。
+            if crate::thumb::mode() && !force_pw {
                 // 帧内容和映射必须同源：DWM 合成的是**可见表面**，而 GetWindowRect 带着
                 // Win10 起那圈不可见缩放边框（250% 下 16~20 物理像素），拿它做映射就是
                 // "点哪儿都偏一点、越靠边越偏"。这里统一改成可见矩形。
@@ -308,10 +376,9 @@ fn capture_loop(
                     Some(u) => u,
                     None => continue,
                 };
-                let mut cr = RECT::default();
-                GetClientRect(pip, &mut cr);
+                let (cw_c, ch_c) = client_size(pip);
                 let (scale, _ox, _oy, dests) =
-                    crate::thumb::layout_views(&items, union, cr.width(), cr.height());
+                    crate::thumb::layout_views(&items, union, cw_c, ch_c);
                 sync_thumbs(&mut thumbs, pip, &items, &dests, task_id, scale);
 
                 // 标题必须在锁外取：window_title 是跨进程 GetWindowTextW，目标线程一忙就把锁拖住，
@@ -333,6 +400,8 @@ fn capture_loop(
                     s.w = union.width().max(1) as u32;
                     s.h = union.height().max(1) as u32;
                     s.views = views;
+                                        s.cw = cw_c;
+                                        s.ch = ch_c;
                     s.data.clear();
                     // 只在"光标还不知道在哪儿"时给个初值；之后一律交给 cursor_track 线程，
                     // 否则每 250ms 就把真光标位置覆盖成窗口中心，看起来就是"光标一秒动一次"。
@@ -553,11 +622,10 @@ fn capture_loop(
             let title = crate::desktop::window_title(hwnd);
             // 点击/光标映射要用"每扇窗在客户区里的位置"，和缩略图模式同一套算法，
             // 否则换后端以后点哪儿都偏
-            let mut cr = RECT::default();
-            GetClientRect(pip, &mut cr);
+            let (cw_c, ch_c) = client_size(pip);
             let vr_items: Vec<(usize, RECT)> = items.iter().map(|(h, r, _)| (*h, *r)).collect();
             let (scale, _ox, _oy, dests) =
-                crate::thumb::layout_views(&vr_items, union, cr.width(), cr.height());
+                crate::thumb::layout_views(&vr_items, union, cw_c, ch_c);
             let views: Vec<crate::frame::View> = vr_items
                 .iter()
                 .zip(dests.iter())
@@ -578,6 +646,8 @@ fn capture_loop(
                 s.seq += 1;
                 s.last_ok = any_ok;
                 s.views = views;
+                                        s.cw = cw_c;
+                                        s.ch = ch_c;
                 s.data.clear();
                 s.data.extend_from_slice(&buf);
             }

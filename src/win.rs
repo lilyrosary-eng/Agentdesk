@@ -133,6 +133,12 @@ pub const VK_F8: u32 = 0x77;
 pub const VK_F9: u32 = 0x78;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_CONTROL: u32 = 0x11;
+pub const VK_SHIFT: u32 = 0x10;
+pub const VK_MENU: u32 = 0x12;
+pub const VK_HOME: u32 = 0x24;
+pub const VK_END: u32 = 0x23;
+pub const VK_PRIOR: u32 = 0x21;
+pub const VK_NEXT: u32 = 0x22;
 
 // ---- GDI 文本 ----
 pub const TRANSPARENT: i32 = 1;
@@ -744,6 +750,27 @@ pub fn vk_to_char(vk: u16) -> Option<u16> {
         0x0D => Some(0x0D),
         0x09 => Some(0x09),
         _ => None,
+    }
+}
+
+/// 字符 → 虚拟键（用于把"打字"变成 KEYDOWN/KEYUP，Chromium 才认）。
+/// 只覆盖 ASCII 可打印字符；中文等没有对应 VK 的一律返回 None（退回 WM_CHAR）。
+pub fn vk_for_char(c: u32) -> Option<u16> {
+    // 交给系统映射：VkKeyScanW 低字节就是 VK，0xFF 表示无对应键
+    let r = unsafe { VkKeyScanW(c as i16) };
+    if r == -1 {
+        // 非 ASCII / 无映射
+        return if (0x20..0x7f).contains(&c) {
+            Some(c as u16)
+        } else {
+            None
+        };
+    }
+    let vk = (r & 0xFF) as u16;
+    if vk == 0xFF {
+        None
+    } else {
+        Some(vk)
     }
 }
 

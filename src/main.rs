@@ -404,6 +404,12 @@ fn main() {
         return;
     }
     PIP.store(hwnd as isize, Ordering::SeqCst);
+    // 立刻把客户区尺寸记进缓存：PiP 马上会被最小化，之后 `GetClientRect` 只会返回 0x0，
+    // 而点击坐标反算必须要有这个尺寸（这就是"最小化时 click 不可用"的根因）。
+    {
+        let (cw0, ch0) = capture::client_size(hwnd);
+        util::log(&format!("[geom] PiP 客户区 {cw0}x{ch0}（用于点击反算的基准）"));
+    }
     MAIN_TID.store(unsafe { GetCurrentThreadId() } as usize, Ordering::SeqCst);
     // 动画皮肤（link/busy/help/working）需要有人按帧推进覆盖层，静态皮肤下它只空转看开关
     start_anim_tick(hwnd);
@@ -1860,25 +1866,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 /// 这里曾经先把 cy 减掉 tab_h() 再和 dst.top 比，等于减了两次 ——
 /// 250% 缩放下垂直偏 75 物理像素，正是"点击错位"的主要来源。
 pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
-    let sp = frame::active()?;
-    // 先看一眼有没有帧（锁用完立刻放：后面两个分支各自再锁一次，
-    // `std::sync::Mutex` 不可重入，外层一直持着会在内层自锁）
-    {
-        let Ok(s) = sp.lock() else { return None };
-        if s.w == 0 || s.h == 0 || (s.data.is_empty() && !thumb::mode()) {
+    let sp = match frame::active() {
+        Some(s) => s,
+        None => {
+            util::log("[map] 拿不到活动任务的共享帧（还没有帧/没有活动任务）");
             return None;
         }
-    }
+    };
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
-    let cw = rc.width();
-    let ch_full = rc.height();
-    let ch_area = (ch_full - tab_h()).max(1);
+    let (mut cw, mut ch_full) = (rc.width(), rc.height());
+    let mut ch_area = (ch_full - tab_h()).max(1);
     if cw <= 0 || ch_full <= 0 {
+        // PiP 最小化时 GetClientRect 返回 0x0 —— 这里必须退回抓帧时缓存的尺寸，
+        // 否则"最小化就点不了"。缓存也没有才真的无解。
+        let (cw_c, ch_c) = crate::capture::client_size(hwnd);
+        util::log(&format!(
+            "[map] 实时客户区 {cw}x{ch_full} 无效 → 用缓存 {cw_c}x{ch_c}"
+        ));
+        cw = cw_c;
+        ch_full = ch_c;
+        ch_area = (ch_full - tab_h()).max(1);
+    }
+    if cw <= 0 || ch_full <= 0 {
+        util::log("[map] 实时与缓存客户区都无效，无法反算（PiP 是否已创建？）");
         return None;
     }
     // 底部任务栏那一带不是画面（现在是"底部扣"，画面从 y=0 开始），直接拒掉
     if cy >= ch_area {
+        util::log(&format!("[map] y={cy} 落在底部任务栏带（画面高 {ch_area}）"));
         return None;
     }
     {
@@ -1926,6 +1942,22 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
                 }
                 Some((h, p, sw))
             } else {
+                // 关键诊断：点不中时把几何原样打出来，否则"最小化点不了"只能靠猜
+                util::log(&format!(
+                    "[map] ({cx},{cy}) 不命中：客户区 {cw}x{ch_full} 画面高 {ch_area} 视图={} {:?}",
+                    s.views.len(),
+                    s.views
+                        .iter()
+                        .map(|v| format!(
+                            "hwnd=0x{:x} dest=({},{} {}x{})",
+                            v.hwnd,
+                            v.dest.left,
+                            v.dest.top,
+                            v.dest.width(),
+                            v.dest.height()
+                        ))
+                        .collect::<Vec<_>>()
+                ));
                 None
             }
         };

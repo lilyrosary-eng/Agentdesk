@@ -370,31 +370,25 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 if h.is_null() {
                     return Err(0);
                 }
-                // 可打印键/回车/Tab/退格 → WM_CHAR（插入语义）；其余 → WM_KEYDOWN/WM_KEYUP。
-                // 不要两个都投：那会一个字插两遍。
-                if !up {
-                    if let Some(ch) = vk_to_char(vk) {
-                        if !st.key_logged {
-                            st.key_logged = true;
-                            log(&format!(
-                                "[input] 键盘目标 hwnd=0x{:x} cls='{}' top=0x{:x} top_cls='{}'",
-                                h as usize,
-                                crate::desktop::window_class(h),
-                                top as usize,
-                                crate::desktop::window_class(top)
-                            ));
-                        }
-                        post(h, WM_CHAR, ch as usize, 1);
+                // 目标是不是"文本插入型"控件：Edit/RichEdit/浏览器输入框这类，
+                // 发 KEYDOWN 就够（它的消息循环 TranslateMessage 会生成 WM_CHAR），
+                // 再补 KEYUP 会**插两遍**（实测记事本 "zz"）。而游戏/Chromium 必须收到
+                // 完整的按下+抬起才能驱动游戏逻辑，所以按类名分流，两边的语义都不牺牲。
+                let cls = crate::desktop::window_class(h).to_ascii_lowercase();
+                let text_like = cls.contains("edit")
+                    || cls.contains("richedit")
+                    || cls.contains("textbox")
+                    || cls.contains("scintilla");
+                let sc = if scan != 0 { scan } else { MapVirtualKeyW(vk as u32, 0) as u16 };
+                let lp_down = (1 | ((sc as isize) << 16)) as LPARAM;
+                if up {
+                    if text_like {
                         return Ok(());
                     }
-                } else if vk_to_char(vk).is_some() {
-                    // 可打印键的"抬起"不再单独投：实测每次 KEYUP 也会让经典 Edit 插一次字，
-                    // 与前面的 WM_CHAR 叠加，就变成 "hheelllloo"。
+                    post(h, WM_KEYUP, vk as usize, (lp_down | 0xC000_0000u32 as isize) as LPARAM);
                     return Ok(());
                 }
-                let sc = if scan != 0 { scan } else { MapVirtualKeyW(vk as u32, 0) as u16 };
-                let lparam = (1 | ((sc as isize) << 16)) as LPARAM;
-                post(h, if up { WM_KEYUP } else { WM_KEYDOWN }, vk as usize, lparam);
+                post(h, WM_KEYDOWN, vk as usize, lp_down);
                 Ok(())
             }
             Action::Focus(x) => {
@@ -410,6 +404,19 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 if h.is_null() {
                     return Err(0);
                 }
+                // ASCII 可打印字符走 **KEYDOWN+KEYUP**：Chromium/Electron（游戏）不认 WM_CHAR，
+                // 只认 keydown 事件；经典 Edit 则由目标的消息循环 TranslateMessage 自动生成 WM_CHAR。
+                // 这样一套输入同时打通"记事本能打字"和"游戏按键有反应"。
+                if let Some(vk16) = crate::win::vk_for_char(c as u32) {
+                    let vk = vk16 as u32;
+                    let sc = unsafe { MapVirtualKeyW(vk, 0) as u16 };
+                    // 只投 KEYDOWN：目标循环 TranslateMessage 会生成 WM_CHAR 完成插入。
+                    // **不要**再补 KEYUP —— 实测补了以后经典 Edit 会插两遍（"zz"）。
+                    // 需要"完整按下/抬起"的是 `key` 命令（游戏按键），不是打字。
+                    post(h, WM_KEYDOWN, vk as usize, (1 | ((sc as isize) << 16)) as LPARAM);
+                    return Ok(());
+                }
+                // 非 ASCII（中文等）没有对应 VK，只能投 WM_CHAR
                 post(h, WM_CHAR, c as usize, 1);
                 Ok(())
             }

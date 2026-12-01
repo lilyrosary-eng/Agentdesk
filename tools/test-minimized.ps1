@@ -202,6 +202,36 @@ $fgb = [WQ2]::GetForegroundWindow()
 Check '两实例都没抢前台' (($fgb -ne $a.Pip) -and ($fgb -ne $b.Pip)) "fg=0x$('{0:x}' -f $fgb)"
 Check '两实例都保持最小化' ([WQ2]::IsIconic($a.Pip) -and [WQ2]::IsIconic($b.Pip)) "A=$([WQ2]::IsIconic($a.Pip)) B=$([WQ2]::IsIconic($b.Pip))"
 
+# ============ H. 可见态：自动切 DWM 缩略图（CPU 极低，且仍能取到真像素）============
+# 这一段是"双后端"的验收：show 只是显示，不抢前台；可见后应自动切到缩略图后端，
+# 且 frame 必须还能拿到真画面（靠抓帧线程强制跑一轮 PrintWindow，不靠屏幕读——屏幕读会被遮挡物污染）。
+Send-Ctl $a.Port 'show' | Out-Null
+Start-Sleep -Milliseconds 2500
+Sample-Fg $a.Pip
+$stVis = Send-Ctl $a.Port 'state'
+Check '可见态自动切到 DWM 缩略图' ($stVis -match '后端=dwm-thumbnail') $stVis
+$cpuVis0 = (Get-Process -Id $a.Pid).CPU
+Start-Sleep -Seconds 4
+$cpuVis = (Get-Process -Id $a.Pid).CPU - $cpuVis0
+$pctVis = [math]::Round($cpuVis / 4 * 100, 1)
+Check '可见态 CPU 极低（<5% 单核，旧单后端为 ~26%）' ($pctVis -lt 5) ("4s CPU ${cpuVis}s → ${pctVis}% 单核")
+
+$tagV = "VISPX$(Get-Random -Maximum 99999)"
+Send-Ctl $a.Port "type $tagV" | Out-Null
+Start-Sleep -Milliseconds 800
+$pv = Frame-Pixels $a.Port 'vis_px'
+$rdV = Send-Ctl $a.Port 'read'
+$whites = 0
+if ($pv) { $whites = @($pv.White | Where-Object { $_ }).Count }
+Check '可见态注入生效并被回读' ($rdV -match [regex]::Escape($tagV)) $rdV
+Check '可见态 frame 拿到真像素（非空帧/非遮挡物）' (($pv -ne $null) -and ($whites -gt 100)) "$(if ($pv) { $pv.Path } else { '无' }) 白色采样点 $whites"
+
+Send-Ctl $a.Port 'hide' | Out-Null
+Start-Sleep -Milliseconds 2500
+Sample-Fg $a.Pip
+$stMin2 = Send-Ctl $a.Port 'state'
+Check '最小化后自动切回 PrintWindow' ($stMin2 -match '后端=printwindow') $stMin2
+
 # ============ G. 收尾：全程零抢前台 ============
 Sample-Fg $a.Pip; Sample-Fg $b.Pip
 Check '全程 PiP 成为前台的次数为 0' ($fgHits -eq 0) "采样命中 $fgHits 次"

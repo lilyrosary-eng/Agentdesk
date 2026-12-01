@@ -39,6 +39,11 @@ pub struct Shared {
     /// 这块桌面上的全部可见窗口（**按 Z 序，最上面的在前**）。
     /// 空 = 还没采到 / 只有 PrintWindow 单窗口模式。
     pub views: Vec<View>,
+    /// 布局时 PiP 的客户区尺寸。
+    /// 必须缓存：PiP 最小化后 `GetClientRect` 返回 **0x0**，点击反算会因几何失效而全部拒掉
+    /// —— 这正是"最小化时 click 完全不可用"的根因。
+    pub cw: i32,
+    pub ch: i32,
 }
 
 impl Default for Shared {
@@ -54,6 +59,8 @@ impl Default for Shared {
             cursor: POINT { x: -1, y: -1 },
             last_ok: false,
             views: Vec::new(),
+            cw: 0,
+            ch: 0,
         }
     }
 }
