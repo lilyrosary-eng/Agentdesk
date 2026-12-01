@@ -18,7 +18,9 @@
 
 use crate::util::log;
 use crate::win::*;
-use crate::{get_text, map_pointer, pip_hwnd, send, switch_task, tab_h, with_app};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use crate::app_win::{get_text, map_pointer, pip_hwnd, send, switch_task, tab_h, with_app};
 use crate::input::Action;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -29,6 +31,10 @@ pub fn port() -> u16 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(47821)
 }
+
+/// 同时活着的连接上限。守护进程侧的常识：凡是"每个连接一个线程"的写法，
+/// 都得有一个显式的上限，否则任何本机进程都能用一个 for 循环把线程数顶穿。
+const MAX_CONN: usize = 8;
 
 pub fn serve() {
     // 多实例并发是这套方案的核心卖点（豆包自带虚拟桌面一次只能开一个），
@@ -79,10 +85,24 @@ pub fn serve() {
         "[ctl] 控制接口就绪 tcp://{addr}（行协议，命令见 README 第 9 节；端口记录在 {}\\ctl_port_{who}.txt）",
         dir.display()
     ));
+    // 连接上限：没有上限时本机任意进程随手开几千条连接就能把线程吃光（本地 DoS）。
+    let live = std::sync::Arc::new(std::sync::Mutex::new(0usize));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                std::thread::spawn(move || handle(s));
+                {
+                    let mut n = live.lock().unwrap();
+                    if *n >= MAX_CONN {
+                        log(&format!("[ctl] 连接数已达上限 {MAX_CONN}，拒绝新连接"));
+                        continue;
+                    }
+                    *n += 1;
+                }
+                let live2 = live.clone();
+                std::thread::spawn(move || {
+                    handle(s);
+                    *live2.lock().unwrap() -= 1;
+                });
             }
             Err(e) => log(&format!("[ctl] accept 失败：{e}")),
         }
@@ -160,10 +180,14 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 .split_whitespace()
                 .filter_map(|s| s.parse().ok())
                 .collect();
-            if v.len() != 2 {
-                return ("err click 需要两个坐标，例如 click 400 300".into(), false);
+            if v.len() < 2 || v.len() > 3 {
+                return (
+                    "err click 需要两个坐标（可选第三个参数=点击次数），例如 click 400 300 [1]"
+                        .into(),
+                    false,
+                );
             }
-            click(v[0], v[1])
+            click(v[0], v[1], v.get(2).map(|n| (*n).max(1) as usize))
         }
         "move" => {
             let v: Vec<i32> = rest
@@ -625,21 +649,63 @@ fn pip_center() -> (i32, i32) {
     (rc.width() / 2, th + (rc.height() - th) / 2)
 }
 
-fn click(cx: i32, cy: i32) -> (String, bool) {
+/// 上一次已经"激活过"的 (任务, 目标窗口)。
+///
+/// 背景：隐藏桌面上第一下点击常常被 `WM_MOUSEACTIVATE` 吃掉（窗口被激活但没收到 click），
+/// 所以老实现**每次都连点两下**当保险。副作用是动作不幂等：复选框点两下等于没点、
+/// 按钮回调触发两次——这对"给 agent 用的动作接口"是硬伤。
+///
+/// 现在的规则：同一个窗口第一次点击补一下（激活 + 命中），之后只点一次。
+/// 想强制单点（例如已知窗口已激活）就用 `click x y 1`。
+static CLICK_ARMED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
     let pip = pip_hwnd();
     let Some((x, y)) = map_pointer(pip, cx, cy) else {
         return (format!("err ({cx},{cy}) 不在画面区（或还没有帧/窗口）"), false);
     };
+    let (task_id, target) = with_app(|a| {
+        a.tasks
+            .get(a.active)
+            .map(|t| (t.id, t.target.load(Ordering::Relaxed)))
+            .unwrap_or((usize::MAX, 0))
+    })
+    .unwrap_or((usize::MAX, 0));
+
+    let rounds = match times {
+        Some(n) => n.clamp(1, 3),
+        None => {
+            let mut armed = CLICK_ARMED.lock().unwrap();
+            if *armed == Some((task_id, target)) {
+                1
+            } else {
+                *armed = Some((task_id, target));
+                2
+            }
+        }
+    };
+    if times == Some(1) {
+        *CLICK_ARMED.lock().unwrap() = Some((task_id, target));
+    }
+
     send(Action::Move(x, y));
     std::thread::sleep(std::time::Duration::from_millis(120));
-    // 隐藏桌面上第一次点击常被 WM_MOUSEACTIVATE 吃掉，按 120ms 间隔补一次（不会被判双击）
-    for _ in 0..2 {
+    for i in 0..rounds {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
         send(Action::Button { right: false, down: true });
         std::thread::sleep(std::time::Duration::from_millis(60));
         send(Action::Button { right: false, down: false });
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    (format!("ok click ({cx},{cy}) → 目标窗口 ({x},{y})"), false)
+    (
+        format!(
+            "ok click ({cx},{cy}) → 目标窗口 ({x},{y})，点击 {rounds} 次{}",
+            if rounds > 1 { "（该窗口首次点击，补一次激活）" } else { "" }
+        ),
+        false,
+    )
 }
 
 

@@ -40,13 +40,25 @@ pub fn init() {
     }
 }
 
+/// 本进程是否挂到了目标程序的控制台上（只有 Windows 的 conin 通道会做这件事）。
+/// 挂上去以后 stdout 指向的是别人的终端，再打日志等于往人家屏幕上写字。
+#[cfg(windows)]
+fn attached_to_target_console() -> bool {
+    crate::conin::attached()
+}
+
+#[cfg(not(windows))]
+fn attached_to_target_console() -> bool {
+    false
+}
+
 pub fn log(msg: &str) {
     let ms = START.get().map(|s| s.elapsed().as_millis()).unwrap_or(0);
     // 不能用 println!：控制台注入通道会 FreeConsole，届时标准输出句柄失效，
     // println! 写失败会直接 panic，把整个进程带下去。这里改成可失败写入。
     // 另外：挂上目标控制台以后，标准输出指向的就是目标终端，再打日志等于往人家屏幕写字
-    // → 只写文件。
-    if !crate::conin::attached() {
+    // → 只写文件。这条只对 Windows 的控制台注入通道成立，其它平台恒定为"没挂"。
+    if !attached_to_target_console() {
         use std::io::Write;
         let out = std::io::stdout();
         let mut g = out.lock();

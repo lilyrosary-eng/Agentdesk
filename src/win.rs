@@ -158,6 +158,48 @@ pub const SW_SHOWMINNOACTIVE: i32 = 7;
 
 // ---- ShowWindow / process ----
 pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
+/// Job 关掉时杀掉整棵进程树。这是"agentdesk 被强杀也不留孤儿"的关键：
+/// 我们持有 job 的唯一句柄，进程一退出（哪怕被 TerminateProcess），
+/// 内核就会把 job 里所有进程一起收掉。
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    pub PerProcessUserTimeLimit: i64,
+    pub PerJobUserTimeLimit: i64,
+    pub LimitFlags: u32,
+    pub MinimumWorkingSetSize: usize,
+    pub MaximumWorkingSetSize: usize,
+    pub ActiveProcessLimit: u32,
+    pub Affinity: usize,
+    pub PriorityClass: u32,
+    pub SchedulingClass: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IO_COUNTERS {
+    pub ReadOperationCount: u64,
+    pub WriteOperationCount: u64,
+    pub OtherOperationCount: u64,
+    pub ReadTransferCount: u64,
+    pub WriteTransferCount: u64,
+    pub OtherTransferCount: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    pub BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    pub IoInfo: IO_COUNTERS,
+    pub ProcessMemoryLimit: usize,
+    pub JobMemoryLimit: usize,
+    pub PeakProcessMemoryUsed: usize,
+    pub PeakJobMemoryUsed: usize,
+}
 /// 必须加：否则控制台子进程（cmd）会挂到父进程的控制台上，**不会在自己桌面上建窗口**
 pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
@@ -459,6 +501,15 @@ extern "system" {
     pub fn FreeEnvironmentStringsW(env: *mut u16) -> BOOL;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
+    // ---- Job Object：进程树回收（见 desktop::job） ----
+    pub fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> HANDLE;
+    pub fn SetInformationJobObject(
+        hJob: HANDLE,
+        JobObjectInformationClass: i32,
+        lpJobObjectInformation: *const c_void,
+        cbJobObjectInformationLength: u32,
+    ) -> BOOL;
+    pub fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
 }
 
 #[link(name = "user32")]

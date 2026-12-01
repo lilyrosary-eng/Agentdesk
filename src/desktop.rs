@@ -4,6 +4,7 @@
 //! 子进程必须用 `STARTUPINFO.lpDesktop = "WinSta0\\<name>"` 才会长在那块桌面上。
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use crate::util::log;
 use crate::win::*;
@@ -14,6 +15,46 @@ pub struct Job {
     pub desk_name: String,
     pub pi: PROCESS_INFORMATION,
     pub launched: String,
+}
+
+/// 全进程共用的一个 Job。所有启动出来的进程都塞进去，KILL_ON_JOB_CLOSE 一开，
+/// 不管我们是正常退出、崩溃，还是被任务管理器强杀，整棵进程树都会被内核收掉。
+///
+/// 为什么不是"退出时逐个 TerminateProcess"：那只管直接子进程，
+/// `--launch powershell.exe` 再在里面起的 GUI 程序是孙进程，早先版本全留在桌面上。
+static JOB: OnceLock<usize> = OnceLock::new();
+
+fn job() -> Option<HANDLE> {
+    let v = JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if h.is_null() {
+            log(&format!(
+                "[desktop] CreateJobObject 失败 err={}（回收退化为逐进程杀）",
+                GetLastError()
+            ));
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            &info as *const _ as *const c_void,
+            std::mem::size_of_val(&info) as u32,
+        );
+        if ok == 0 {
+            log(&format!(
+                "[desktop] SetInformationJobObject 失败 err={}（不会有自动回收）",
+                GetLastError()
+            ));
+        }
+        h as usize
+    });
+    if *v == 0 {
+        None
+    } else {
+        Some(*v as HANDLE)
+    }
 }
 
 fn access_mask() -> u32 {
@@ -181,6 +222,19 @@ pub fn launch(
         let e = unsafe { GetLastError() };
         log(&format!("[desktop] 启动 {cmd} 失败 err={e}"));
         return Err(e);
+    }
+    // 立刻挂到 job 上：这之后即使本进程立刻死掉，子进程也不会变成孤儿。
+    if let Some(j) = job() {
+        let ok = unsafe { AssignProcessToJobObject(j, pi.hProcess) };
+        if ok == 0 {
+            // 常见原因：本进程自己已在某个不允许嵌套的 job 里（Win7 及更早）。
+            // 不当致命错误处理，只是退回"退出时逐个杀"的老行为。
+            log(&format!(
+                "[desktop] pid={} 加入 job 失败 err={}（回收可能留残余）",
+                pi.dwProcessId,
+                unsafe { GetLastError() }
+            ));
+        }
     }
     log(&format!(
         "[desktop] 已启动 {cmd} 于 WinSta0\\{desk_name} pid={} tid={}（注入环境变量 {} 项）",
