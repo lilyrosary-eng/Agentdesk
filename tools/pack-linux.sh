@@ -9,7 +9,7 @@ OUT="${1:-../agentdesk-linux-$(date +%Y%m%d)}"
 OUT=$(realpath -m "$OUT")
 STAGE="$OUT/agentdesk"
 rm -rf "$OUT"
-mkdir -p "$STAGE/tools"
+mkdir -p "$STAGE/tools" "$STAGE/skills" "$STAGE/mcp"
 
 echo "[pack] cargo build --release"
 cargo build --release >/dev/null 2>&1
@@ -19,6 +19,8 @@ BIN="target/release/agentdesk"
 cp "$BIN" "$STAGE/agentdesk"
 cp README.md "$STAGE/README.md"
 cp tools/agentdesk.py tools/ctl_schema.json tools/selftest.sh tools/stress.sh tools/check-win-cross.sh "$STAGE/tools/"
+cp -r skills/agentdesk "$STAGE/skills/"
+cp mcp/agentdesk_mcp.py "$STAGE/mcp/"
 chmod +x "$STAGE/agentdesk" "$STAGE/tools/"*.sh "$STAGE/tools/agentdesk.py"
 
 cat > "$STAGE/QUICKSTART.md" <<'EOF'

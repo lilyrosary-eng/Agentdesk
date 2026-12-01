@@ -11,6 +11,23 @@
 - 键盘投递定向到焦点控件、鼠标投递定向到命中的最内层窗口；
 - 多任务互不串台（自检回读每个任务自己的文本验证）。
 
+## -1. Skill / MCP 接入（别人拉取即用）
+
+Release 里的 `agentdesk-skill.zip` 就是一份可直接放进 `~/.workbuddy/skills/` 的 skill：
+
+```bash
+unzip agentdesk-skill.zip -d ~/.workbuddy/skills/     # 得到 skills/agentdesk/
+```
+
+它自带两种接入：
+
+- **MCP**：在客户端配置 `mcpServers.agentdesk.command = python3`、
+  `args = ["/绝对路径/agentdesk/scripts/agentdesk_mcp.py"]`，零第三方依赖，
+  暴露 28 个 tools（snapshot/click/type/net/har/vshot/fctx/policy…）。
+- **Python 客户端**：`from agentdesk import Desk`，`with Desk() as d: d.batch([...])`。
+
+两者都自动读 `/tmp/agentdesk/current.json` 找实例；启动实例见 `skills/agentdesk/SKILL.md`。
+
 ## 0. Linux 发布包与压力测试
 
 ```bash

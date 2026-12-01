@@ -1,0 +1,31 @@
+# AgentDesk 命令速查
+
+回执按 `<END:agentdesk>` 行结束；编号 `@e1..1000`=语义，`@e1001+`=视觉格子。
+
+- `state` ：任务数、显示号、PiP 尺寸、光标位置
+- `session` ：会话名、实际 ctl 端口、私有目录
+- `snapshot` [full|diff|wait|ax]：可交互树；@eN 跨快照稳定。ax=计算后的可访问名字（带层级）
+- `click` @eN：点元素。危险动作会被拦
+- `click!` @eN：显式强制点危险动作（记日志）；block 模式下仍拒绝
+- `click_when` 名字片段：等到元素出现再点，编号不过期
+- `type` @eN 文本：填入输入框；支持中文
+- `clickv` @eN：点击后自动 diff
+- `typev` @eN 文本：输入后自动 diff
+- `fill` @e1 值 | @e2 值：批量填表
+- `pin` x y [标签]：手工把页面内坐标钉成 @eN
+- `goto` url：导航并等 readyState=complete
+- `url` ：当前地址 | 标题
+- `net` [条数]：网络请求及状态码
+- `netclear` ：清空网络日志
+- `har` 输出路径：导出 HAR 1.2
+- `trace` [条数]：命令与回执轨迹
+- `replay` 命令文件：逐行重放（仍走危险动作策略）
+- `policy` [off|warn|block]：危险动作策略，默认 warn；readonly=整条通道只读
+- `frame` 标签：把当前帧存到会话私有目录
+- `show|hide` ：显示/收起 PiP
+- `quit` ：退出；还原无障碍开关、回收进程组
+- `vshot` [列 行]：视觉网格：给有内容的格子分配 @e1001+，与语义编号共用 click
+- `vclick` @gN：点视觉格子；@eN 或老的 @gN 都可
+- `fctx` <frame号|reset>：只看某个 frame 的快照
+- `allow` [域名...|reset]：goto 域名白名单，空=不限制
+- `help` [命令]：工具内自描述：无参列命令表，带参给参数说明
