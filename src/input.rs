@@ -36,6 +36,8 @@ pub enum Action {
     Key { vk: u16, scan: u16, ext: bool, up: bool },
     /// 直接投一个字符（WM_CHAR 语义），中文/符号都走这条，不用做 vk 映射
     Char(u16),
+    /// 给 Chromium/Electron 类窗口"打字"：走 KEYDOWN+KEYUP（它们不认 WM_CHAR）
+    KeyText(u16),
     Focus(usize),
 }
 
@@ -140,7 +142,7 @@ fn apply(st: &mut Inj, a: Action) -> Result<(), u32> {
     // 字符走消息注入：SendInput 只能打键盘布局里有的键，中文/符号必然丢；
     // 控制台目标同理 —— 它只读输入缓冲区，消息和 SendInput 都无效，必须走 WriteConsoleInput，
     // 而那条路也只在 post_apply 里分流（native 分支用的是设备输入）。
-    if st.con_pid != 0 || matches!(a, Action::Char(_)) {
+    if st.con_pid != 0 || matches!(a, Action::Char(_) | Action::KeyText(_)) {
         return post_apply(st, a);
     }
     if st.use_post {
@@ -231,7 +233,7 @@ unsafe fn native_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
             }])
         }
         // 字符一律走消息注入（apply 里已经先分流），native 分支不该收到它
-        Action::Char(_) => Err(5),
+        Action::Char(_) | Action::KeyText(_) => Err(5),
         Action::Focus(h) => {
             let hwnd = h as HWND;
             if hwnd.is_null() {
@@ -404,19 +406,27 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 if h.is_null() {
                     return Err(0);
                 }
-                // ASCII 可打印字符走 **KEYDOWN+KEYUP**：Chromium/Electron（游戏）不认 WM_CHAR，
-                // 只认 keydown 事件；经典 Edit 则由目标的消息循环 TranslateMessage 自动生成 WM_CHAR。
-                // 这样一套输入同时打通"记事本能打字"和"游戏按键有反应"。
+                // 文本插入走 WM_CHAR：字符原样送达，大小写、中文都不会被键盘状态影响。
+                // （早前试过把 type 也改成 KEYDOWN，结果大小写丢失 —— 目标进程的 shift 状态
+                //   是空的，TranslateMessage 只能按 VK 出大写。所以"打字"和"按键"必须分开：
+                //   打字 = WM_CHAR，游戏按键 = `key` 命令走 KEYDOWN。）
+                post(h, WM_CHAR, c as usize, 1);
+                Ok(())
+            }
+            Action::KeyText(c) => {
+                // 专门给 Chromium/Electron 类窗口的"打字"：它们不认 WM_CHAR，
+                // 只能靠 KEYDOWN 走 keydown 事件（再在其内部合成输入）。
+                let h = focus_of(top).unwrap_or(top);
+                if h.is_null() {
+                    return Err(0);
+                }
                 if let Some(vk16) = crate::win::vk_for_char(c as u32) {
                     let vk = vk16 as u32;
                     let sc = unsafe { MapVirtualKeyW(vk, 0) as u16 };
-                    // 只投 KEYDOWN：目标循环 TranslateMessage 会生成 WM_CHAR 完成插入。
-                    // **不要**再补 KEYUP —— 实测补了以后经典 Edit 会插两遍（"zz"）。
-                    // 需要"完整按下/抬起"的是 `key` 命令（游戏按键），不是打字。
                     post(h, WM_KEYDOWN, vk as usize, (1 | ((sc as isize) << 16)) as LPARAM);
+                    post(h, WM_KEYUP, vk as usize, (1 | ((sc as isize) << 16) | 0xC000_0000u32 as isize) as LPARAM);
                     return Ok(());
                 }
-                // 非 ASCII（中文等）没有对应 VK，只能投 WM_CHAR
                 post(h, WM_CHAR, c as usize, 1);
                 Ok(())
             }

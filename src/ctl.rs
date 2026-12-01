@@ -214,6 +214,22 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
             (format!("ok type {} 字符", text.chars().count()), false)
         }
+        // typek = "打字（键盘事件版）"：Chromium/Electron 类窗口（游戏、内嵌浏览器）不认 WM_CHAR，
+        // 只能喂 KEYDOWN。Win32 文本控件请用 `type`（不然大小写会被键盘状态吃掉）。
+        "typek" => {
+            let text = unquote(rest);
+            if text.is_empty() {
+                return ("err typek 后面没有内容".into(), false);
+            }
+            for ch in text.chars() {
+                let mut buf = [0u16; 2];
+                for u in ch.encode_utf16(&mut buf).iter() {
+                    send(Action::KeyText(*u));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            (format!("ok typek {} 字符（KEYDOWN 版）", text.chars().count()), false)
+        }
         "key" => match key_vk(rest) {
             Some(vk) => {
                 // 按键语义：必须发 **WM_KEYDOWN + WM_KEYUP**（带扫描码），不能走 WM_CHAR。
@@ -666,10 +682,15 @@ fn pip_center() -> (i32, i32) {
     if pip.is_null() {
         return (0, 0);
     }
-    let mut rc = RECT::default();
-    unsafe { GetClientRect(pip, &mut rc) };
+    // 必须走带缓存的尺寸：自检时 PiP 已是最小化状态，GetClientRect 会返回 0x0，
+    // 算出来的"中心"就是 (0,55) —— 点哪儿都不在画面区。
+    let (cw, ch) = crate::capture::client_size(pip);
+    if cw <= 0 || ch <= 0 {
+        log("[ctltest] pip_center 拿不到客户区尺寸（连缓存都是 0）");
+        return (0, 0);
+    }
     let th = tab_h();
-    (rc.width() / 2, th + (rc.height() - th) / 2)
+    (cw / 2, th + (ch - th) / 2)
 }
 
 /// 上一次已经"激活过"的 (任务, 目标窗口)。
