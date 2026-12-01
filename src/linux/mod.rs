@@ -79,11 +79,27 @@ static PH: AtomicUsize = AtomicUsize::new(760);
 static DESK_W: AtomicUsize = AtomicUsize::new(1600);
 static DESK_H: AtomicUsize = AtomicUsize::new(900);
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// SIGTERM/SIGINT 置位。没有它的话被 pkill 掉时收尾逻辑不跑，
+/// 会话的无障碍开关就会一直停在"开"的状态（实测踩过）。
+static TERM: AtomicBool = AtomicBool::new(false);
 /// ctl 请求显示/收起窗口：0 不动，1 召回，2 收起。主线程每轮消费一次。
 static SHOW_REQ: AtomicUsize = AtomicUsize::new(0);
 
+extern "C" fn on_term(_sig: i32) {
+    TERM.store(true, Ordering::Relaxed);
+}
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
 pub fn run() {
     crate::util::init();
+    // 让 pkill 也能走正常收尾（还原无障碍开关、回收子进程）
+    unsafe {
+        signal(15, on_term); // SIGTERM
+        signal(2, on_term);  // SIGINT
+    }
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut exe = String::from("xterm");
@@ -95,6 +111,7 @@ pub fn run() {
     let mut no_gui = false;
     let mut front = false;
     let mut serve: Option<u16> = None;
+    let mut a11y_on = std::env::var("AGENTDESK_A11Y").ok().as_deref() == Some("1");
     let mut after_launch = false;
 
     let mut i = 0;
@@ -135,6 +152,8 @@ pub fn run() {
                 }
             }
             "--selftest" => selftest = true,
+            // 语义层（AT-SPI）默认关闭：它会改动整个用户会话的无障碍开关
+            "--a11y" => a11y_on = true,
             "--no-gui" => no_gui = true,
             // 无窗口预览：主桌面上一个窗口都不出现，浏览器/手机打开看和操作
             "--serve" => {
@@ -215,8 +234,12 @@ pub fn run() {
         _ => None,
     };
 
+    // 上次被强杀留下的开关先还原，避免把人家的会话一直挂在无障碍模式上
+    a11y::restore_if_dirty();
     // 必须在 spawn 之前：GTK 在启动时才决定要不要接 AT-SPI（晚一步就得重启应用）
-    a11y::ensure_enabled();
+    if a11y_on {
+        a11y::ensure_enabled();
+    }
 
     let mut tasks = Vec::new();
     for id in 0..task_count {
@@ -247,7 +270,7 @@ pub fn run() {
     let mut sent_frames: u64 = 0;
     let mut skipped_frames: u64 = 0;
 
-    while !QUIT.load(Ordering::Relaxed) {
+    while !QUIT.load(Ordering::Relaxed) && !TERM.load(Ordering::Relaxed) {
         // 事件优先：先把输入处理完再抓帧，点击手感才跟得上
         if let Some(g) = gui.as_mut() {
             let mut events = Vec::new();
@@ -365,6 +388,10 @@ pub fn run() {
         }
     }
     a.tasks.clear();
+    drop(a);
+    if a11y_on {
+        a11y::restore_on_exit();
+    }
     log("[main] 已退出");
 }
 

@@ -296,7 +296,13 @@ fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
             return format!("ok 触发 {}「{}」的动作", el.role, el.name);
         }
         // 没有可执行动作就退到"点几何中心"——两条都失败才算真失败
-        let (x, y) = el.center();
+        let Some(rect) = super::a11y::extents(&el) else {
+            return format!(
+                "err {}「{}」既没有动作也取不到位置（可能没实现 Component 接口）",
+                el.role, el.name
+            );
+        };
+        let (x, y) = (rect.0 + rect.2 / 2, rect.1 + rect.3 / 2);
         return click_xy(x, y, app, format!("{}「{}」中心", el.role, el.name));
     }
     let nums: Vec<i32> = arg

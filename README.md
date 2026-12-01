@@ -767,6 +767,24 @@ cargo build --release
 > 屏幕上只剩一个透明像素。用户从任务栏点回来 → FocusIn → 自动还原成正常大小。
 > 尺寸要用建窗口时记下的"逻辑尺寸"还原，不能用 `w/h`——收起时 WM 回发的 ConfigureNotify 会把它们改成 2。
 
+### 11.55 语义层（`snapshot` / `@eN`）：默认关闭，理由很硬
+
+```bash
+./target/release/agentdesk --a11y --launch gnome-calculator
+> snapshot
+```
+
+`--a11y` 会打开 **会话级** 的 `org.a11y.Status.IsEnabled`——整个用户会话的所有应用
+（包括你自己正在用的）都会接上无障碍桥。所以它默认关闭，且：
+
+- **退出时会还原**（SIGTERM/SIGINT 也会，见 `signal()` 那段）；
+- 被 `kill -9` 这类强杀时来不及还原，会留一个 `/tmp/agentdesk/a11y_dirty` 凭据，
+  下次启动第一件事就是按它还原。
+
+> **血案**：第一版顺手把 `ScreenReaderEnabled` 也设成 true 了。那个标志的语义是
+> "有读屏软件在运行"，客户端据此决定要不要播报——结果 systemd 拉起了 speech-dispatcher，
+> 用户那边鼠标悬停什么都开始朗读。**这个标志一个字节都不能碰。**
+
 ### 11.6 无窗口预览（`--serve`）：主桌面上一个窗口都不出现
 
 ```bash

@@ -50,23 +50,81 @@ fn gdbus(addr: &str, dest: &str, path: &str, method: &str, args: &[&str]) -> Opt
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// 把无障碍打开。GTK 系应用是**在启动时**决定要不要接 AT-SPI 的，
-/// 所以必须在 spawn 目标程序之前调，晚了就得重启应用才生效。
+/// 把无障碍打开。**只在显式要求时做**（`--a11y`），因为这是会话级全局开关：
+/// 开了以后整个用户会话的所有应用都会接上 a11y 桥。
+///
+/// 血案：第一版顺手把 `ScreenReaderEnabled` 也设成 true，结果用户那边
+/// 鼠标悬停什么都开始朗读（systemd 把 speech-dispatcher 拉起来了）。
+/// 那个标志的语义是"有读屏软件在跑"，客户端据此决定要不要播报 ——
+/// **绝对不能再碰它**，这条是硬约束。
 pub fn ensure_enabled() {
     let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
-        log("[a11y] 没有 DBUS_SESSION_BUS_ADDRESS，跳过（应用不会有语义树）");
+        log("[a11y] 没有 DBUS_SESSION_BUS_ADDRESS，无法开启（应用不会有语义树）");
         return;
     };
-    for (prop, val) in [("IsEnabled", "<true>"), ("ScreenReaderEnabled", "<true>")] {
-        let _ = gdbus(
-            &session,
-            "org.a11y.Bus",
-            "/org/a11y/bus",
-            "org.freedesktop.DBus.Properties.Set",
-            &["org.a11y.Status", prop, val],
-        );
+    if status(&session, "IsEnabled").as_deref() == Some("true") {
+        log("[a11y] IsEnabled 本来就是开的（不是我们改的），不动它");
+        return;
     }
-    log("[a11y] 已请求开启无障碍（org.a11y.Status.IsEnabled=true）");
+    // 先落一份"我们改过"的凭据：万一进程被强杀，下次启动能还原
+    let guard = crate::util::dir().join("a11y_dirty");
+    let _ = std::fs::write(&guard, "false");
+    set_status(&session, "IsEnabled", "true");
+    log("[a11y] 已开启 IsEnabled（会话级；退出时会还原）");
+}
+
+/// 启动时调用：上次异常退出把开关留在打开状态的，先还原。
+pub fn restore_if_dirty() {
+    let guard = crate::util::dir().join("a11y_dirty");
+    let Ok(prev) = std::fs::read_to_string(&guard) else {
+        return;
+    };
+    if let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        set_status(&session, "IsEnabled", prev.trim());
+        log(&format!(
+            "[a11y] 上次异常退出留下了无障碍开关，已还原为 {}",
+            prev.trim()
+        ));
+    }
+    let _ = std::fs::remove_file(&guard);
+}
+
+/// 正常退出时调用。
+pub fn restore_on_exit() {
+    let guard = crate::util::dir().join("a11y_dirty");
+    let Ok(prev) = std::fs::read_to_string(&guard) else {
+        return;
+    };
+    if let Ok(session) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        set_status(&session, "IsEnabled", prev.trim());
+        log("[a11y] 已还原会话的无障碍开关");
+    }
+    let _ = std::fs::remove_file(&guard);
+}
+
+fn status(session: &str, prop: &str) -> Option<String> {
+    let raw = gdbus(
+        session,
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties.Get",
+        &["org.a11y.Status", prop],
+    )?;
+    // (<true>,) → true
+    let v = raw.trim();
+    let v = v.strip_prefix("(<").or_else(|| v.strip_prefix('(')).unwrap_or(v);
+    let v = v.split('>').next().unwrap_or(v);
+    Some(v.trim_matches(|c: char| c == ',' || c == ')' || c == ' ').to_string())
+}
+
+fn set_status(session: &str, prop: &str, val: &str) {
+    let _ = gdbus(
+        session,
+        "org.a11y.Bus",
+        "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties.Set",
+        &["org.a11y.Status", prop, &format!("<{val}>")],
+    );
 }
 
 /// 拿无障碍总线的地址。找不到就说明这台机器没跑 at-spi（或没开无障碍）。
@@ -178,60 +236,179 @@ fn last_u32(raw: &str) -> Option<u32> {
         .last()
 }
 
-/// 抓一棵树。`pids` 是这块桌面自己的进程（Xvfb 目标程序及其 `--spawn` 的），
-/// 只有它们的节点会进结果。
+/// 一个节点（从 Cache.GetItems 里解析出来的原始信息）
+#[derive(Debug)]
+struct Raw {
+    path: String,
+    parent: String,
+    index: i32,
+    ifaces: Vec<String>,
+    name: String,
+    role_num: u32,
+}
+
+/// 解析 `org.a11y.atspi.Cache.GetItems` 的返回。
+///
+/// 一次调用拿到整棵树，比递归 GetChildren 快一个数量级（递归是每节点 4 次调用）。
+/// 输出是 GVariant 文本，一个节点长这样（注意每个节点三元组的后两项才是父路径）：
+/// ```text
+/// (('bus', '/org/.../a11y/AA'),   ← 自己
+///  ('bus', '/org/a11y/atspi/accessible/root'),  ← 所属应用
+///  ('bus', '/org/.../a11y/BB'),   ← 父节点
+///  0, 3,                          ← 在父里的序号、子节点数
+///  ['org.a11y.atspi.Accessible', ...],
+///  '名字', <role>, '描述', [states])
+/// ```
+fn parse_cache(raw: &str) -> Vec<Raw> {
+    let mut out = Vec::new();
+    for chunk in raw.split("(('").skip(1) {
+        // 1) 扫引号串。注意 split("(('") 把第一个值的**开引号**吃掉了，
+        //    所以第一个引号是闭合引号——补一个引号让它重新成对，否则后面全部错位。
+        let chunk = format!("'{}", chunk);
+        let mut paths: Vec<String> = Vec::new();
+        let mut name = String::new();
+        let mut rest: &str = &chunk;
+        while let Some(i) = rest.find('\'') {
+            let before = &rest[..i];
+            let after = &rest[i + 1..];
+            let Some(j) = after.find('\'') else { break };
+            let val = &after[..j];
+            if before.ends_with("], ") {
+                // 接口列表之后紧跟的就是名字
+                if name.is_empty() {
+                    name = val.to_string();
+                }
+            } else if val.starts_with('/') && !val.contains(' ') {
+                paths.push(val.to_string());
+            }
+            rest = &after[j + 1..];
+        }
+        let Some(path) = paths.first().cloned() else { continue };
+        let parent = paths.get(2).cloned().unwrap_or_else(|| "/".into());
+
+        // 2) 接口列表
+        let ifaces: Vec<String> = chunk
+            .split_once('[')
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(inside, _)| {
+                inside
+                    .split('\'')
+                    .filter(|s| s.starts_with("org.a11y.atspi."))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // 3) 数字域：先抹掉引号串和 "uint32" 这个词，剩下的数就是
+        //    [在父里的序号, 子节点数, role, ...states]
+        let stripped: String = strip_quoted(&chunk).replace("uint32", " ");
+        let nums: Vec<i64> = stripped
+            .split(|c: char| !(c.is_ascii_digit() || c == '-'))
+            .filter(|t| !t.is_empty() && *t != "-")
+            .filter_map(|t| t.parse::<i64>().ok())
+            .collect();
+        let index = nums.first().copied().unwrap_or(0) as i32;
+        let role_num = nums.get(2).copied().unwrap_or(0) as u32;
+
+        out.push(Raw { path, parent, index, ifaces, name, role_num });
+    }
+    out
+}
+
+/// 把 'xxx' 换成 ''（连同内容），方便后面只按数字切。
+fn strip_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut inside = false;
+    for c in s.chars() {
+        if c == '\'' {
+            inside = !inside;
+            out.push(' ');
+            continue;
+        }
+        if !inside {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 抓一棵树。`pids` 是这块桌面自己的进程，只有它们的节点会进结果。
 pub fn snapshot(pids: &[u32], max_nodes: usize) -> Result<Vec<El>, String> {
     let addr = a11y_addr().ok_or_else(|| {
-        "没有无障碍总线（AT-SPI）。装 at-spi2-core 并确认会话里有 dbus；\
-         或者这个应用压根没实现无障碍。"
-            .to_string()
+        "没有无障碍总线（AT-SPI）。确认用 --a11y 启动，且目标程序实现了无障碍。".to_string()
     })?;
-
-    let buses = list_buses(&addr);
-    if std::env::var("AGENTDESK_TRACE").is_ok() {
-        log(&format!("[a11y] 总线 {addr} 上有 {} 个连接", buses.len()));
-    }
 
     let mut out: Vec<El> = Vec::new();
     let mut idx = 0usize;
-    // 每个应用的 root 会在每个连接的 GetChildren 里重复出现，必须去重，
-    // 否则同一棵 nautilus 树会被走很多遍（实测重复了几十次）。
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut seen_pid: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut role_names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
 
-    for bus in buses {
-        let Some(root_raw) = gdbus(
+    for bus in list_buses(&addr) {
+        let Some(pid) = app_pid(&addr, &bus) else { continue };
+        if !pids.is_empty() && !pids.contains(&pid) {
+            continue;
+        }
+        let Some(raw) = gdbus(
             &addr,
             &bus,
-            "/org/a11y/atspi/accessible/root",
-            "org.a11y.atspi.Accessible.GetChildren",
+            "/org/a11y/atspi/cache",
+            "org.a11y.atspi.Cache.GetItems",
             &[],
         ) else {
             continue;
         };
-        for (app_bus, app_path) in parse_children(&root_raw, &bus) {
-            if !seen.insert((app_bus.clone(), app_path.clone())) {
-                continue;
-            }
-            // root 的子节点是"应用"这一层
-            let pid = app_pid(&addr, &app_bus);
-            // 同一个进程可能开两条连接（实测 nautilus 就有两棵一模一样的树），
-            // 按 pid 只走一次，否则快照里每个元素都出现两遍。
-            if let Some(p) = pid {
-                if !seen_pid.insert(p) {
-                    continue;
+        let nodes = parse_cache(&raw);
+        if std::env::var("AGENTDESK_TRACE").is_ok() {
+            log(&format!("[a11y] pid={pid} cache 节点 {}", nodes.len()));
+        }
+        // 父路径 → 用于算深度
+        let by_path: std::collections::HashMap<String, &Raw> =
+            nodes.iter().map(|n| (n.path.clone(), n)).collect();
+        for n in &nodes {
+            let depth = {
+                let mut d = 0usize;
+                let mut cur = n.parent.clone();
+                while let Some(p) = by_path.get(&cur) {
+                    d += 1;
+                    if p.path == p.parent || d > 12 {
+                        break;
+                    }
+                    cur = p.parent.clone();
                 }
-            }
-            let hit = pid.map(|p| pids.contains(&p)).unwrap_or(false);
-            if std::env::var("AGENTDESK_TRACE").is_ok() {
-                log(&format!(
-                    "[a11y] 候选 bus={app_bus} path={app_path} pid={pid:?} 命中={hit}"
-                ));
-            }
-            if !pids.is_empty() && !hit {
+                d.saturating_sub(1)
+            };
+            let clickable = n.ifaces.iter().any(|i| i == "org.a11y.atspi.Action");
+            if !clickable && n.name.trim().is_empty() {
                 continue;
             }
-            walk(&addr, &app_bus, &app_path, 0, &mut out, &mut idx, max_nodes);
+            // 角色号 → 名字：按号缓存，通常只有几种，省掉每节点一次调用
+            let role = match role_names.get(&n.role_num) {
+                Some(r) => r.clone(),
+                None => {
+                    let r = gdbus(
+                        &addr,
+                        &bus,
+                        &n.path,
+                        "org.a11y.atspi.Accessible.GetRoleName",
+                        &[],
+                    )
+                    .map(|s| str_prop(&s))
+                    .unwrap_or_else(|| format!("role{}", n.role_num));
+                    role_names.insert(n.role_num, r.clone());
+                    r
+                }
+            };
+            idx += 1;
+            out.push(El {
+                idx,
+                depth,
+                role,
+                name: n.name.clone(),
+                bus: bus.clone(),
+                path: n.path.clone(),
+                rect: (0, 0, 0, 0),
+                actions: if clickable { vec!["click".into()] } else { Vec::new() },
+                actionable: clickable,
+            });
             if out.len() >= max_nodes {
                 break;
             }
@@ -244,117 +421,27 @@ pub fn snapshot(pids: &[u32], max_nodes: usize) -> Result<Vec<El>, String> {
     if out.is_empty() {
         return Err(format!(
             "无障碍树里没找到本桌面的应用（目标程序 pid={pids:?}）。\
-             多半是这个程序没实现 AT-SPI（xterm 就没有），换个 GTK/Qt 的程序试试。"
+             确认两点：用 --a11y 启动；程序实现了 AT-SPI（xterm 没有）。"
         ));
     }
     log(&format!("[a11y] snapshot 得到 {} 个节点", out.len()));
     Ok(out)
 }
 
-fn walk(
-    addr: &str,
-    bus: &str,
-    path: &str,
-    depth: usize,
-    out: &mut Vec<El>,
-    idx: &mut usize,
-    max_nodes: usize,
-) {
-    if out.len() >= max_nodes || depth > 8 {
-        return;
-    }
-    let role = gdbus(
-        addr,
-        bus,
-        path,
-        "org.a11y.atspi.Accessible.GetRoleName",
-        &[],
-    )
-    .map(|s| str_prop(&s))
-    .unwrap_or_default();
-    let name = gdbus(
-        addr,
-        bus,
-        path,
-        "org.freedesktop.DBus.Properties.Get",
-        &["org.a11y.atspi.Accessible", "Name"],
-    )
-    .map(|s| str_prop(&s))
-    .unwrap_or_default();
-    let rect = gdbus(
-        addr,
-        bus,
-        path,
+/// 取元素的屏幕矩形。缓存里没有几何，点的时候才问一次——快照不做无用功。
+pub fn extents(el: &El) -> Option<(i32, i32, i32, i32)> {
+    let raw = gdbus(
+        &a11y_addr()?,
+        &el.bus,
+        &el.path,
         "org.a11y.atspi.Component.GetExtents",
         &["0"],
-    )
-    .map(|s| {
-        let v = nums(&s);
-        if v.len() >= 4 {
-            (v[0], v[1], v[2], v[3])
-        } else {
-            (0, 0, 0, 0)
-        }
-    })
-    .unwrap_or((0, 0, 0, 0));
-    let actions = gdbus(addr, bus, path, "org.a11y.atspi.Action.GetActions", &[])
-        .map(|raw| {
-            raw.split('\'')
-                .filter(|s| {
-                    !s.is_empty()
-                        && !s.contains(',')
-                        && !s.starts_with("a(sss")
-                        && s.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '_')
-                })
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let actionable = !actions.is_empty()
-        || matches!(
-            role.as_str(),
-            "push button"
-                | "toggle button"
-                | "entry"
-                | "text"
-                | "link"
-                | "check box"
-                | "radio button"
-                | "combo box"
-                | "menu item"
-                | "page tab"
-                | "list item"
-                | "slider"
-                | "spin button"
-        );
-
-    // 只有"能看/能点"的节点给编号，容器节点只作为缩进层级出现
-    if actionable || (!name.is_empty() && name.chars().any(|c| !c.is_whitespace())) {
-        *idx += 1;
-        out.push(El {
-            idx: *idx,
-            depth,
-            role,
-            name,
-            bus: bus.to_string(),
-            path: path.to_string(),
-            rect,
-            actions,
-            actionable,
-        });
-    }
-
-    if let Some(raw) = gdbus(
-        addr,
-        bus,
-        path,
-        "org.a11y.atspi.Accessible.GetChildren",
-        &[],
-    ) {
-        for (b, child) in parse_children(&raw, bus) {
-            walk(addr, &b, &child, depth + 1, out, idx, max_nodes);
-        }
+    )?;
+    let v = nums(&raw);
+    if v.len() >= 4 && v[2] > 0 && v[3] > 0 {
+        Some((v[0], v[1], v[2], v[3]))
+    } else {
+        None
     }
 }
 
