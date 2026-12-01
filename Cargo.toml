@@ -11,6 +11,9 @@ description = "独立桌面 Agent：Windows 用 CreateDesktop 隐藏桌面，Lin
 # 省掉跨发行版的 .so 版本问题。
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.14", default-features = false, features = ["xtest"] }
+# AX 树是嵌套 JSON；serde_json（MIT/Apache）比手搓解析器可靠得多，且只在 Linux 目标引入。
+serde_json = "1"
+
 
 [profile.dev]
 opt-level = 1

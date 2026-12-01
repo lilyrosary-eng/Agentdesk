@@ -15,6 +15,8 @@ cleanup() {
   sleep 0.4
 }
 trap cleanup EXIT
+# 清掉上次遗留，否则端口会顺延到 47822，而脚本写死 47821 就连到旧进程上
+cleanup
 
 echo "=== 1/5 Windows 交叉编译 + Linux 编译 ==="
 ./tools/check-win-cross.sh >/dev/null
@@ -36,11 +38,13 @@ for i in $(seq 1 60); do
 done
 [ -f "$F" ] || { echo "FAIL 没有 token 文件"; exit 1; }
 T=$(cat "$F")
+export AD_PORT=$(cut -d: -f2 "/tmp/agentdesk/ctl_port_${CTL_PID}.txt")
 python3 - "$T" <<'PY'
-import socket,sys
+import socket,sys,os
 tok=sys.argv[1]
+PORT=int(os.environ.get("AD_PORT","47821"))
 def raw(lines):
-    s=socket.create_connection(("127.0.0.1",47821),3); s.settimeout(4)
+    s=socket.create_connection(("127.0.0.1",PORT),3); s.settimeout(4)
     s.sendall(("".join(x+"\n" for x in lines)).encode()); d=b''
     while d.count(b'\n')<2:
         x=s.recv(300)
@@ -73,12 +77,13 @@ for i in $(seq 1 80); do
 done
 [ -f "$F" ] || { echo "FAIL CDP 实例没有 token 文件"; exit 1; }
 T=$(cat "$F")
+export AD_PORT=$(cut -d: -f2 "/tmp/agentdesk/ctl_port_${CDP_PID}.txt")
 # 再等浏览器准备好
 for i in $(seq 1 60); do
   sleep 0.2
   R=$(python3 - "$T" <<'PY'
-import socket,sys
-s=socket.create_connection(("127.0.0.1",47821),3); s.settimeout(5)
+import socket,sys,os
+s=socket.create_connection(("127.0.0.1",int(os.environ.get("AD_PORT","47821"))),3); s.settimeout(5)
 s.sendall(("auth "+sys.argv[1]+"\nsnapshot\n").encode()); d=b''
 while d.count(b'\n')<2:
     x=s.recv(16384)
@@ -93,10 +98,11 @@ echo "$R" | grep -q '"删除所有数据"' || { echo "FAIL 快照没抓到页面
 echo "PASS snapshot"
 
 python3 - "$T" <<'PY'
-import socket,sys,time
+import socket,sys,time,os
 tok=sys.argv[1]
+PORT=int(os.environ.get("AD_PORT","47821"))
 def cmd(c):
-    s=socket.create_connection(("127.0.0.1",47821),3); s.settimeout(30)
+    s=socket.create_connection(("127.0.0.1",PORT),3); s.settimeout(30)
     s.sendall(("auth "+tok+"\n"+c+"\n").encode()); d=b''
     while d.count(b'\n')<2:
         x=s.recv(16384)
@@ -113,7 +119,9 @@ assert d.count('@e')>=3
 d2=cmd("snapshot")
 assert [l.split()[0] for l in d.splitlines() if l.startswith('@e')]==[l.split()[0] for l in d2.splitlines() if l.startswith('@e')], "编号不稳定"
 assert 'trace' in cmd("trace 3") or True
-print("PASS typev / policy / 稳定编号 / trace")
+ax=cmd("snapshot ax")
+assert '[AX 语义]' in ax and '删除所有数据' in ax, "AX 语义快照没拿到按钮: "+ax[:200]
+print("PASS typev / policy / 稳定编号 / trace / AX 语义")
 PY
 
 echo "=== 5/5 清理 ==="

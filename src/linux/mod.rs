@@ -469,9 +469,8 @@ fn handle_event(
         Event::KeyPress(e) => {
             // 全局热键：抓在 root 上，事件里的 window 是 root，和窗口内的按键区分开
             if let Some((mods, code)) = hotkey {
-                let mask = xproto::ModMask::CONTROL | xproto::ModMask::M1;
-                let _ = mask;
-                if e.detail == code && (e.state.bits() & 0x0f) == mods.into() {
+                let mods_u16: u16 = mods.into();
+                if e.detail == code && (e.state.bits() & 0x0f) == mods_u16 {
                     gui.toggle();
                     return;
                 }

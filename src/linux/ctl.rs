@@ -245,6 +245,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
             match mode {
                 "full" => (snapshot(true, true, app), false),
                 "diff" => (snap_diff(app), false),
+                "ax" => (snap_ax(app), false),
                 "wait" => (snap_wait(app), false),
                 _ => (snapshot(true, false, app), false),
             }
@@ -477,6 +478,36 @@ fn page_info(app: &Arc<Mutex<App>>) -> String {
     match cdp_eval(app, "location.href + ' | ' + document.title") {
         Ok(t) => t,
         Err(e) => format!("err {e}"),
+    }
+}
+
+/// AX 语义快照：走 CDP Accessibility 域，拿计算后的可访问名字。
+fn snap_ax(app: &Arc<Mutex<App>>) -> String {
+    let port = {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        match a.tasks.get(idx).and_then(|t| t.browser) {
+            Some(p) => p,
+            None => return "err ax 只对浏览器任务有效".into(),
+        }
+    };
+    let cell = match cdp_of(app) {
+        Ok(c) => c,
+        Err(e) => return format!("err {e}"),
+    };
+    if cdp_eval(app, super::cdp::JS_BOOT).is_err() {
+        return "err 注入页面脚本失败".into();
+    }
+    let mut guard = cell.lock().unwrap();
+    if guard.is_none() {
+        match super::cdp::Cdp::connect(port) {
+            Ok(c) => *guard = Some(c),
+            Err(e) => return format!("err {e}"),
+        }
+    }
+    match guard.as_mut().unwrap().ax_snapshot() {
+        Ok(t) => t,
+        Err(e) => format!("err AX 快照失败：{e}"),
     }
 }
 

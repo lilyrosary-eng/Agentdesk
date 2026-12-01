@@ -142,7 +142,9 @@ impl Cdp {
         loop {
             let txt = self.recv_text()?;
             // 跳过事件（没有 id 的），只认自己那条回复
-            if !txt.contains(&format!("\"id\":{id}")) {
+            // 必须精确匹配 id：`contains("\"id\":1")` 会把 id=15/100 也匹配上，
+            // 导致拿到别的请求的结果（AX 桥接拿到 @e0/0x0 就是这个原因）。
+            if resp_id(&txt) != Some(id) {
                 continue;
             }
             return Ok(txt);
@@ -166,6 +168,62 @@ impl Cdp {
             ));
         }
         extract_string(&raw, "\"value\":").ok_or_else(|| format!("拿不到返回值：{raw}"))
+    }
+
+    /// AX（无障碍）只读语义视图：拿 CDP 计算后的可访问名字。
+    ///
+    /// backendDOMNodeId → DOM.resolveNode → callFunctionOn 那条桥接实测拿不到可用元素
+    /// （返回 0|0,0 0x0）。与其输出假编号让 agent 点了报错，不如明确只给语义；
+    /// 要动作就用 `snapshot` 的 DOM 编号，两者互补。
+    pub fn ax_snapshot(&mut self) -> Result<String, String> {
+        self.call("Accessibility.enable", "{}")?;
+        let raw = self.call("Accessibility.getFullAXTree", "{}")?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("解析 AX 树失败：{e}"))?;
+        let nodes = v
+            .get("result")
+            .and_then(|r| r.get("nodes"))
+            .and_then(|n| n.as_array())
+            .ok_or_else(|| "AX 响应里没有 nodes".to_string())?;
+        const INTERACTIVE: &[&str] = &[
+            "button", "link", "textbox", "searchbox", "checkbox", "radio",
+            "combobox", "listbox", "menuitem", "tab", "slider", "spinbutton",
+            "switch", "heading", "image", "gridcell", "row",
+        ];
+        let mut out = Vec::new();
+        for n in nodes {
+            if n.get("ignored").and_then(|x| x.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let role = n
+                .get("role")
+                .and_then(|r| r.get("value"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !INTERACTIVE.contains(&role) {
+                continue;
+            }
+            let name = n
+                .get("name")
+                .and_then(|r| r.get("value"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !name.is_empty() {
+                out.push(format!("{role} \"{name}\""));
+            }
+            if out.len() >= 120 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Ok("(AX 树里没有可交互节点)".into());
+        }
+        Ok(format!(
+            "[AX 语义] 计算后的可访问名字（只读）；要操作请用 snapshot 的 @eN\n{}",
+            out.join("\n")
+        ))
     }
 }
 
@@ -217,6 +275,18 @@ fn page_target(port: u16) -> Result<String, String> {
         .ok_or_else(|| format!("WS 地址格式不对：{url}"))?;
     log(&format!("[cdp] 页面目标 {path}"));
     Ok(path)
+}
+
+/// 从 CDP 消息里精确取出 id 字段。
+fn resp_id(raw: &str) -> Option<u64> {
+    let i = raw.find("\"id\":")?;
+    let rest = &raw[i + 5..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
 }
 
 pub fn json_str(s: &str) -> String {
@@ -373,6 +443,17 @@ pub const JS_BOOT: &str = r#"
     const p={__adXY:true,x:Math.round(x),y:Math.round(y),label:String(label||'手工坐标')};
     window.__adPins.push(p);
     return 'ok 已钉 @e'+idOf(p)+'（要看到它请重新 snapshot）';
+  };
+  // AX 树里的节点通过 objectId 桥接回来，注册成普通 @eN，点击/打字照旧可用
+  window.__adRegisterAx = (e) => {
+    if (window.__adDiag) return 'DIAG:'+(typeof e)+':'+(e&&e.nodeType)+':'+(e?Object.keys(e).slice(0,6).join(','):'null');
+    // backendDOMNodeId 有时指向文本节点而不是元素，往上找最近的元素
+    const el = (e && e.nodeType===1) ? e : (e && e.parentElement) ? e.parentElement : null;
+    if (!el || !el.getBoundingClientRect) return '0|0,0 0x0';
+    const id=idOf(el);
+    window.__ad.refs[id]=el;
+    const r=el.getBoundingClientRect();
+    return id+'|'+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height);
   };
   window.__adGuard = (n) => {
     const it=window.__ad.refs[n]; if(!it || it.__adXY) return 'ok';

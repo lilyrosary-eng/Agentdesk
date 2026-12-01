@@ -811,6 +811,17 @@ file:///tmp/ad_test.html | CLICKED:浏览器里打字
 真实页面里按钮藏在里面就等于看不见。现在递归收集（最多 5 层，仅同源）。
 实测：影子按钮 → title `SHADOW_CLICKED`；iframe 里的按钮 → `IFRAME_CLICKED`。
 
+**AX 语义视图** `snapshot ax`：走 CDP `Accessibility` 域，拿**计算后的**可访问名字
+（比如 `aria-labelledby` 指向的文字，DOM 快照只能看到 `innerText`）。
+
+```
+DOM 快照:  @e1 div "点我"
+AX 快照:   button "带标签的按钮"      ← aria-labelledby 的计算结果
+```
+
+**刻意只读**：`backendDOMNodeId → DOM.resolveNode → callFunctionOn` 那条桥接实测拿不到可用元素
+（返回 `0|0,0 0x0`），与其输出假编号让 agent 点了报错，不如只给语义；操作仍用 `snapshot` 的 `@eN`。
+
 **快照带状态**，一次就够 agent 判断要不要点，不用反复试：
 
 ```
