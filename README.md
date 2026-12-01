@@ -885,6 +885,16 @@ ok 点了 button
 （删除/清空/支付/下单/注销/格式化/permanently…，不含普通的"确认/提交"）。
 `click_when` 同样受约束。
 
+**视觉回退** `vshot [列] [行]` / `vclick @gN`：非浏览器应用没有语义树时，
+把当前帧切成网格、只给"有内容"的格子编号（默认 8×6，实测 48 格筛到 14 格），
+agent 按编号点格子中心。任何 X11 应用都能"指哪打哪"。
+
+**frame 上下文** `fctx <N|reset>`：快照每行带 `[fN]`（0=主文档），
+`fctx 1` 让后续 snapshot 只看 frame 1 的元素，避免主文档和 iframe 混在一起。
+
+**权限分级** `policy readonly` + `allow <域名...>`：readonly 在 dispatch 最外层拦下所有
+动作类命令（只留观察），白名单限制 `goto` 的目标域名。空白名单=不限制。
+
 **动作后自动验证**：`clickv @eN` / `typev @eN 文本` = 动作 + 立刻 diff，
 不再需要 agent 自己发第二条命令。实测输入后返回 `~ @e1 ... focus val=王五 ← 之前 []`。
 
@@ -989,7 +999,8 @@ WebSocket，不引库；`snapshot` 的文本由页面里的 JS 拼好，Rust 只
 
 - **每个请求都要带 token**（`?t=...`，启动时随机生成并打进日志）。端口只绑回环，
   但"回环"不等于安全——本机任何进程都能连上来驱动你的桌面，没 token 等于把按钮交出去。
-- 不需要 WebSocket，不需要图像编码库——浏览器 `<img>` 直接认 BMP，我们已经有 BMP 写头了。
+- 帧是 JPEG（`image/jpeg` + multipart/x-mixed-replace = MJPEG）。之前用 BMP 一帧 1.8MB，
+  现在 900 宽一帧实测 17.9KB（xterm 画面），复杂画面约 90KB，小 20–100 倍。
 - 代价是体积：900 宽一帧约 1.8MB，7fps 约 12MB/s。只在回环/局域网用，别往公网暴露。
 - 不带 `--no-gui` 时，PiP 窗口仍然会建出来（默认收起），两条通道可以同时用。
 

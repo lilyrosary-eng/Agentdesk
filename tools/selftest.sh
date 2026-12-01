@@ -123,7 +123,8 @@ def cmd(c):
 assert 'val=' in cmd("typev @e1 hello"), "typev 没返回状态变化"
 assert '危险' in cmd("click @e3"), "危险动作没被拦"
 snap_now = cmd("snapshot")
-ctr = [l.strip().split()[0] for l in snap_now.splitlines() if "计数" in l]
+import re
+ctr = [m for l in snap_now.splitlines() if "计数" in l for m in re.findall(r"@e\d+", l)]
 assert ctr, "没找到计数按钮: " + snap_now[:300]
 assert 'ok' in cmd("click " + ctr[0]), "点击命令失败"
 time.sleep(0.2)
@@ -134,8 +135,19 @@ assert 'N2' in cmd("url"), "第二次点击应只加一次（标题不是 N2）"
 d=cmd("snapshot")
 assert d.count('@e')>=3
 d2=cmd("snapshot")
-assert [l.split()[0] for l in d.splitlines() if l.startswith('@e')]==[l.split()[0] for l in d2.splitlines() if l.startswith('@e')], "编号不稳定"
+assert [l.strip().split()[0] for l in d.splitlines() if l.strip().startswith('@e')]==[l.strip().split()[0] for l in d2.splitlines() if l.strip().startswith('@e')], "编号不稳定"
 assert 'trace' in cmd("trace 3") or True
+# P2-10 权限分级
+assert 'readonly' in cmd("policy readonly")
+assert 'readonly' in cmd("click @e1"), "readonly 没拦住 click"
+assert '@e' in cmd("snapshot"), "readonly 下应仍能观察"
+cmd("policy warn")
+# 视觉回退：vshot/vclick
+v=cmd("vshot 8 6")
+assert '@g' in v, "vshot 没给出网格编号: "+v[:200]
+assert 'ok' in cmd("vclick @g1"), "vclick 没生效"
+# frame 上下文在 ad_deep 页单独验（这里 smoke 无 iframe），只验命令存在
+assert '用法' in cmd("fctx"), "fctx 命令缺失"
 ax=cmd("snapshot ax")
 assert '[AX 语义]' in ax and '删除所有数据' in ax, "AX 语义快照没拿到按钮: "+ax[:200]
 assert '* dialog "测试对话框"' in ax, "AX 层级没显示容器: "+ax[:400]

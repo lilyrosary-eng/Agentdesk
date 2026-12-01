@@ -22,10 +22,14 @@ use crate::util::log;
 /// 最近一次 snapshot 的结果。`@eN` 就是这个表里的下标 +1。
 /// 和 agent-browser 一样：**引用只对那一次快照有效**，页面/界面变了要重新 snapshot。
 static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
+/// 视觉网格：vshot 生成，vclick 用编号点格子中心。非浏览器应用的兜底通道。
+static GRID: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
 /// 上一次快照的正文（不含表头），用于 `snapshot diff`。
 static LAST_SNAP: Mutex<String> = Mutex::new(String::new());
 /// 危险动作策略：0=off 全放行，1=warn 拦下但可 `click!` 强制，2=block 一律拒绝。
 static POLICY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// 3=readonly：只允许观察类命令。白名单为空表示不限制域名。
+static ALLOW_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 命令轨迹：agent 做了什么、工具回了什么。出问题能回放，而不是靠猜。
 static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -212,6 +216,18 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
     let mut it = cmd.splitn(2, ' ');
     let head = it.next().unwrap_or("");
     let arg = it.next().unwrap_or("").trim();
+
+    // readonly 是"整条通道只读"，必须在 dispatch 最外层拦，
+    // 否则每加一条新命令都得记得自己检查一下——一定会漏。
+    if POLICY.load(std::sync::atomic::Ordering::Relaxed) == 3 {
+        const OBSERVE: &[&str] = &[
+            "tabs", "state", "session", "snapshot", "url", "net", "har",
+            "trace", "frame", "vshot", "policy", "allow", "quit", "help",
+        ];
+        if !OBSERVE.contains(&head) {
+            return (format!("err readonly 模式下不允许 `{head}`（policy warn 恢复）"), false);
+        }
+    }
     match head {
         "tabs" => (tabs(app), false),
         "use" => match arg.parse::<usize>() {
@@ -245,6 +261,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "netclear" => (net_clear(app), false),
         "har" => (har_export(arg, app), false),
         "session" => (session_info(app), false),
+        "allow" => (allow_hosts(arg), false),
         "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
         "key" => (key(arg, app), false),
@@ -252,6 +269,9 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "read" => (read(app), false),
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
+        // 视觉回退：没有语义树时用网格编号点，任何 X11 应用都能操作
+        "vshot" => (vshot(arg, app), false),
+        "vclick" => (vclick(arg, app), false),
         "snapshot" => {
             let mode = arg.split_whitespace().next().unwrap_or("");
             match mode {
@@ -270,6 +290,8 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         // 浏览器专属：打开页面 / 看当前地址
         "goto" => (goto(arg, app), false),
         "url" => (page_info(app), false),
+        // frame 上下文：fctx <N|reset> 让后续 snapshot 只看某个 frame
+        "fctx" => (set_frame_context(arg, app), false),
         "focus" => (focus_el(arg, app), false),
         // 窗口的显示/收起。启动默认是收起的（不打扰用户），要用的时候才召回。
         "show" => {
@@ -372,7 +394,7 @@ fn snapshot(record: bool, full: bool, app: &Arc<Mutex<App>>) -> String {
                 if record {
                     *LAST_SNAP.lock().unwrap() = txt.clone();
                 }
-                return format!("[页面语义] @eN 跨快照稳定（页面元素消失后编号不复用）；DOM 变了重新 snapshot\n{txt}");
+                return format!("[页面语义] @eN 跨快照稳定；[fN] 是 frame 号（0=主文档）\n{txt}");
             }
             Err(e) => return format!("err CDP 取页面失败：{e}"),
         }
@@ -440,10 +462,77 @@ fn pin(arg: &str, app: &Arc<Mutex<App>>) -> String {
     }
 }
 
+/// 切 frame 上下文。`frame` 命令已被"存帧图片"占用，所以叫 fctx。
+fn set_frame_context(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let a = arg.trim();
+    if a.is_empty() {
+        return "err 用法：fctx <frame号|reset>（先 snapshot 看 [fN]）".into();
+    }
+    if cdp_of(app).is_err() {
+        return "err fctx 只对浏览器任务有效".into();
+    }
+    let _ = cdp_eval(app, super::cdp::JS_BOOT);
+    let expr = if a == "reset" {
+        "window.__adSetFrame(null)".to_string()
+    } else if a.parse::<u32>().is_ok() {
+        format!("window.__adSetFrame({a})")
+    } else {
+        return "err frame 号必须是整数或 reset".into();
+    };
+    match cdp_eval(app, &expr) {
+        Ok(t) => format!("{t}（下次 snapshot 生效）"),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+/// URL 白名单：默认空=不限制。一旦设了，goto 只能去这些 host。
+fn allow_hosts(arg: &str) -> String {
+    let mut a = ALLOW_HOSTS.lock().unwrap();
+    if arg.trim().is_empty() {
+        return if a.is_empty() {
+            "白名单为空（所有域名都允许）".into()
+        } else {
+            format!("白名单：{}", a.join(", "))
+        };
+    }
+    if arg.trim() == "reset" {
+        a.clear();
+        return "ok 白名单已清空".into();
+    }
+    let hosts: Vec<String> = arg
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    *a = hosts.clone();
+    format!("ok 白名单设为 {}", hosts.join(", "))
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|x| x.1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
 fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
     let url = unquote(arg);
     if url.is_empty() {
         return "err 用法：goto <url>".into();
+    }
+    {
+        let allow = ALLOW_HOSTS.lock().unwrap();
+        if !allow.is_empty() {
+            let host = url_host(&url).unwrap_or_default();
+            if !allow.iter().any(|h| h == &host || h == &format!("*.{host}") || host.ends_with(&format!(".{h}"))) {
+                return format!("err 域名 {host} 不在白名单里（allow 查看当前设置）");
+            }
+        }
     }
     let port = {
         let a = app.lock().unwrap();
@@ -527,6 +616,14 @@ fn snap_ax(app: &Arc<Mutex<App>>) -> String {
 /// 身份 = 标签 + 名字 + 位置大小；状态 = disabled/val=/focus 这些。
 /// 这样输入框里多打一个字，只报"变化"，不会被当成"删掉旧的又新增一个"。
 fn snap_line(line: &str) -> Option<(String, String, String)> {
+    // DOM 快照现在带 [fN] frame 前缀，先剥掉再解析
+    let line = line.trim_start();
+    // 只剥 [fN] 前缀；不能见 ] 就切，否则 input[text] 会被切掉
+    let line = if line.starts_with("[f") {
+        line.split_once("] ").map(|(_, r)| r.trim_start()).unwrap_or(line)
+    } else {
+        line
+    };
     let t = line.strip_prefix('@')?;
     let (idx, rest) = t.split_once(' ')?;
     let (left, after) = rest.split_once('"')?;
@@ -884,16 +981,17 @@ fn set_policy(arg: &str) -> String {
     let m = match arg.trim() {
         "" => {
             let v = POLICY.load(std::sync::atomic::Ordering::Relaxed);
-            return format!("当前策略 {}（off=放行 / warn=拦下可强制 / block=一律拒绝）", ["off", "warn", "block"][v]);
+            return format!("当前策略 {}（off=放行 / warn=拦下可强制 / block=一律拒绝 / readonly=只读）", ["off", "warn", "block", "readonly"][v]);
         }
         "off" => 0,
         "warn" => 1,
         "block" => 2,
-        _ => return "err 用法：policy [off|warn|block]".into(),
+        "readonly" => 3,
+        _ => return "err 用法：policy [off|warn|block|readonly]".into(),
     };
     POLICY.store(m, std::sync::atomic::Ordering::Relaxed);
-    log(&format!("[policy] 危险动作策略改为 {}", ["off", "warn", "block"][m]));
-    format!("ok policy {}", ["off", "warn", "block"][m])
+    log(&format!("[policy] 危险动作策略改为 {}", ["off", "warn", "block", "readonly"][m]));
+    format!("ok policy {}", ["off", "warn", "block", "readonly"][m])
 }
 
 fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
@@ -1137,6 +1235,87 @@ fn frame(tag: &str, app: &Arc<Mutex<App>>) -> String {
         Ok(p) => format!("ok frame {} ({}x{})", p.display(), s.w, s.h),
         Err(e) => format!("err {e}"),
     }
+}
+
+/// 视觉快照：把当前帧切成网格，只给"有内容"的格子编号。
+///
+/// 非浏览器应用没有 DOM/AX 树，AT-SPI 又经常只有容器层。网格是最后的兜底：
+/// agent 看一眼快照就知道该点哪个格子，不用在文本里传像素坐标。
+/// 纯色格子（背景）不编号，省 token 也避免误点。
+fn vshot(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    let cols: usize = parts.first().and_then(|x| x.parse().ok()).unwrap_or(8).clamp(2, 24);
+    let rows: usize = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(6).clamp(2, 18);
+
+    let last = {
+        let a = app.lock().unwrap();
+        if a.tasks.is_empty() {
+            return "err 没有任务".into();
+        }
+        let idx = active_index().min(a.tasks.len() - 1);
+        a.tasks[idx].last.clone()
+    };
+    let guard = last.lock().unwrap();
+    let Some(shot) = guard.as_ref() else {
+        return "err 还没有帧".into();
+    };
+    let (w, h, data) = (shot.w, shot.h, &shot.data);
+    let cw = w / cols;
+    let ch = h / rows;
+    let mut centers = Vec::new();
+    let mut lines = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let x0 = c * cw;
+            let y0 = r * ch;
+            let mut lo = [255u8; 3];
+            let mut hi = [0u8; 3];
+            let mut n = 0usize;
+            for y in (y0..y0 + ch).step_by(8) {
+                for x in (x0..x0 + cw).step_by(8) {
+                    let i = (y * w + x) * 4;
+                    if i + 2 >= data.len() {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(data[i + k]);
+                        hi[k] = hi[k].max(data[i + k]);
+                    }
+                    n += 1;
+                }
+            }
+            if n == 0 || hi.iter().zip(lo.iter()).all(|(a, b)| a - b < 12) {
+                continue;
+            }
+            let cx = (x0 + cw / 2) as i32;
+            let cy = (y0 + ch / 2) as i32;
+            let idx = centers.len() + 1;
+            centers.push((cx, cy));
+            lines.push(format!("@g{idx} {cx},{cy} {cw}x{ch}"));
+        }
+    }
+    *GRID.lock().unwrap() = centers.clone();
+    if lines.is_empty() {
+        return format!("视觉网格 {cols}x{rows}：画面是纯色，没有可点的格子");
+    }
+    format!(
+        "视觉网格 {cols}x{rows}：{} 个有内容的格子（@gN 只对本次 vshot 有效）\n{}",
+        lines.len(),
+        lines.join("\n")
+    )
+}
+
+fn vclick(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let a = arg.trim();
+    let Some(n) = a.strip_prefix("@g").and_then(|x| x.parse::<usize>().ok()) else {
+        return "err 用法：vclick @g3".into();
+    };
+    let g = GRID.lock().unwrap();
+    let Some(&(x, y)) = g.get(n.saturating_sub(1)) else {
+        return format!("err 没有 @g{n}（先 vshot）");
+    };
+    drop(g);
+    click_xy(x, y, app, format!("网格 @g{n}"))
 }
 
 /// BMP 字节流。`dump_bmp` 与 HTTP 预览共用这份格式，避免两条路画出来的东西不一样。

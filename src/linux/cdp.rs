@@ -571,6 +571,14 @@ pub const JS_BOOT: &str = r#"
   // 稳定编号：WeakMap 绑住元素本身，元素不变编号就不变。
   // 之前每次 snapshot 重新编号，agent 没法缓存计划——这是 agent-browser 的核心差别之一。
   if (!window.__adIds) { window.__adIds=new WeakMap(); window.__adNext=1; }
+  // frame 上下文：按 document 对象给稳定编号，0=主文档
+  if (!window.__adFrames) { window.__adFrames=new WeakMap(); window.__adFrameNext=1; }
+  function frameIndexOf(e){
+    const d=e.ownerDocument;
+    if(!d || d===document) return 0;
+    if(!window.__adFrames.has(d)) window.__adFrames.set(d, window.__adFrameNext++);
+    return window.__adFrames.get(d);
+  }
 
   function idOf(o){
     if (window.__adIds.has(o)) return window.__adIds.get(o);
@@ -635,6 +643,10 @@ pub const JS_BOOT: &str = r#"
     return 'ok 点了 '+(e.tagName?e.tagName.toLowerCase():'坐标');
   }
 
+  window.__adSetFrame = (n) => {
+    window.__adFrame = (n===null || n==='reset' || n===undefined) ? null : Number(n);
+    return 'ok frame='+(window.__adFrame===null?'all':window.__adFrame);
+  };
   window.__adCollect = (full) => {
     const out=[];
     const sel=full?FULL:SEL;
@@ -647,11 +659,13 @@ pub const JS_BOOT: &str = r#"
         if (st.visibility==='hidden' || st.display==='none' || st.opacity==='0') continue;
         const nm=labelOf(e).replace(/\s+/g,' ').slice(0,48);
         if (!full && !nm && !e.matches(SEL)) continue;
+        const fr=frameIndexOf(e);
+        if (window.__adFrame != null && fr !== window.__adFrame) continue;
         const id=idOf(e);
         window.__ad.refs[id]=e;
         const tag=e.tagName.toLowerCase();
         const ty=e.type?('['+e.type+']'):'';
-        out.push('@e'+id+' '+tag+ty+' "'+nm+'" '+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+flagsOf(e));
+        out.push('[f'+fr+'] @e'+id+' '+tag+ty+' "'+nm+'" '+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+flagsOf(e));
       }
       if(out.length>=150) break;
     }

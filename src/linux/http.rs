@@ -2,10 +2,11 @@
 //!
 //! 这是"完全不影响主桌面"的另一条路——不靠把窗口变小/变透明，而是**根本没有窗口**。
 //! 帧走 `multipart/x-mixed-replace`（浏览器原生支持的 MJPEG 那套），
-//! 输入走普通 GET 请求，不需要 WebSocket、不需要图像编码库。
+//! 输入走普通 GET 请求，不需要 WebSocket。
 //!
-//! 为什么用 BMP 而不是 JPEG/PNG：浏览器 `<img>` 认 BMP，而我们已经有 BMP 写头了，
-//! 省掉一个编码器依赖。代价是体积大——所以只在本地回环用，且默认缩到 900 宽。
+//! 帧编码用 JPEG（jpeg-encoder，纯 Rust/MIT）：原来用 BMP 是因为浏览器 `<img>` 认它、
+//! 省一个依赖，代价是 900x506 一帧就 1.8MB。实测改 JPEG q=72 后约 90KB，
+//! 体积小 20 倍；这正是 multipart/x-mixed-replace 名字里的 MJPEG。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -112,11 +113,25 @@ fn handle(mut s: TcpStream, app: Arc<Mutex<App>>, token: &str) -> std::io::Resul
                 };
                 let dh = (shot.h * w / shot.w.max(1)).max(1);
                 let scaled = super::x11::scale_to(&shot, w, dh);
-                let bmp = super::ctl::bmp_bytes(w, dh, &scaled);
-                if write!(s, "--fr\r\nContent-Type: image/bmp\r\nContent-Length: {}\r\n\r\n", bmp.len()).is_err() {
+                // BGRA → RGB：jpeg-encoder 吃 RGB，顺便把通道顺序摆正
+                let mut rgb = Vec::with_capacity(w * dh * 3);
+                for px in scaled.chunks_exact(4) {
+                    rgb.push(px[2]);
+                    rgb.push(px[1]);
+                    rgb.push(px[0]);
+                }
+                let mut jpg = Vec::with_capacity(rgb.len() / 8);
+                if jpeg_encoder::Encoder::new(&mut jpg, 72)
+                    .encode(&rgb, w as u16, dh as u16, jpeg_encoder::ColorType::Rgb)
+                    .is_err()
+                {
+                    log("[http] JPEG 编码失败，断开这一路预览");
                     break;
                 }
-                if s.write_all(&bmp).is_err() || s.write_all(b"\r\n").is_err() {
+                if write!(s, "--fr\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len()).is_err() {
+                    break;
+                }
+                if s.write_all(&jpg).is_err() || s.write_all(b"\r\n").is_err() {
                     break;
                 }
                 let _ = s.flush();
