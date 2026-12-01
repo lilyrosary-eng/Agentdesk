@@ -1,4 +1,4 @@
-# AgentDesk — Windows「独立桌面 Agent」Rust 原型（多任务版）
+# AgentDesk — 「独立桌面 Agent」Rust 原型（Windows + Linux 双端，多任务）
 
 每个 Agent 任务一块**永远不成为输入桌面**的隐藏桌面，程序在里面真跑；用户在主桌面上用一个 PiP 小窗
 切标签页看它、点它、打字给它。Agent 的光标、焦点、前台窗口都活在那块桌面里，**不抢用户键鼠**，
@@ -715,3 +715,77 @@ pid 29360 → 实例C
   所以 N 块桌面同时跑，CPU 仍按"只开一个"计。
 - 一块桌面里可以塞多个进程（`--spawn` 可重复），PiP 以**所有窗口并集取景**、按真实 Z 序堆叠，
   点击按命中的那扇窗反算坐标并自动切焦点。
+
+---
+
+## 11. Linux 端（Xvfb 独立显示）
+
+Windows 与 Linux 现在是**两个互不影响的编译分支**：`src/main.rs` 只做分派，
+`#[cfg(windows)]` 走 `app_win.rs`，`#[cfg(target_os = "linux")]` 走 `src/linux/`。
+`cargo build --release` 在两边是同一条命令，不需要 feature 开关；
+`x11rb` 只在 Linux 目标的 `[target.'cfg(target_os = "linux")'.dependencies]` 里，Windows 侧仍是零依赖单 exe。
+
+### 11.1 隔离单位换了
+
+| Windows | Linux |
+|---|---|
+| `CreateDesktop` 隐藏桌面 | 每个任务一个 **Xvfb** 实例（`:90` 起找空号） |
+| `STARTUPINFO.lpDesktop` | `DISPLAY=:9x` |
+| `PrintWindow` / DWM 缩略图 | `XGetImage` 抓根窗口 |
+| `SendInput` / `PostMessage` | **`XTEST` 伪设备事件** |
+| `GetGUIThreadInfo` 找焦点 | 自己 `SetInputFocus`（Xvfb 里没有窗口管理器） |
+
+两处值得记下来的差异：
+
+- **注入是设备级的。** `XTEST` 走服务器输入队列，Electron/Chromium/游戏全都认——Windows 那条
+  "XAML/Electron 不吃 `PostMessage`" 的死路在 Linux 上根本不存在。代价是没有窗口消息这条捷径：
+  `read` 只能回窗口标题，读控件文本要走 AT-SPI，本版未接。
+- **没有免费的重绘通知。** 所以抓帧后必须自己判断"画面真的变了没有"，否则每 100ms 发一张
+  1MB 级的 `PutImage`，主线程会堵在发送上（这个坑实测踩过，见 11.4）。
+
+### 11.2 运行
+
+```bash
+sudo apt install xvfb            # 或用 AGENTDESK_XVFB 指定绝对路径
+cargo build --release
+./target/release/agentdesk --launch xterm          # 默认目标
+./target/release/agentdesk --launch nautilus --size 1600x900
+./target/release/agentdesk --launch xterm --no-gui # 只开 ctl 通道，不建 PiP
+./target/release/agentdesk --selftest              # 7 项端到端自检
+```
+
+ctl 协议与 Windows 完全一致（`tabs/use/click/type/key/windows/read/state/frame/quit`），
+端口落盘在 `/tmp/agentdesk/ctl_port_<pid>.txt`。
+
+### 11.3 `--selftest` 验的是什么
+
+`PASS 抓帧`（画面不再是纯色，说明 `XGetImage` 抓到的是真内容，不是黑帧）、
+`PASS 键入生效`（打字后画面变化 > 0.1%，说明 `XTEST` 真的进去了）、
+`PASS 点击/指针`、`PASS 非 ASCII 显式跳过`。
+判据是"链路每一段都真的动了"，不是"进程没崩"。
+
+### 11.4 已知限制（Linux）
+
+- **中文打不进去。** X 的键码表里没有汉字，`XTEST` 只能按物理键。Windows 侧靠 `WM_CHAR` 直投绕过去，
+  X11 没有对应通道。当前**显式报"跳过 N 个"**，不静默丢字；解法是剪贴板 + `Ctrl+V`，
+  或临时改键映射（`xdotool` 的做法），下一步做。
+- **裸 Xvfb 里 xterm 默认是纯黑。** 没有窗口管理器也没有 X 资源，走核心字体时"窗口在、内容全空"。
+  默认目标会自动补 `-fa "DejaVu Sans Mono" -fs 12`；自己传了参数就完全按你的来。
+- **没有标签栏。** 任务切换走 ctl `use N`，窗口标题显示当前任务。Windows 那套 GDI 自绘任务栏
+  在 Linux 上要另写（`x11rb` 画字得先拿字体），v1 先不做。
+- 抓帧是整屏 `XGetImage`（1600×900×4 ≈ 5.7MB/帧，限速 10fps）。下一步走 `XDamage` 增量
+  或 `XShmGetImage`，能省掉大半。
+- 无窗口管理器 ⇒ 应用没有边框、不响应 resize、焦点全靠我们设。要更"像真的桌面"，
+  得在里面再起一个轻量 WM（`matchbox`/`openbox` 之类），这是产品化时的事。
+
+## 12. 本轮同时修掉的三个 Windows 侧硬伤
+
+1. **点击不幂等**（`ctl.rs`）。老实现为了让隐藏桌面上的第一下点击不被 `WM_MOUSEACTIVATE` 吃掉，
+   **每次点击都连点两下**——复选框点回原样、按钮回调触发两次。现在：同一窗口首次点击补一下
+   （激活 + 命中），之后只点一次；要强制单点用 `click x y 1`。
+2. **孙进程没人回收**（`desktop.rs`）。原来只 `TerminateProcess` 直接子进程，
+   `--launch powershell.exe` 再起的程序全留成孤儿；硬杀 agentdesk 更是全留。
+   现在所有子进程在 `CreateProcess` 后立刻挂进一个 `KILL_ON_JOB_CLOSE` 的 Job——
+   本进程以**任何方式**退出，内核都会把整棵树收掉。
+3. **ctl 连接数无上限**（`ctl.rs`）。每连接一个线程、开多少算多少，本机任意进程一个 for 循环
+   就能把线程数顶穿。现在上限 8，超了直接拒。

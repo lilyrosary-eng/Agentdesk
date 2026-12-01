@@ -1,0 +1,394 @@
+//! Linux 侧控制接口：和 Windows 侧**同一套行协议**（同样的命令名与返回形状）。
+//!
+//! 两端实现各写各的，但协议故意保持一致——agent 侧的上层脚本不该因为换了平台就得改代码。
+//! 改动这里的命令语义时，必须同步改 `src/ctl.rs`（Windows）。
+//!
+//! ```
+//! tabs / use N / click X Y / type TEXT / key NAME / read / state / windows / frame [tag] / quit
+//! ```
+//!
+//! 一条纪律：**任何命令都不允许在持有 App 锁的情况下去做 X 往返**。
+//! X 请求可能因为服务端慢而拖住几百毫秒，握着锁等它 = 整个进程失去响应
+//! （Windows 侧同样的错，在 ctl.rs 里也是先取数据后发送）。
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use super::{active_index, pip_client, set_active, App};
+use crate::util::log;
+
+/// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
+const MAX_CONN: usize = 8;
+
+pub fn port() -> u16 {
+    std::env::var("AGENTDESK_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(47821)
+}
+
+pub fn serve(app: Arc<Mutex<App>>) {
+    let base = port();
+    let mut listener = None;
+    let mut used = base;
+    for off in 0u16..80 {
+        let Some(p) = base.checked_add(off) else { break };
+        match TcpListener::bind(("127.0.0.1", p)) {
+            Ok(l) => {
+                used = p;
+                listener = Some(l);
+                if off > 0 {
+                    log(&format!("[ctl] 端口 {base} 已被占用，顺延到 {p}"));
+                }
+                break;
+            }
+            Err(_) if off == 0 => log(&format!("[ctl] 端口 {p} 被占，继续找")),
+            Err(_) => {}
+        }
+    }
+    let Some(listener) = listener else {
+        log(&format!(
+            "[ctl] {base}..{} 全部占用，本次不提供控制接口",
+            base as u32 + 79
+        ));
+        return;
+    };
+
+    let addr = format!("127.0.0.1:{used}");
+    let dir = crate::util::dir();
+    let who = std::process::id();
+    let _ = std::fs::write(dir.join(format!("ctl_port_{who}.txt")), addr.as_bytes());
+    log(&format!(
+        "[ctl] 就绪 tcp://{addr}（端口记录在 {}）",
+        dir.display()
+    ));
+
+    let live = Arc::new(Mutex::new(0usize));
+    for stream in listener.incoming() {
+        let Ok(s) = stream else {
+            log("[ctl] accept 失败");
+            continue;
+        };
+        {
+            let mut n = live.lock().unwrap();
+            if *n >= MAX_CONN {
+                log(&format!("[ctl] 连接数已达上限 {MAX_CONN}，拒绝新连接"));
+                continue;
+            }
+            *n += 1;
+        }
+        let app = app.clone();
+        let live2 = live.clone();
+        std::thread::spawn(move || {
+            handle(s, app);
+            *live2.lock().unwrap() -= 1;
+        });
+    }
+}
+
+fn handle(stream: TcpStream, app: Arc<Mutex<App>>) {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "?".into());
+    log(&format!("[ctl] 接入 {peer}"));
+    let mut out = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log(&format!("[ctl] clone 失败 {e}"));
+            return;
+        }
+    };
+    let mut rd = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match rd.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                log(&format!("[ctl] 读失败 {e}"));
+                break;
+            }
+        }
+        let cmd = line.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        let (resp, close) = dispatch(cmd, &app);
+        if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+            break;
+        }
+        if close {
+            break;
+        }
+    }
+    log(&format!("[ctl] 断开 {peer}"));
+}
+
+fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
+    let mut it = cmd.splitn(2, ' ');
+    let head = it.next().unwrap_or("");
+    let arg = it.next().unwrap_or("").trim();
+    match head {
+        "tabs" => (tabs(app), false),
+        "use" => match arg.parse::<usize>() {
+            Ok(n) => {
+                let a = app.lock().unwrap();
+                if n >= 1 && n <= a.tasks.len() {
+                    let label = a.tasks[n - 1].label.clone();
+                    drop(a);
+                    set_active(n - 1);
+                    (format!("ok use {n}（{label}）"), false)
+                } else {
+                    (format!("err 任务号越界：{n}（共 {} 个）", a.tasks.len()), false)
+                }
+            }
+            Err(_) => ("err 用法：use <任务号>".into(), false),
+        },
+        "click" => (click(arg, app), false),
+        "type" => (type_text(arg, app), false),
+        "key" => (key(arg, app), false),
+        "windows" => (windows(app), false),
+        "read" => (read(app), false),
+        "state" => (state(app), false),
+        "frame" => (frame(arg, app), false),
+        "quit" => ("ok bye".into(), true),
+        _ => (format!("err 未知命令：{head}"), false),
+    }
+}
+
+/// 取活动任务的桌面连接与尺寸，**取完立刻放锁**。
+fn active_of(app: &Arc<Mutex<App>>) -> Option<(Arc<Mutex<super::x11::Desk>>, (u16, u16), usize)> {
+    let a = app.lock().unwrap();
+    if a.tasks.is_empty() {
+        return None;
+    }
+    let idx = active_index().min(a.tasks.len() - 1);
+    let t = &a.tasks[idx];
+    Some((t.xs.clone(), t.size(), idx))
+}
+
+fn tabs(app: &Arc<Mutex<App>>) -> String {
+    // 先在锁内把需要的东西抄出来（label / 桌面连接），出锁再问 X。
+    let items: Vec<(usize, String, String, Arc<Mutex<super::x11::Desk>>)> = {
+        let a = app.lock().unwrap();
+        a.tasks
+            .iter()
+            .map(|t| (t.id, t.label.clone(), t.desk.name.clone(), t.xs.clone()))
+            .collect()
+    };
+    let act = active_index();
+    let mut s = format!("共 {} 个任务（* = 当前）", items.len());
+    for (i, (id, label, name, xs)) in items.iter().enumerate() {
+        let title = xs
+            .lock()
+            .ok()
+            .and_then(|d| d.windows().into_iter().next())
+            .map(|(_, n, _)| n)
+            .unwrap_or_else(|| label.clone());
+        s.push_str(&format!(
+            "\n{} {}. {} · 窗口「{}」 · 显示 {}",
+            if i == act { "*" } else { " " },
+            i + 1,
+            label,
+            title,
+            name
+        ));
+        let _ = id;
+    }
+    s
+}
+
+fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let nums: Vec<i32> = arg
+        .split_whitespace()
+        .filter_map(|v| v.parse::<i32>().ok())
+        .collect();
+    if nums.len() < 2 {
+        return "err 用法：click <x> <y>（PiP 客户区坐标）".into();
+    }
+    let (cx, cy) = (nums[0], nums[1]);
+    let Some((xs, (dw, dh), _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let (pw, ph) = pip_client();
+    let Some((x, y)) = super::x11::map_point(pw, ph, dw, dh, cx, cy) else {
+        return format!("err ({cx},{cy}) 不在画面区（黑边上或还没帧）");
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    d.move_to(x, y);
+    // 隐藏显示上不存在 Windows 那个"首击被 WM_MOUSEACTIVATE 吃掉"的问题
+    // （XTEST 是设备级事件），所以老老实实点一次——点两次会把复选框点回原样。
+    d.button(1, true);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    d.button(1, false);
+    format!("ok click ({cx},{cy}) → 桌面 ({x},{y})")
+}
+
+fn type_text(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let s = unquote(arg);
+    let Some((xs, _, _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    match d.type_text(&s) {
+        Ok((ok, skipped)) if skipped == 0 => format!("ok type {ok} 字符"),
+        Ok((ok, skipped)) => format!(
+            "ok type {ok} 字符，跳过 {skipped} 个（非 ASCII：X11 没有字符注入通道，\
+             下一步走剪贴板或临时改键映射）"
+        ),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+fn key(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let name = arg.trim();
+    if name.is_empty() {
+        return "err 用法：key <enter|tab|esc|back|up|down|left|right|f1..>".into();
+    }
+    let Some((xs, _, _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    match d.key_name(name, true).and_then(|_| d.key_name(name, false)) {
+        Ok(_) => format!("ok key {name}"),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+fn windows(app: &Arc<Mutex<App>>) -> String {
+    let Some((xs, _, _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    let ws = d.windows();
+    if ws.is_empty() {
+        return "（桌面里还没有可见窗口）".into();
+    }
+    let mut s = String::new();
+    for (w, name, (x, y, cw, ch)) in ws {
+        s.push_str(&format!("0x{w:x} 「{name}」 {cw}x{ch}+{x}+{y}\n"));
+    }
+    s.trim_end().to_string()
+}
+
+fn read(app: &Arc<Mutex<App>>) -> String {
+    let Some((xs, _, _)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let Ok(d) = xs.lock() else {
+        return "err 桌面连接锁住了".into();
+    };
+    match d
+        .windows()
+        .into_iter()
+        .max_by_key(|(_, _, g)| g.2 as u64 * g.3 as u64)
+    {
+        Some((_, title, _)) => format!(
+            "窗口标题：{title}\n（X11 没有 Windows 那种 WM_GETTEXT；读控件文本要走 AT-SPI，本版未接）"
+        ),
+        None => "err 桌面里没有可见窗口".into(),
+    }
+}
+
+fn state(app: &Arc<Mutex<App>>) -> String {
+    let total = app.lock().unwrap().tasks.len();
+    let Some((xs, (dw, dh), idx)) = active_of(app) else {
+        return "err 没有任务".into();
+    };
+    let label = {
+        let a = app.lock().unwrap();
+        a.tasks.get(idx).map(|t| t.label.clone()).unwrap_or_default()
+    };
+    let name = {
+        let a = app.lock().unwrap();
+        a.tasks.get(idx).map(|t| t.desk.name.clone()).unwrap_or_default()
+    };
+    let (pw, ph) = pip_client();
+    let ptr = xs.lock().map(|d| d.pointer()).unwrap_or((0, 0));
+    format!(
+        "任务 {}/{}\n程序 {}\n显示 {} ({}x{})\nPiP 客户区 {}x{}\n桌面光标 ({},{})",
+        idx + 1,
+        total,
+        label,
+        name,
+        dw,
+        dh,
+        pw,
+        ph,
+        ptr.0,
+        ptr.1
+    )
+}
+
+fn frame(tag: &str, app: &Arc<Mutex<App>>) -> String {
+    let tag = if tag.is_empty() { "live" } else { tag };
+    let (last, idx) = {
+        let a = app.lock().unwrap();
+        if a.tasks.is_empty() {
+            return "err 没有任务".into();
+        }
+        let idx = active_index().min(a.tasks.len() - 1);
+        (a.tasks[idx].last.clone(), idx)
+    };
+    let guard = last.lock().unwrap();
+    let Some(s) = guard.as_ref() else {
+        return format!("err 任务 {} 还没有帧", idx + 1);
+    };
+    match dump_bmp(tag, s) {
+        Ok(p) => format!("ok frame {} ({}x{})", p.display(), s.w, s.h),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+/// 落成 BMP。和 Windows 侧同一个格式：无压缩 32bpp，任何工具都能直接打开。
+/// 缺点也继承下来了——一帧 1600x900 就是 5.7MB，当 agent 的观察通道太贵，
+/// 后面要换 PNG/WebP 或干脆只回"结构性描述"。
+pub fn dump_bmp(tag: &str, s: &super::x11::Shot) -> Result<std::path::PathBuf, String> {
+    let (w, h) = (s.w, s.h);
+    let row = w * 4;
+    let image_size = row * h;
+    let mut out = Vec::with_capacity(54 + image_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + image_size) as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    // 负高度 = 自上而下，正好和我们的缓冲同序，不用翻转
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(image_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&s.data);
+    let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
+    std::fs::write(&path, &out).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    Ok(path)
+}
+
+fn unquote(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}

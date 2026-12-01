@@ -2,9 +2,15 @@
 name = "agentdesk"
 version = "0.1.0"
 edition = "2021"
-description = "独立桌面 Agent 原型：CreateDesktop 隐藏桌面 + PiP 小窗实时画面 + 键鼠完全隔离的输入转发"
+description = "独立桌面 Agent：Windows 用 CreateDesktop 隐藏桌面，Linux 用独立 Xvfb 显示；PiP 小窗实时画面 + 完全隔离的输入转发"
 
 [dependencies]
+
+# 只有 Linux 目标才解析这条依赖：Windows 侧保持零依赖、单 exe 的形态不变。
+# x11rb 是纯 Rust 实现（MIT/Apache-2.0），不需要 libX11 头文件与运行时链接，
+# 省掉跨发行版的 .so 版本问题。
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", default-features = false, features = ["xtest"] }
 
 [profile.dev]
 opt-level = 1
