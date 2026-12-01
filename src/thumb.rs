@@ -138,54 +138,6 @@ impl Drop for Thumb {
     }
 }
 
-/// 取证前的临时置顶。
-///
-/// `shot_window` 是从**屏幕 DC** 读自己窗口（缩略图是合成层内容，GDI 抓不到，
-/// PrintWindow 这条路在缩略图模式下是黑的），所以被别的窗口盖住就会截到遮挡物。
-/// 解法不是抢前台，而是临时 `HWND_TOPMOST + SWP_NOACTIVATE`：盖住别人的窗口一小会儿，
-/// **焦点和前台一概不碰**，读完立刻 `HWND_NOTOPMOST` 复原。
-/// 默认不开（正常运行时不该动 Z 序），`AGENTDESK_SHOT_TOP=1` 才开。
-fn raise_temporarily(pip: HWND) -> bool {
-    if std::env::var("AGENTDESK_SHOT_TOP").as_deref() != Ok("1") {
-        return false;
-    }
-    unsafe {
-        let ok = SetWindowPos(
-            pip,
-            HWND_TOPMOST as HWND,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        log(&format!(
-            "[shot] 临时置顶 ok={ok}（TOPMOST + NOACTIVATE，不抢焦点），截图后复原"
-        ));
-    }
-    // 给 DWM 一点时间重新合成，否则读到的还是遮挡时的画面
-    std::thread::sleep(std::time::Duration::from_millis(320));
-    true
-}
-
-fn restore_after_shot(pip: HWND, raised: bool) {
-    if !raised {
-        return;
-    }
-    unsafe {
-        SetWindowPos(
-            pip,
-            HWND_NOTOPMOST as HWND,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-    log("[shot] 已取消临时置顶");
-}
-
 /// 用 `PrintWindow(PW_RENDERFULLCONTENT)` 抓 PiP 自己 —— 不经屏幕，所以不被任何窗口遮挡。
 ///
 /// 这条通道是给取证兜底的：屏幕 BitBlt 那套（`shot_window`）在有别的窗口压在上面时
@@ -303,44 +255,13 @@ pub fn shot_printwindow(tag: &str) -> Option<std::path::PathBuf> {
     }
     }
 
-/// 从屏幕 DC 读 PiP 的客户区，统计"有多少像素不是同一个颜色"，用来判断缩略图到底画没画出来。
-/// 整窗屏幕截图（自己按物理坐标读，避免外部脚本的 DPI 缩放误差）
-pub fn shot_window(tag: &str) -> Option<std::path::PathBuf> {
-    let hwnd = crate::pip_hwnd();
-    if hwnd.is_null() {
-        return None;
-    }
-    let mut rc = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rc) };
-    let (l, t) = (rc.left, rc.top);
-    let (w, h) = (rc.width(), rc.height());
-    if w <= 0 || h <= 0 {
-        log(&format!("[shot] 窗口尺寸异常 {w}x{h}"));
-        return None;
-    }
-    // 本进程是 PerMonitorV2 感知的，GetWindowRect 给的就是物理像素，BitBlt 也吃物理像素，
-    // 两者同域、不用换算。（之前误当成了"逻辑像素"按 DPI 除了一次，截出来的图整体错位。）
-    log(&format!("[shot] 窗口物理矩形 {w}x{h} @({l},{t})"));
-    let raised = raise_temporarily(hwnd);
-    let (buf, ok) = read_screen(l, t, w, h)?;
-    restore_after_shot(hwnd, raised);
-    if !ok {
-        return None;
-    }
-    let path = dir().join(format!("shot_{tag}.bmp"));
-    match save_bmp(&path, w, h, &buf) {
-        Ok(_) => {
-            log(&format!("[shot] 已存 {} ({w}x{h})", path.display()));
-            Some(path)
-        }
-        Err(e) => {
-            log(&format!("[shot] 存图失败 {e}"));
-            None
-        }
-    }
-}
-
 pub fn probe(tag: &str) -> Option<(usize, usize, f32, usize)> {
+    if std::env::var("AGENTDESK_ALLOW_SCREEN").as_deref() != Ok("1") {
+        log(&format!(
+            "[thumb] probe 跳过 tag={tag}：读屏探针已被禁用（会截到别的窗口）。要调试请设 AGENTDESK_ALLOW_SCREEN=1"
+        ));
+        return None;
+    }
     let hwnd = crate::pip_hwnd();
     if hwnd.is_null() {
         log(&format!("[thumb] probe 拿不到 PiP 窗口 tag={tag}"));

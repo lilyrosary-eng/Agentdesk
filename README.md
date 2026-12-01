@@ -1104,3 +1104,114 @@ X 没有 Windows 那种"直投字符"的通道（`WM_CHAR`），`XTEST` 只能�
    本进程以**任何方式**退出，内核都会把整棵树收掉。
 3. **ctl 连接数无上限**（`ctl.rs`）。每连接一个线程、开多少算多少，本机任意进程一个 for 循环
    就能把线程数顶穿。现在上限 8，超了直接拒。
+
+## 13. 最小化态闭环 + 取证通道统一（2026-12）
+
+### 13.1 截图颜色：粉变紫其实是 BMP 通道写反
+
+`thumb.rs::save_bmp` 按 BMP 规范应该写 `B,G,R`，老代码写的是 `R,G,B` —— 于是每张落盘的
+`frame_*.bmp` / `shot_*.bmp` / `bar_render.bmp` 都红蓝互换（白色、灰黑看不出来，粉色会变紫）。
+
+根因不是"屏幕读经过色彩管理"，别再往那个方向查。确定性自检：
+
+```powershell
+.\agentdesk.exe --colorbmp
+# [colorbmp] 期望 R=255 G=128 B=64 ｜ 读回 R=255 G=128 B=64 ｜ 行宽对齐=24 ｜ PASS 通道顺序正确
+```
+
+它造一块已知 BGRA 缓冲 → `save_bmp` → 按 BMP 规范读回逐通道比对，跟屏幕、DPI、色彩管理全无关。
+
+### 13.2 最小化时点击为什么完全不可用
+
+`GetClientRect` 在窗口最小化后返回 **0x0**。点击反算要靠客户区尺寸，尺寸是 0 →
+所有点击都被判成"不在画面区"。修法是两层：
+
+- `capture::client_size(pip)`：读不到就退回**上次有效的缓存值**（`CreateWindowExW` 之后立刻预热一次）；
+- `app_win::map_pointer`：优先用**帧自己的几何** `s.cw/s.ch`（抓这一帧时记录的客户区），
+  和实时值不一致时打印一行 `[map] 用帧几何 …`，实时值只做交叉校验。
+
+这样"最小化能看到"和"最小化能点"终于对齐：`click 500 300 → ok click (500,300) → 目标窗口 (1234,628)`。
+
+### 13.3 键盘三路：`type` / `typek` / `key`
+
+两条完全不同的注入语义，混用一定出问题（都实测踩过）：
+
+| 命令 | 发什么 | 用在哪 | 踩过的坑 |
+|---|---|---|---|
+| `type 文本` | `WM_CHAR` | 记事本、Win32 文本控件 | 改成 KEYDOWN 会因目标进程没有 shift 状态而**全部变大写** |
+| `typek 文本` | `KEYDOWN`+`KEYUP` | Chromium / Electron / 内嵌浏览器 | 它们**不认 `WM_CHAR`**，只吃 keydown |
+| `key 名字\|vk:0x5a` | `KEYDOWN`+`KEYUP`（带扫描码） | 游戏按键（RMMZ 的确认键 Z 就是 `key z`） | 给经典 Edit 补 KEYUP 会**插两遍**，故按类名分流 |
+
+判定规则在 `input.rs::text_like`：目标窗口类名含 `edit` / `richedit` / `textbox` / `scintilla`
+→ 视为文本控件，`key` 只发 down 不发 up；其余（游戏、Chromium）发完整 down+up。
+
+`key` 支持的键名：`a`–`z`、`0`–`9`、`f1`–`f12`、`enter` `esc` `tab` `space` `back` `del`
+`left` `right` `up` `down` `shift` `ctrl` `alt` `home` `end` `pgup` `pgdn`，以及任意
+原始虚拟键 `vk:0x5a`。
+
+### 13.4 取证只有一条路：抓帧真像素
+
+屏幕 DC 读 PiP 那条通道（老的 `shot_window`）已经**删除**。它同时有三个死结：压在 PiP 上的
+任何窗口都会被截进来（实测左侧 23px、底部 50px 是别人的程序、桌面图标和窗口阴影）、
+最小化时读不到、想"干净"就得把 PiP 提到最前（等于动用户的 Z 序）。
+
+现在 `ctl shot`、`AGENTDESK_SHOT`、`focustest` 全部走 `ctl::snapshot_bmp`：
+
+- 缩略图后端下先 `force_pw_once()` 让抓帧线程跑一轮 `PrintWindow` 写真像素；
+- 从共享帧落盘，回执明确标注"与 frame 同源：抓帧真像素，不含遮挡物"；
+- 唯一残留的读屏代码是 `thumb::probe`，默认**直接拒绝执行**，必须显式
+  `AGENTDESK_ALLOW_SCREEN=1` 且人就在旁边时才跑（纯调试用）。
+
+### 13.5 不碰前台 / 不碰置顶（三次踩坑后彻底封死）
+
+| 位置 | 以前 | 现在 |
+|---|---|---|
+| `ctl show` | `SW_RESTORE` + `SetForegroundWindow` | `SW_SHOWNOACTIVATE`（只显示，不激活、不提序） |
+| `ctl hide` | `SW_MINIMIZE` | `SW_SHOWMINNOACTIVE`（不激活） |
+| `thumb::raise_temporarily` | `HWND_TOPMOST` 抢一下再复原 | **已删除**（祸根：为了让截图不被遮挡，去动用户的 Z 序） |
+| `AGENTDESK_SHOT_TOP=1` | `HWND_TOP` + `SWP_SHOWWINDOW` 提序 | 只打一行"已废弃"警告，**不执行任何 Z 序操作** |
+| `input::Focus`（native 分支） | 直接 `SetForegroundWindow(hwnd)` | 目标若是 PiP 自己/父子链 → **直接拒绝**并打日志 |
+
+`--focustest` 是唯一会提 Z 序的探针（`--focustest` 独有，正常启动永不触发），
+它逐项验证"做完某个动作后 1.4 秒内前台有没有变成自己"：
+
+```
+[focustest] 做完「click」后 1.4 秒内：前台始终不是本进程
+[focustest] 结论=通过：全程没抢前台（起点前台 0x1048c，命中 0 处）
+```
+
+### 13.6 分辨率：能配的是"抓帧"，不是"虚拟桌面"
+
+`--res native` 让抓帧按 `GetSystemMetrics(SM_CXSCREEN)`（本机 3840）走，`--res 2560` 指定宽度，
+也可以用环境变量 `AGENTDESK_RES` / `AGENTDESK_CAP_W`。默认上限 1920（省 CPU 和内存）。
+
+**做不到的部分要说准**：`CreateDesktop` 创建的桌面没有独立分辨率，它永远跟物理显示器走
+（本机 3840×2160 @250%）。想给虚拟桌面单独模拟一个分辨率，只有两条路，都不是用户态的：
+
+1. 虚拟显示器驱动（IddCx，内核驱动）—— 类似 Parsec / 向日葵的虚拟屏；
+2. 改真实显示器模式（`ChangeDisplaySettingsEx`）—— 会直接影响用户的主桌面，绝对不能碰。
+
+所以现在是"抓帧可以是任意分辨率（含原生 4K），桌面尺寸跟显示器"。要真隔离分辨率得等虚拟显示器驱动。
+
+### 13.7 进程树回收与多实例
+
+- `--launch` 的子进程在 `CreateProcess` 后立刻 `AssignProcessToJobObject` 到
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job —— 父进程以任何方式退出（含被硬杀），
+  整棵树由内核收掉，不会留下占着单实例锁的孤儿。
+- `--launch` 现在把 `lpCurrentDirectory` 设成**目标 exe 所在目录**（`AGENTDESK_CWD` 可覆盖），
+  不再继承 AgentDesk 自己的工作目录。
+- `tools/test-minimized.ps1` 与 `tools/pack.ps1` 都**不再按进程名杀进程**：只动自己启动的
+  pid（脚本用 `$script:mine` 记账），或只动本仓库 `target\release\agentdesk.exe` 那一个。
+  复制成 `agentdesk_f24.exe` 这类隔离实例不会被误杀。
+
+### 13.8 验收
+
+```
+pwsh -NoProfile -File tools\test-minimized.ps1 -Tasks 2
+# ==== 结果：PASS=26  FAIL=0 ====
+# 收尾：已清理本次启动的实例（…），未触碰其他会话
+
+.\agentdesk.exe --ctltest    # 8/8：tabs/state/type/read/click/key/tcp 写/tcp 读
+.\agentdesk.exe --colorbmp   # 通道自检 PASS
+.\agentdesk.exe --focustest  # 前台命中 0 处
+```

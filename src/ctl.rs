@@ -305,28 +305,8 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             // 底部 50px 全是别的程序），取证完全不可信。而且最小化时根本读不到。
             // 现在 shot 一律走 frame 的同一条路：从抓帧线程的**真像素**落盘，与窗口可见性无关。
             let tag = if rest.is_empty() { "shot" } else { rest };
-            if crate::thumb::mode() {
-                crate::capture::force_pw_once();
-            }
-            let seq_before = active_seq();
-            crate::capture::demand();
-            let t0 = std::time::Instant::now();
-            while t0.elapsed().as_millis() < 1200 && active_seq() == seq_before {
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            let fresh = active_seq() > seq_before;
-            let got = with_app(|a| {
-                let t = a.tasks.get(a.active)?;
-                let s = t.shared.lock().ok()?;
-                if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
-                    return None;
-                }
-                let p = crate::util::dir().join(format!("shot_{tag}.bmp"));
-                crate::thumb::save_bmp(&p, s.w as i32, s.h as i32, &s.data).ok()?;
-                Some((p, s.w, s.h))
-            });
-            match got.flatten() {
-                Some((p, w, h)) => (
+            match snapshot_bmp(tag) {
+                Some((p, w, h, fresh)) => (
                     format!(
                         "ok shot {} ({w}x{h}，与 frame 同源：抓帧真像素，不含遮挡物{})",
                         p.display(),
@@ -549,8 +529,36 @@ fn key_vk(name: &str) -> Option<u16> {
 }
 
 /// 活动任务的帧序号（0 = 没有活动任务/锁不到）
-fn active_seq() -> u64 {
-    with_app(|a| {
+/// 唯一的截图落盘入口：从抓帧线程的共享帧取真像素。
+///
+/// **绝不从主桌面屏幕 DC 读** —— 那是"截到别的窗口"和"截到桌面图标"的唯一来源，
+/// 也完全无法在最小化态工作。所有需要图的地方（ctl shot / AGENTDESK_SHOT / focustest）
+/// 都走这一条路，保证取证图与 frame 完全一致。
+pub fn snapshot_bmp(tag: &str) -> Option<(std::path::PathBuf, i32, i32, bool)> {
+    if crate::thumb::mode() {
+        crate::capture::force_pw_once();
+    }
+    let seq_before = active_seq();
+    crate::capture::demand();
+    let t0 = std::time::Instant::now();
+    while t0.elapsed().as_millis() < 1200 && active_seq() == seq_before {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    let fresh = active_seq() > seq_before;
+    let got = with_app(|a| {
+        let t = a.tasks.get(a.active)?;
+        let s = t.shared.lock().ok()?;
+        if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
+            return None;
+        }
+        let p = crate::util::dir().join(format!("shot_{tag}.bmp"));
+        crate::thumb::save_bmp(&p, s.w as i32, s.h as i32, &s.data).ok()?;
+        Some((p, s.w, s.h))
+    });
+    got.flatten().map(|(p, w, h)| (p, w as i32, h as i32, fresh))
+}
+
+fn active_seq() -> u64 {    with_app(|a| {
         a.tasks
             .get(a.active)
             .and_then(|t| t.shared.lock().ok())

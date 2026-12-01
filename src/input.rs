@@ -239,6 +239,26 @@ unsafe fn native_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
             if hwnd.is_null() {
                 return Ok(());
             }
+            // 守卫：绝不对 PiP 自己（或它的子/父链）抢前台。
+            // 以前 F8 重聚焦/click 的"补激活"如果把 PiP 当目标，SetForegroundWindow 就会
+            // 把 AgentDesk 弹到用户面前 —— 用户明确要求"不抢前台"，这里直接拒。
+            let pip = crate::pip_hwnd();
+            if !pip.is_null() {
+                let mut cur = hwnd;
+                for _ in 0..8 {
+                    if cur.is_null() {
+                        break;
+                    }
+                    if cur == pip {
+                        log(&format!(
+                            "[input] focus 拒绝：目标是 PiP 自己（0x{:x}），不抢前台/不置顶",
+                            hwnd as usize
+                        ));
+                        return Ok(());
+                    }
+                    cur = GetParent(cur);
+                }
+            }
             let tid_target = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
             let tid_self = GetCurrentThreadId();
             let attached = if tid_target != tid_self {
@@ -422,7 +442,7 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 }
                 if let Some(vk16) = crate::win::vk_for_char(c as u32) {
                     let vk = vk16 as u32;
-                    let sc = unsafe { MapVirtualKeyW(vk, 0) as u16 };
+                    let sc = MapVirtualKeyW(vk, 0) as u16;
                     post(h, WM_KEYDOWN, vk as usize, (1 | ((sc as isize) << 16)) as LPARAM);
                     post(h, WM_KEYUP, vk as usize, (1 | ((sc as isize) << 16) | 0xC000_0000u32 as isize) as LPARAM);
                     return Ok(());

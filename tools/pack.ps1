@@ -15,7 +15,16 @@ $cargo = "C:\Users\Rosary\.cargo\bin\cargo.exe"
 
 if (-not $SkipBuild) {
     Write-Host "[pack] cargo build --release" -ForegroundColor Cyan
-    Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
+    # 只杀**本仓库目录下**的 agentdesk.exe。绝不能按进程名 kill：
+    # 别的会话可能也在跑 agentdesk（常见是复制成 agentdesk_f24.exe 的隔离实例），
+    # 按名杀会把别人的实例和它的子进程树一起干掉（用户已明确否决这种互杀）。
+    $repoExe = (Join-Path $repo 'target\release\agentdesk.exe')
+    Get-Process agentdesk -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -ne $PID -and $_.Path -eq $repoExe } |
+        ForEach-Object {
+            Write-Host "[pack] 关闭本仓库实例 pid=$($_.Id)（只动 $repoExe）" -ForegroundColor Yellow
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
     Start-Sleep -Seconds 1
     & $cargo build --release --manifest-path (Join-Path $repo 'Cargo.toml') --message-format short 2>&1 |
         Out-File -Encoding utf8 (Join-Path $repo '_pack_build.log')

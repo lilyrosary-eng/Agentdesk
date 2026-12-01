@@ -476,29 +476,18 @@ pub fn run() {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(ms));
                 let pip = pip_hwnd();
-                // 默认不动 Z 序（AGENTDESK_SHOT_TOP=1 才提上来）。
-                // 以前这里 TOPMOST + SetForegroundWindow，等于每次取证都把用户的前台抢走 ——
-                // 完全没必要：窗口本来就可见，BitBlt 屏幕 DC 不要求它是前台窗口。
+                // **完全不碰 Z 序、不碰前台**。截图走抓帧共享帧（PrintWindow 真像素），
+                // 既不依赖窗口可见性，也不需要它压在任何窗口上面。
+                // 历史上这里有过 TOPMOST + SetForegroundWindow（还有一段 SHOT_TOP 的
+                // HWND_TOP 提序），两次都被用户当场抓到"抢前台/置顶" —— 现在这条路彻底封死：
+                // AGENTDESK_SHOT_TOP 仍可设，但只打一行警告，不执行任何 Z 序操作。
                 if std::env::var("AGENTDESK_SHOT_TOP").as_deref() == Ok("1") {
-                    let (sw, sh) = pip_size();
-                    unsafe {
-                        SetWindowPos(
-                            pip,
-                            HWND_TOP as HWND,
-                            (GetSystemMetrics(SM_CXSCREEN) - sw).max(0) / 2,
-                            60,
-                            sw,
-                            sh,
-                            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                        );
-                    }
-                    util::log("[shot] SHOT_TOP=1：只提 Z 序、不抢焦点（HWND_TOP + SWP_NOACTIVATE）");
-                } else {
-                    util::log("[shot] 不动 Z 序、不抢焦点，直接读屏幕 DC（被别的窗口挡住会截到遮挡物）");
+                    util::log("[shot] AGENTDESK_SHOT_TOP 已废弃：不碰 Z 序/前台（截图走抓帧真像素，不需要置顶）");
                 }
+                let _ = pip;
                 std::thread::sleep(std::time::Duration::from_millis(800));
-                match thumb::shot_window("pip") {
-                    Some(p) => util::log(&format!("[shot] 完成 {}", p.display())),
+                match crate::ctl::snapshot_bmp("pip") {
+                    Some((p, w, h, fresh)) => util::log(&format!("[shot] 完成 {} ({w}x{h} 与frame同源 新鲜={fresh})", p.display())),
                     None => util::log("[shot] 失败：拿不到画面"),
                 }
             });
@@ -1210,7 +1199,7 @@ fn focus_test_thread() {
                 );
             },
             5 => {
-                let _ = thumb::shot_window("focustest");
+                let _ = crate::ctl::snapshot_bmp("focustest");
             }
             _ => {}
         }
@@ -1966,6 +1955,23 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
     let mut rc = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rc) };
     let (mut cw, mut ch_full) = (rc.width(), rc.height());
+    // 首选"帧自己的几何"：`s.cw/s.ch` 是**抓这一帧时**记录的客户区尺寸，和画面像素严格同源。
+    // 运行时 GetClientRect 可能已经变了（窗口刚被 resize / 已最小化成 0x0），两者一旦不一致，
+    // 点下去就是错的。所以只要帧里有有效值，就以帧为准，实时值只做交叉校验。
+    if let Some(sp) = frame::active() {
+        if let Ok(s) = sp.lock() {
+            if s.cw > 0 && s.ch > 0 {
+                if s.cw != cw || s.ch != ch_full {
+                    util::log(&format!(
+                        "[map] 用帧几何 {}x{}（实时 {cw}x{ch_full}，可能已 resize 或最小化）",
+                        s.cw, s.ch
+                    ));
+                }
+                cw = s.cw;
+                ch_full = s.ch;
+            }
+        }
+    }
     let mut ch_area = (ch_full - tab_h()).max(1);
     if cw <= 0 || ch_full <= 0 {
         // PiP 最小化时 GetClientRect 返回 0x0 —— 这里必须退回抓帧时缓存的尺寸，
