@@ -833,6 +833,14 @@ ok 点了 button
 （删除/清空/支付/下单/注销/格式化/permanently…，不含普通的"确认/提交"）。
 `click_when` 同样受约束。
 
+**动作后自动验证**：`clickv @eN` / `typev @eN 文本` = 动作 + 立刻 diff，
+不再需要 agent 自己发第二条命令。实测输入后返回 `~ @e1 ... focus val=王五 ← 之前 []`。
+
+**批量填表**：`fill @e1 张三 | @e2 13800000000` 一次填完（分隔符 `|`，因为文本里有空格）。
+
+**轨迹与重放**：每条命令和回执都记进 `/tmp/agentdesk/ctl_trace_<pid>.log`；
+`trace 20` 看最近 20 条；`replay <文件>` 逐行重放（仍走策略检查）。
+
 **进程组回收**：Chromium 会再起十几个 renderer/GPU 子进程。以前只杀直接 child，
 实测留下了 **31 个 msedge 孤儿**；现在每个子进程独占进程组（`process_group(0)`），
 退出时对 `-pgid` 发 TERM+KILL。实测 14 个 msedge → `pkill agentdesk` 后 0 个。

@@ -26,6 +26,8 @@ static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
 static LAST_SNAP: Mutex<String> = Mutex::new(String::new());
 /// 危险动作策略：0=off 全放行，1=warn 拦下但可 `click!` 强制，2=block 一律拒绝。
 static POLICY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// 命令轨迹：agent 做了什么、工具回了什么。出问题能回放，而不是靠猜。
+static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
@@ -96,6 +98,20 @@ pub fn serve(app: Arc<Mutex<App>>) {
     }
 }
 
+fn chrono_stamp() -> String {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total = d.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        total / 3600 % 24,
+        total / 60 % 60,
+        total % 60,
+        d.subsec_millis()
+    )
+}
+
 fn handle(stream: TcpStream, app: Arc<Mutex<App>>) {
     let peer = stream
         .peer_addr()
@@ -126,6 +142,22 @@ fn handle(stream: TcpStream, app: Arc<Mutex<App>>) {
             continue;
         }
         let (resp, close) = dispatch(cmd, &app);
+        let short = if resp.len() > 240 { &resp[..240] } else { &resp };
+        let line = format!(
+            "{} | {} | {}",
+            chrono_stamp(),
+            cmd,
+            short.replace('\n', "⏎")
+        );
+        TRACE.lock().unwrap().push(line.clone());
+        // 落盘，进程重启后还在
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(crate::util::dir().join(format!("ctl_trace_{}.log", std::process::id())))
+        {
+            let _ = writeln!(f, "{line}");
+        }
         if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
             break;
         }
@@ -158,6 +190,18 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         },
         "click" => (click(arg, false, app), false),
         "click!" => (click(arg, true, app), false),
+        // 动作 + 自动验证：点完等 150ms 再 diff，省掉 agent 自己发一条
+        "clickv" => (
+            format!("{}\n{}", click(arg, false, app), snap_diff(app)),
+            false,
+        ),
+        "typev" => (
+            format!("{}\n{}", type_text(arg, app), snap_diff(app)),
+            false,
+        ),
+        "fill" => (fill(arg, app), false),
+        "trace" => (trace_lines(arg), false),
+        "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
         "key" => (key(arg, app), false),
         "windows" => (windows(app), false),
@@ -167,10 +211,10 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "snapshot" => {
             let mode = arg.split_whitespace().next().unwrap_or("");
             match mode {
-                "full" => (snapshot(false, true, app), false),
+                "full" => (snapshot(true, true, app), false),
                 "diff" => (snap_diff(app), false),
                 "wait" => (snap_wait(app), false),
-                _ => (snapshot(false, false, app), false),
+                _ => (snapshot(true, false, app), false),
             }
         }
         // 手工钉一个坐标："pin 120 340 登录按钮" → 拿到一个 @eN，之后照编号点
@@ -416,7 +460,23 @@ fn snap_line(line: &str) -> Option<(String, String, String)> {
     if tokens.len() < 2 {
         return None;
     }
-    let id = format!("{}|{}|{} {}", left.trim(), name, tokens[0], tokens[1]);
+    // 位置按 8px 分桶：focus/scrollIntoView 会让元素挪 1–2px，
+    // 用原始像素当身份会把"值变了"误报成"一删一增"。
+    let bucket = |v: i32| v / 8;
+    let xy: Vec<i32> = tokens[0]
+        .split(',')
+        .filter_map(|x| x.trim().parse::<i32>().ok())
+        .collect();
+    let wh: Vec<i32> = tokens[1]
+        .split('x')
+        .filter_map(|x| x.trim().parse::<i32>().ok())
+        .collect();
+    let geo = if xy.len() >= 2 && wh.len() >= 2 {
+        format!("{}:{}:{}:{}", bucket(xy[0]), bucket(xy[1]), bucket(wh[0]), bucket(wh[1]))
+    } else {
+        format!("{}:{}", tokens[0], tokens[1])
+    };
+    let id = format!("{}|{}|{}", left.trim(), name, geo);
     Some((idx.to_string(), id, tokens[2..].join(" ")))
 }
 
@@ -543,6 +603,70 @@ fn click_when(needle: &str, app: &Arc<Mutex<App>>) -> String {
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
     format!("8s 内没出现「{needle}」（比较了 {tries} 次）")
+}
+
+/// 批量填表：`fill @e1 张三 | @e2 13800000000 | @e3 备注内容`
+/// 分隔符是 `|`，因为文本里常有空格。
+fn fill(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let mut out = Vec::new();
+    for part in arg.split('|') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((head, text)) = part.split_once(' ') else {
+            out.push(format!("err 格式不对：{part}"));
+            continue;
+        };
+        if !head.starts_with('@') {
+            out.push(format!("err 需要 @eN：{part}"));
+            continue;
+        }
+        out.push(type_text(&format!("{} {}", head, unquote(text.trim())), app));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    if out.is_empty() {
+        return "err 用法：fill @e1 值 | @e2 值".into();
+    }
+    out.join("\n")
+}
+
+fn trace_lines(arg: &str) -> String {
+    let n: usize = arg.trim().parse().unwrap_or(30).min(200);
+    let t = TRACE.lock().unwrap();
+    if t.is_empty() {
+        return "（还没有轨迹）".into();
+    }
+    let from = t.len().saturating_sub(n);
+    format!("共 {} 条，最近 {} 条：\n{}", t.len(), t.len() - from, t[from..].join("\n"))
+}
+
+/// 从文件重放一串命令（每行一条）。重放仍走 dispatch，所以危险动作策略照样生效。
+fn replay(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let path = arg.trim();
+    if path.is_empty() {
+        return "err 用法：replay <命令文件>".into();
+    }
+    let txt = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return format!("err 读 {path} 失败：{e}"),
+    };
+    let mut done = 0usize;
+    let mut results = Vec::new();
+    for line in txt.lines() {
+        let c = line.trim();
+        if c.is_empty() || c.starts_with('#') {
+            continue;
+        }
+        let (resp, close) = dispatch(c, app);
+        results.push(format!("{c} -> {}", resp.lines().next().unwrap_or("")));
+        done += 1;
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if close {
+            break;
+        }
+    }
+    format!("重放 {done} 条：\n{}", results.join("\n"))
 }
 
 fn ref_of(arg: &str) -> Option<usize> {
