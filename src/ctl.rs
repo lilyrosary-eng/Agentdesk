@@ -339,12 +339,11 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             if pip.is_null() {
                 ("err 没有窗口".into(), false)
             } else {
-                unsafe {
-                    // 只"显示"，不抢前台、不置顶：SW_SHOWNOACTIVATE 不会激活窗口，
-                    // 也不碰 Z 序。以前这里用 SW_RESTORE + SetForegroundWindow，
-                    // 会把用户的输入焦点抢走 —— 已经明确禁用。
-                    ShowWindow(pip, 4); // SW_SHOWNOACTIVATE
-                }
+                show_noactivate(pip);
+                // 立刻叫醒抓帧线程跑一轮：后端切换（PrintWindow ↔ DWM 缩略图）发生在抓帧线程里，
+                // 它可能正处在 IDLE_MS/OFF_MS 的休眠中，不唤醒的话 `state` 会滞后 1~2 秒
+                // 仍报旧的 printwindow（实测：验收里"可见态自动切缩略图"因此假红）。
+                crate::capture::demand();
                 ("ok show（已显示，未抢前台/未置顶）".into(), false)
             }
         }
@@ -356,6 +355,8 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 // 退回"真最小化"而不是 SW_HIDE：最小化会保留任务栏条目，用户随时点回来；
         // SW_HIDE 会连条目一起消失，看起来像程序挂了。两者都不抢前台。
                 unsafe { ShowWindow(pip, 7) }; // SW_SHOWMINNOACTIVE
+                // 同上：叫醒抓帧线程做后端回切（缩略图 → PrintWindow），别让 `state` 滞后。
+                crate::capture::demand();
                 ("ok hide（已最小化，任务栏条目保留，未抢前台）".into(), false)
             }
         }
@@ -367,6 +368,50 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
 
 const HELP: &str =
     "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | shotpw [tag] | show | hide | quit";
+
+/// `WINDOWPLACEMENT`：`SetWindowPlacement` 用它恢复窗口位置，**不会激活窗口**。
+/// 这是 `SW_SHOWNOACTIVATE` 失灵时的兜底（实测 `--tasks 2` 时稳定失灵）。
+#[repr(C)]
+struct Wpl {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min: POINT,
+    pt_max: POINT,
+    rc_normal: RECT,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowPlacement(h: HWND, p: *mut Wpl) -> BOOL;
+    fn SetWindowPlacement(h: HWND, p: *const Wpl) -> BOOL;
+}
+
+/// 显示 PiP 且**绝不激活它**。两条路依次尝试，每一步都打日志。
+fn show_noactivate(pip: HWND) {
+    unsafe {
+        let before = IsIconic(pip);
+        let ok = ShowWindow(pip, 4); // SW_SHOWNOACTIVATE
+        let after = IsIconic(pip);
+        crate::util::log(&format!(
+            "[ctl] show hwnd=0x{:x} 前 icon={before} ShowWindow(SW_SHOWNOACTIVATE)={ok} 后 icon={after}",
+            pip as usize
+        ));
+        if after != 0 {
+            // 兜底：SW_SHOWNOACTIVATE 没能解除最小化（多任务时实测稳定复现）。
+            // SetWindowPlacement 按"最近位置"恢复，同样不激活窗口。
+            let mut wp: Wpl = std::mem::zeroed();
+            wp.length = std::mem::size_of::<Wpl>() as u32;
+            let g = GetWindowPlacement(pip, &mut wp);
+            wp.show_cmd = 4; // SW_SHOWNOACTIVATE
+            let s = SetWindowPlacement(pip, &wp);
+            crate::util::log(&format!(
+                "[ctl] show 兜底 SetWindowPlacement：get={g} set={s} 后 icon={}",
+                IsIconic(pip)
+            ));
+        }
+    }
+}
 
 /// `--ctltest` 自检，分两段：
 ///   A. 进程内直调 dispatch：验证命令语义（use/type/read/click/key），这是真功能；

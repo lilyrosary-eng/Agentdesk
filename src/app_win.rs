@@ -207,9 +207,48 @@ pub(crate) fn send(a: Action) {
 pub fn run() {
     util::init();
 
+    // DPI 感知必须在**建任何窗口之前**设置，而且两条路径都要有：
+    //   · 宿主：窗口尺寸/点击反算全按物理像素算；
+    //   · 靶标：漏了它就会被系统按 250% 做 DPI 虚拟化 —— 创建 1400x900 的窗口，
+    //     实际渲染只有 760x525，PrintWindow 抓出来右上和下方全黑（实测踩到，
+    //     连带"像素级证明画面在动"只采到 49 个点）。
+    unsafe {
+        let ok = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        util::log(&format!(
+            "[main] PerMonitorV2 DPI 感知 ok={ok} err={}",
+            GetLastError()
+        ));
+    }
+
+    // ---- 靶标模式：本 exe 被复制成 editwin.exe（测试脚本干的）→ 只显示靶标窗口 ----
+    //
+    // 为什么用**文件名**而不是 `--editwin` 参数：`--launch <exe> [args...]` 只把
+    // 非 `--` 开头的参数透传给子进程，`--launch editwin.exe --editwin` 里的 `--editwin`
+    // 会被**宿主自己**解析到，宿主当场退化成靶标 —— 一个自己坑自己的设计。
+    // 文件名没有这个歧义：复制成 editwin.exe 就一定是靶标。
+    //
+    // 靶标存在的理由见 src/editwin.rs 顶部：记事本单实例会被重定向到用户的窗口
+    // （真事故：用户正在用的记事本被反复关掉），mspaint 多实例但没有可读文本控件。
+    if let Ok(p) = std::env::current_exe() {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.starts_with("editwin") {
+            util::log(&format!(
+                "[main] 检测到靶标文件名 {name}：只作测试靶标，不建隐藏桌面/不开 ctl/不抓帧"
+            ));
+            crate::editwin::run();
+            return;
+        }
+    }
+
     // ---- 参数：--launch <exe> [args...] / --selftest / --tasks N ----
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut exe = String::from("notepad.exe");
+    // 默认目标**不能**选记事本：Win11 记事本是单实例应用，从隐藏桌面启动会被
+    // 重定向到用户已有的窗口，注入和退出清理都会打到用户身上（实测事故）。
+    // mspaint 是多实例的，作为默认靶子安全得多。
+    let mut exe = String::from("mspaint.exe");
     let mut extra: Vec<String> = Vec::new();
     let mut selftest = false;
     let mut envtest = false;
@@ -356,10 +395,7 @@ pub fn run() {
         "[main] 目标程序 = {exe} {extra:?} tasks={task_count} selftest={selftest}"
     ));
 
-    unsafe {
-        let ok = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        util::log(&format!("[main] PerMonitorV2 DPI 感知 ok={ok} err={}", GetLastError()));
-    }
+    // （DPI 感知已在本函数开头统一设置，这里不再重复）
 
     // ---- 1) 先建 PiP 窗口（抓帧线程要往里 PostMessage） ----
     let hinst: HINSTANCE = std::ptr::null_mut();

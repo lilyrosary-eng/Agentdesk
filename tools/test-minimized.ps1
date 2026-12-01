@@ -20,6 +20,17 @@ if (-not $Exe) {
     $Exe = $cand
 }
 
+# ---- 测试靶标 ----
+# 绝不用 notepad.exe 当靶子：Win11 记事本是**单实例**应用，从隐藏桌面 CreateProcess 时
+# 系统会把请求重定向到用户正在用的那个记事本，注入和退出清理都打到用户身上（真实事故：
+# 用户开的记事本被反复关掉）。mspaint 多实例、安全，但没有可读文本控件，read/type 没法验。
+# 所以用我们自己的靶标：把本程序复制成 editwin.exe，它认出这个名字就只显示一个
+# "顶层窗口 + 多行 Edit"，多实例、可点、可打字、可读，与用户任何程序无关。
+$Target = Join-Path $env:TEMP 'agentdesk\editwin.exe'
+New-Item -ItemType Directory -Path (Split-Path $Target) -Force | Out-Null
+Copy-Item -LiteralPath $Exe -Destination $Target -Force
+"测试靶标：$Target（editwin 模式，多实例安全）"
+
 Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices; using System.Text;
 public struct RDM { public int L,T,R,B; }
@@ -48,6 +59,7 @@ public class WQ2 {
 '@
 
 function Send-Ctl([int]$port, [string]$cmd) {
+    $script:lastCmd = $cmd
     $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', $port)
     $s = $c.GetStream(); $s.ReadTimeout = 12000
     $w = New-Object System.IO.StreamWriter($s); $w.NewLine = "`n"; $w.WriteLine($cmd); $w.Flush()
@@ -117,6 +129,7 @@ function Frame-Pixels([int]$port, [string]$tag) {
 # 正在跑的 AgentDesk 一起杀掉（实测踩到过：别的会话的游戏因此变成孤儿、单实例锁被占），
 # 这是绝对不能有的行为。
 $script:mine = @()
+$script:lastCmd = ''
 if ($env:AGENTDESK_TEST_KILL_ALL -eq '1') {
     "警告：AGENTDESK_TEST_KILL_ALL=1，按进程名清理全部 agentdesk（仅限确认无其他会话时使用）"
     Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
@@ -155,7 +168,7 @@ if ($free.Count -eq 0) { throw "47821-47830 全被占用，无法启动（没有
 "清场完成：还有 $($free.Count) 个空闲端口（首用 $($free[0])），未按进程名误杀"
 
 # ============ B. 启动（后台）============
-$a = Launch-One "--tasks $Tasks --launch notepad.exe"
+$a = Launch-One "--tasks $Tasks --launch `"$Target`""
 $fg0 = [WQ2]::GetForegroundWindow()
 Check '启动成功且拿到真实端口' (($a.Pid -gt 0) -and ($a.Port -ge 47821) -and ($a.Pip -ne 0)) "pid=$($a.Pid) 端口=$($a.Port) PiP=0x$('{0:x}' -f $a.Pip) 桌面=$($a.Desk)"
 Check '启动未抢前台' ($fg0 -ne $a.Pip) "fg=0x$('{0:x}' -f $fg0)"
@@ -193,7 +206,17 @@ Check '静止画面无抖动（基线噪声）' ($noise -lt 30) "静噪 $noise �
 
 # 前台采样计数：全程 PiP 成为前台的次数必须为 0
 $fgHits = 0
-function Sample-Fg([IntPtr]$pip) { if ([WQ2]::GetForegroundWindow() -eq $pip) { $script:fgHits++ } }
+function Sample-Fg([IntPtr]$pip) {
+    $fg = [WQ2]::GetForegroundWindow()
+    # 每次采样都显式打印归属：只报"命中 N 次"没法定位是哪一步犯的错（真踩过，
+    # 一度只能靠二分猜）。这里带上最近一条 ctl 命令名。
+    if ($fg -eq $pip) {
+        $script:fgHits++
+        "  [fg] 命中：PiP 成了前台（上一条命令：'$($script:lastCmd)'）"
+    } else {
+        "  [fg] ok（上一条命令：'$($script:lastCmd)'）"
+    }
+}
 
 # ============ D. 最小化态：能用（注入 + 回读 + 像素变化）============
 Send-Ctl $a.Port 'use 0' | Out-Null; Start-Sleep -Milliseconds 300; Sample-Fg $a.Pip
@@ -222,7 +245,7 @@ $rdA = Send-Ctl $a.Port 'read'
 Check '切回任务0 仍是自己的内容' (($rdA -match [regex]::Escape($tag)) -and (-not ($rdA -match [regex]::Escape($tagB)))) $rdA
 
 # ============ F. 多实例并发（各自独立，互不干扰）============
-$b = Launch-One '--tasks 1 --launch notepad.exe'
+$b = Launch-One "--tasks 1 --launch `"$Target`""
 Check '第二实例独立端口/桌面' (($b.Pid -ne $a.Pid) -and ($b.Port -ne $a.Port) -and ($b.Desk -ne $a.Desk)) "A=pid $($a.Pid)/端口 $($a.Port)/$($a.Desk)  B=pid $($b.Pid)/端口 $($b.Port)/$($b.Desk)"
 $c1 = Get-ChildItem "$env:TEMP\agentdesk\ctl_port_*.txt" | Where-Object { $_.Name -match "$($a.Pid)" -or $_.Name -match "$($b.Pid)" }
 Check '端口凭据按 pid 独立落盘' ($c1.Count -ge 2) (($c1 | ForEach-Object { $_.Name }) -join ', ')
@@ -292,5 +315,12 @@ if ($left.Count -eq 0) {
 $others = @(Get-Process agentdesk -ErrorAction SilentlyContinue)
 if ($others.Count -gt 0) {
     "        另外还有 $($others.Count) 个非本次启动的 agentdesk 在运行（pid=$((($others | ForEach-Object { $_.Id }) -join ','))），保持不动"
+}
+# 靶标残留：只清 TEMP 下我们自己那份 editwin.exe。
+# 正常情况下靶标是宿主的 Job 子进程，宿主一死内核就收掉了；这里兜的是"宿主被硬杀但 Job 没生效"。
+$strayTarget = @(Get-Process editwin -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Target })
+if ($strayTarget.Count -gt 0) {
+    $strayTarget | Stop-Process -Force -ErrorAction SilentlyContinue
+    "收尾：清掉靶标残留 pid=$(($strayTarget | ForEach-Object { $_.Id }) -join ',')（只动 $Target）"
 }
 if ($fail -gt 0) { exit 1 }

@@ -500,6 +500,8 @@ extern "system" {
     pub fn GetEnvironmentStringsW() -> *mut u16;
     pub fn FreeEnvironmentStringsW(env: *mut u16) -> BOOL;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
+    /// 判断进程是否属于某个 Job。用来区分"我们自己起的"和"用户本来就在跑的"。
+    pub fn IsProcessInJob(hProcess: HANDLE, hJob: HANDLE, result: *mut BOOL) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: u32) -> u32;
     // ---- Job Object：进程树回收（见 desktop::job） ----
     pub fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> HANDLE;

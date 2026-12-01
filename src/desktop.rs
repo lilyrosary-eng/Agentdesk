@@ -180,12 +180,106 @@ fn quote_arg(s: &str) -> String {
 
 /// `env_extra` 用来给每个任务挂独立可写目录（LOCALAPPDATA/TEMP…），
 /// 程序本体仍来自同一份只读安装目录 —— 就是"共享底座 + 每任务写时复制"的用户态近似。
+
+/// 目标 exe 的基名（不带路径、小写）。
+fn exe_base(exe: &str) -> String {
+    std::path::Path::new(exe)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| exe.to_ascii_lowercase())
+}
+
+/// 数一下"用户会话里已经在跑的同名进程"。
+///
+/// 为什么必须有这一步：记事本这类应用是**单实例**的。从隐藏桌面 `CreateProcess` 起它时，
+/// 系统会把请求**重定向到用户已经在跑的那个实例**（窗口在主桌面上）。后果是本程序
+/// 拿到的"目标窗口"其实是用户的窗口，注入和退出清理都会打到用户身上。
+/// 这是实测事故，不是理论风险 —— 所以启动前必须查，查到就拒绝启动。
+fn running_same_name(exe: &str) -> Vec<u32> {
+    let base = exe_base(exe);
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            log(&format!(
+                "[desktop] 进程快照失败 err={}（无法做单实例检查）",
+                GetLastError()
+            ));
+            return out;
+        }
+        let me = std::process::id();
+        let mut e: ProcessEntry32W = std::mem::zeroed();
+        e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let name: String = e
+                    .sz_exe_file
+                    .iter()
+                    .take_while(|c| **c != 0)
+                    .map(|c| *c as u8 as char)
+                    .collect();
+                if name.to_ascii_lowercase() == base && e.th32_process_id != me {
+                    // 只把"不在我们 Job 里"的算作外部实例：
+                    // 我们自己 --tasks 2 起的两个 mspaint 都在 Job 里，不该互相拦。
+                    let ours = match job() {
+                        Some(j) => {
+                            let mut in_job: BOOL = 0;
+                            let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32_process_id);
+                            let r = if hp.is_null() {
+                                0
+                            } else {
+                                let r = IsProcessInJob(hp, j, &mut in_job);
+                                CloseHandle(hp);
+                                r
+                            };
+                            r != 0 && in_job != 0
+                        }
+                        None => false,
+                    };
+                    if !ours {
+                        out.push(e.th32_process_id);
+                    }
+                }
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
 pub fn launch(
     desk_name: &str,
     exe: &str,
     extra: &[String],
     env_extra: &[(String, String)],
 ) -> Result<PROCESS_INFORMATION, u32> {
+    // 单实例应用会把启动请求重定向到用户已经在跑的那个实例（窗口在主桌面）。
+    // 之前没有这道检查，测试用 notepad.exe 当靶子时直接打到并杀掉了用户的记事本。
+    // AGENTDESK_ALLOW_SHARED=1 可显式放行（知道自己在做什么的时候）。
+    //
+    // **靶标豁免**：`editwin.exe` 是我们自己造的多实例测试靶子（见 src/editwin.rs），
+    // 天然支持多实例、绝不会和用户的程序串到一起。不加这条豁免，多实例并发测试的第一实例
+    // 跑起来之后，第二实例会被这道检查直接拒掉（实测：read 读不到内容 → 验收假红）。
+    if exe_base(exe).starts_with("editwin") {
+        log(&format!(
+            "[desktop] {exe} 是测试靶标（editwin），多实例安全，跳过单实例检查"
+        ));
+    } else if std::env::var("AGENTDESK_ALLOW_SHARED").as_deref() != Ok("1") {
+        let same = running_same_name(exe);
+        if !same.is_empty() {
+            log(&format!(
+                "[desktop] 拒绝启动 {exe}：本机已有 {} 个同名进程 {:?}。单实例应用会把请求重定向到
+                 用户已有的窗口（在主桌面上），注入/退出清理会误伤用户。
+                 要强制放行设 AGENTDESK_ALLOW_SHARED=1；换一个多实例程序（如 mspaint --tasks）也可以。",
+                same.len(),
+                same
+            ));
+            return Err(5);
+        }
+    }
     let mut cmd = String::from("\"");
     cmd.push_str(exe);
     cmd.push('"');

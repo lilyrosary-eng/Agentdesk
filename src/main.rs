@@ -31,6 +31,8 @@ mod cursor;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod editwin;
+#[cfg(windows)]
 mod frame;
 #[cfg(windows)]
 pub(crate) mod input;

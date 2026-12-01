@@ -1215,3 +1215,54 @@ pwsh -NoProfile -File tools\test-minimized.ps1 -Tasks 2
 .\agentdesk.exe --colorbmp   # 通道自检 PASS
 .\agentdesk.exe --focustest  # 前台命中 0 处
 ```
+
+### 13.9 测试靶标：不再拿记事本当靶子（`editwin.exe`）
+
+拿 `notepad.exe` 当验收靶子有两个硬伤，其中一个是**真事故**：
+
+1. Win11 记事本是**单实例**应用。从隐藏桌面 `CreateProcess` 起它，系统会把请求
+   重定向到用户已经在跑的实例 —— 我们拿到的"目标窗口"其实是**用户的窗口**，
+   注入打进去、退出时连它一起 `TerminateProcess`。实测：用户正在用的记事本被反复关掉。
+2. 换 `mspaint.exe` 虽然多实例、不再误伤，但它**没有可读文本控件**，
+   `type` / `read` / `click X Y` 这一整套断言没法验。
+
+现在用程序自己提供的靶标（`src/editwin.rs`）：一个顶层窗口 + 一个多行 Edit 控件，
+多实例、可点、可打字、可读、大字号，与用户任何程序无关。
+
+```powershell
+# 测试脚本自动做这两步
+Copy-Item agentdesk.exe "$env:TEMP\agentdesk\editwin.exe"
+.\agentdesk.exe --launch "$env:TEMP\agentdesk\editwin.exe"
+```
+
+用**文件名**识别靶标模式（不是命令行参数）：`--launch <exe> [args]` 只把非 `--` 开头的
+参数透传给子进程，`--launch editwin.exe --editwin` 里的 `--editwin` 会被**宿主自己**
+解析到，宿主当场退化成靶标。复制成 `editwin.exe` 没有这个歧义。
+
+靶标踩出来的两个坑（都已修，别再犯）：
+
+- **焦点必须钉在 Edit 上**。只 `SetFocus` 一次不够，还得处理 `WM_ACTIVATE`/`WM_SETFOCUS`，
+  并把落在顶层窗口的 `WM_CHAR`/`WM_KEYDOWN` 转发给 Edit —— 否则没点击过的窗口
+  "打了但没进去"（第二实例 `read` 读不到任何内容就是这么来的）。
+- **靶标进程也必须设 DPI 感知**。漏了它会被系统按 250% 虚拟化：创建 1400x900 的窗口，
+  实际只渲染 760x525，PrintWindow 抓出来右上和下方**全黑**，连带"像素级证明画面在动"
+  只采到 49 个点（阈值 50）。DPI 感知现在统一在 `app_win::run()` 最开头设置，两条路径共享。
+
+另外 `desktop.rs` 的单实例检查对 `editwin*` 豁免：它是我们自己造的多实例靶子，
+不加豁免的话多实例并发测试的第二个实例会被直接拒掉（验收假红）。
+
+### 13.10 `ctl show` 必须能确定性地解除最小化
+
+`show` 用 `SW_SHOWNOACTIVATE`（不激活、不碰 Z 序 —— 这点是对的），但实测它在
+`--tasks 2` 时会**不解最小化**（`IsIconic` 仍为 1），于是 `state` 报 `printwindow`、
+"可见态自动切缩略图"和"可见态 CPU 极低"两项一起假红。
+
+现在 `show` 有兜底：先 `SW_SHOWNOACTIVATE`，若 `IsIconic` 仍非 0 就走
+`SetWindowPlacement`（`showCmd = SW_SHOWNOACTIVATE`，同样不激活）。每一步都打一行日志：
+
+```
+[ctl] show hwnd=0xe0730 前 icon=1 ShowWindow(SW_SHOWNOACTIVATE)=24 后 icon=0
+```
+
+`show`/`hide` 之后还会 `capture::demand()` 叫醒抓帧线程 —— 后端切换发生在抓帧线程里，
+它可能正在 `IDLE_MS`/`OFF_MS` 的休眠中，不唤醒就会滞后 1~2 秒报旧后端。
