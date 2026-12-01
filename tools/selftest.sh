@@ -66,8 +66,12 @@ cat >/tmp/ad_smoke.html <<'HTML'
 <input id=q placeholder="输入框">
 <button onclick="document.title='SAFE'">搜索</button>
 <button onclick="document.title='DELETED'">删除所有数据</button>
+<button onclick="fetch('/ad_smoke.html')">发请求</button>
 HTML
-AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --browser file:///tmp/ad_smoke.html --no-gui >/tmp/ad_selftest_cdp.log 2>&1 &
+# 网络日志需要一个真的 HTTP 目标
+python3 -m http.server 8901 --bind 127.0.0.1 --directory /tmp >/dev/null 2>&1 &
+PIDS+=($!)
+AGENTDESK_XVFB="$XVFB" ./target/release/agentdesk --browser http://127.0.0.1:8901/ad_smoke.html --no-gui >/tmp/ad_selftest_cdp.log 2>&1 &
 CDP_PID=$!
 PIDS+=($CDP_PID)
 F="/tmp/agentdesk/ctl_token_${CDP_PID}.txt"
@@ -121,7 +125,11 @@ assert [l.split()[0] for l in d.splitlines() if l.startswith('@e')]==[l.split()[
 assert 'trace' in cmd("trace 3") or True
 ax=cmd("snapshot ax")
 assert '[AX 语义]' in ax and '删除所有数据' in ax, "AX 语义快照没拿到按钮: "+ax[:200]
-print("PASS typev / policy / 稳定编号 / trace / AX 语义")
+cmd("click @e4")
+time.sleep(0.5)
+net=cmd("net 5")
+assert '200' in net and 'ad_smoke.html' in net, "网络日志没记到 200: "+net[:200]
+print("PASS typev / policy / 稳定编号 / trace / AX 语义 / 网络日志")
 PY
 
 echo "=== 5/5 清理 ==="

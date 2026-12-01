@@ -233,6 +233,8 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         ),
         "fill" => (fill(arg, app), false),
         "trace" => (trace_lines(arg), false),
+        "net" => (net_log(arg, app), false),
+        "netclear" => (net_clear(app), false),
         "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
         "key" => (key(arg, app), false),
@@ -730,6 +732,61 @@ fn replay(arg: &str, app: &Arc<Mutex<App>>) -> String {
         }
     }
     format!("重放 {done} 条：\n{}", results.join("\n"))
+}
+
+/// CDP 网络日志：请求发出去没有、状态码多少、失败原因。
+fn with_cdp<F, T>(app: &Arc<Mutex<App>>, f: F) -> T
+where
+    F: FnOnce(&mut super::cdp::Cdp) -> T,
+    T: Default,
+{
+    let port = {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        match a.tasks.get(idx).and_then(|t| t.browser) {
+            Some(p) => p,
+            None => return T::default(),
+        }
+    };
+    let cell = match cdp_of(app) {
+        Ok(c) => c,
+        Err(_) => return T::default(),
+    };
+    let mut guard = cell.lock().unwrap();
+    if guard.is_none() {
+        match super::cdp::Cdp::connect(port) {
+            Ok(c) => *guard = Some(c),
+            Err(_) => return T::default(),
+        }
+    }
+    f(guard.as_mut().unwrap())
+}
+
+fn net_log(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    if cdp_of(app).is_err() {
+        return "err net 只对浏览器任务有效".into();
+    }
+    let n: usize = arg.trim().parse().unwrap_or(30).min(100);
+    // 事件是异步推过来的：先给它一点时间，再用一次往返把队列里的响应/失败事件吃掉。
+    // 不做这一步会看到 `-> …`（请求发出去了但状态还没读进来），要再问一次才准。
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let _ = cdp_eval(app, "1");
+    let r = with_cdp(app, |c| c.net_log(n));
+    if r.is_empty() {
+        "err 读不到网络日志".into()
+    } else {
+        r
+    }
+}
+
+fn net_clear(app: &Arc<Mutex<App>>) -> String {
+    if cdp_of(app).is_err() {
+        return "err netclear 只对浏览器任务有效".into();
+    }
+    with_cdp(app, |c| {
+        c.net_clear();
+        "ok 网络日志已清空".to_string()
+    })
 }
 
 fn ref_of(arg: &str) -> Option<usize> {

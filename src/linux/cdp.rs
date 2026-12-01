@@ -14,9 +14,20 @@ use std::net::TcpStream;
 
 use crate::util::log;
 
+/// 一条网络请求（CDP Network 域事件）
+#[derive(Clone, Debug)]
+pub struct NetEvent {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub error: String,
+}
+
 pub struct Cdp {
     stream: TcpStream,
     next_id: u64,
+    pub net: Vec<NetEvent>,
 }
 
 impl Cdp {
@@ -33,8 +44,14 @@ impl Cdp {
         stream
             .set_write_timeout(Some(std::time::Duration::from_secs(5)))
             .ok();
-        let mut cdp = Cdp { stream, next_id: 1 };
+        let mut cdp = Cdp {
+            stream,
+            next_id: 1,
+            net: Vec::new(),
+        };
         cdp.handshake(&ws_path)?;
+        // 打开网络记录：之后每一次点击引发的请求都能查到
+        let _ = cdp.call("Network.enable", "{}");
         Ok(cdp)
     }
 
@@ -145,10 +162,87 @@ impl Cdp {
             // 必须精确匹配 id：`contains("\"id\":1")` 会把 id=15/100 也匹配上，
             // 导致拿到别的请求的结果（AX 桥接拿到 @e0/0x0 就是这个原因）。
             if resp_id(&txt) != Some(id) {
+                self.record_net(&txt);
                 continue;
             }
             return Ok(txt);
         }
+    }
+
+    /// 从 CDP 事件里摘出网络请求。没有 id 的消息就是事件。
+    fn record_net(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let Some(method) = v.get("method").and_then(|x| x.as_str()) else {
+            return;
+        };
+        let p = match v.get("params") {
+            Some(p) => p,
+            None => return,
+        };
+        match method {
+            "Network.requestWillBeSent" => {
+                let req = &p["request"];
+                let url = req["url"].as_str().unwrap_or("").to_string();
+                if url.is_empty() || url.starts_with("data:") {
+                    return;
+                }
+                let rid = p["requestId"].as_str().unwrap_or("").to_string();
+                let m = req["method"].as_str().unwrap_or("GET").to_string();
+                self.net.push(NetEvent {
+                    request_id: rid,
+                    method: m,
+                    url,
+                    status: None,
+                    error: String::new(),
+                });
+                if self.net.len() > 500 {
+                    self.net.remove(0);
+                }
+            }
+            "Network.responseReceived" => {
+                let rid = p["requestId"].as_str().unwrap_or("");
+                let status = p["response"]["status"].as_u64().map(|s| s as u16);
+                if let Some(e) = self.net.iter_mut().rev().find(|e| e.request_id == rid) {
+                    e.status = status;
+                }
+            }
+            "Network.loadingFailed" => {
+                let rid = p["requestId"].as_str().unwrap_or("");
+                let err = p["errorText"].as_str().unwrap_or("failed").to_string();
+                if let Some(e) = self.net.iter_mut().rev().find(|e| e.request_id == rid) {
+                    e.error = err;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 紧凑网络日志：点了没反应时，这是唯一能证明"请求到底发没发出去"的证据。
+    pub fn net_log(&self, n: usize) -> String {
+        if self.net.is_empty() {
+            return "（还没有网络请求；Network.enable 之后发起的才会记录）".into();
+        }
+        let from = self.net.len().saturating_sub(n.min(100));
+        let mut out = format!("共 {} 条，最近 {} 条：", self.net.len(), self.net.len() - from);
+        for e in &self.net[from..] {
+            let url: String = e.url.chars().take(120).collect();
+            let state = if !e.error.is_empty() {
+                format!("ERR {}", e.error)
+            } else {
+                match e.status {
+                    Some(s) => format!("{s}"),
+                    None => "…".into(),
+                }
+            };
+            out.push_str(&format!("\n{} {} -> {state}", e.method, url));
+        }
+        out
+    }
+
+    pub fn net_clear(&mut self) {
+        self.net.clear();
     }
 
     /// Runtime.evaluate 一个表达式，返回它的字符串值（或错误文本）。
