@@ -1167,3 +1167,40 @@ fn unquote(s: &str) -> String {
         t.to_string()
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_line_tolerates_1px_jitter() {
+        // focus 会让元素位移 1-2px；身份按 8px 分桶后应视为同一个元素
+        let a = snap_line("@e1 input[text] \"搜索框\" 8,11 185x21 focus val=hello").unwrap();
+        let b = snap_line("@e1 input[text] \"搜索框\" 9,12 185x21").unwrap();
+        assert_eq!(a.1, b.1, "1px 位移不该被当成不同元素");
+        assert_ne!(a.2, b.2, "状态不同应该被识别");
+    }
+
+    #[test]
+    fn snap_line_different_name_is_different_element() {
+        let a = snap_line("@e1 button \"保存\" 8,11 80x20").unwrap();
+        let b = snap_line("@e2 button \"删除\" 8,11 80x20").unwrap();
+        assert_ne!(a.1, b.1);
+    }
+
+    #[test]
+    fn ref_of_rejects_zero_and_garbage() {
+        assert_eq!(ref_of("@e3"), Some(3));
+        assert_eq!(ref_of("e12"), Some(12));
+        assert_eq!(ref_of("@e0"), None); // AX 桥接失败时曾输出 @e0，必须拒绝
+        assert_eq!(ref_of("abc"), None);
+    }
+
+    #[test]
+    fn unquote_strips_both_quote_styles() {
+        assert_eq!(unquote("\"hello\""), "hello");
+        assert_eq!(unquote("'hello'"), "hello");
+        assert_eq!(unquote("hello"), "hello");
+    }
+}

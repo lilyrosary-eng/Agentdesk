@@ -373,8 +373,11 @@ fn page_target(port: u16) -> Result<String, String> {
 
 /// 从 CDP 消息里精确取出 id 字段。
 fn resp_id(raw: &str) -> Option<u64> {
-    let i = raw.find("\"id\":")?;
-    let rest = &raw[i + 5..];
+    // 只认**顶层开头**的 id：CDP 回复恒为 {"id":N,...}。
+    // 之前用 find("\"id\":") 会把 result 里嵌套的 id 当成消息 id，
+    // 导致回复和请求错配（AX 桥接异常的根因）。
+    let t = raw.trim_start();
+    let rest = t.strip_prefix("{\"id\":")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         None
@@ -574,3 +577,32 @@ pub const JS_BOOT: &str = r#"
   return 'boot ok';
 })()
 "#;
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resp_id_must_not_match_prefix() {
+        // 血案：contains("\"id\":1") 会匹配 id=15/100，拿到别的请求的结果
+        assert_eq!(resp_id("{\"id\":1,\"result\":{}}"), Some(1));
+        assert_eq!(resp_id("{\"id\":15,\"result\":{}}"), Some(15));
+        assert_eq!(resp_id("{\"id\":100,\"result\":{}}"), Some(100));
+        assert_eq!(resp_id("{\"result\":{\"id\":7}}"), None);
+    }
+
+    #[test]
+    fn json_str_escapes() {
+        assert_eq!(json_str("a\"b\\c\nd"), "\"a\\\"b\\\\c\\nd\"");
+        assert_eq!(json_str("中文"), "\"中文\"");
+    }
+
+    #[test]
+    fn extract_string_handles_escapes() {
+        let raw = r#"{"id":1,"result":{"result":{"type":"string","value":"a\nb\"c"}}}"#;
+        assert_eq!(extract_string(raw, "\"value\":"), Some("a\nb\"c".into()));
+        assert_eq!(extract_string(raw, "\"missing\":"), None);
+    }
+
+}

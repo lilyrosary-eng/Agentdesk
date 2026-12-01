@@ -227,10 +227,11 @@ fn parse_children(raw: &str, default_bus: &str) -> Vec<(String, String)> {
 fn str_prop(raw: &str) -> String {
     let s = raw.trim();
     let s = s.strip_prefix("(<").or_else(|| s.strip_prefix("(")).unwrap_or(s);
-    let s = s.strip_prefix('\'').unwrap_or(s);
-    // 到第一个引号为止就是值本身（不再依赖 "'," 这种组合，否则 (<'x'>,) 会只剩半截）
-    let s = s.split('\'').next().unwrap_or(s);
-    s.trim_start_matches('<').to_string()
+    // 真 gdbus 输出用单引号；(<"x">,) 这种双引号形式也顺手兼容，免得以后踩
+    let s = s.strip_prefix('<').unwrap_or(s);
+    let s = s.strip_prefix('\'').or_else(|| s.strip_prefix('"')).unwrap_or(s);
+    let s = s.split(|c| c == '\'' || c == '"').next().unwrap_or(s);
+    s.to_string()
 }
 
 fn nums(raw: &str) -> Vec<i32> {
@@ -525,4 +526,48 @@ pub fn grab_focus(el: &El) -> bool {
         &[],
     )
     .is_some()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn str_prop_handles_variant_wrapper() {
+        assert_eq!(str_prop("('文字',)"), "文字");
+        assert_eq!(str_prop("(<\"主文件夹\">,)"), "主文件夹");
+        // 上面那条用的是双引号形式，真实 gdbus 输出是 (<'主文件夹'>,)
+        assert_eq!(str_prop("(<'主文件夹'>,)"), "主文件夹");
+        assert_eq!(str_prop("('',)"), "");
+    }
+
+    #[test]
+    fn last_u32_ignores_type_name_digits() {
+        // 血案：扫数字会把 "uint32" 里的 32 当成值，所有应用都变成 pid=32
+        assert_eq!(last_u32("(<uint32 1234>,)"), Some(1234));
+        assert_eq!(last_u32("(uint32 42,)"), Some(42));
+        assert_eq!(last_u32("()"), None);
+    }
+
+    #[test]
+    fn parse_children_takes_default_bus() {
+        let raw = "([(':1.2', objectpath '/x'), (':1.2', '/y')],)";
+        assert_eq!(parse_children(raw, ":1.9"), vec![
+            (":1.2".into(), "/x".into()),
+            (":1.2".into(), "/y".into()),
+        ]);
+    }
+
+    #[test]
+    fn parse_cache_real_gdbus_sample() {
+        // 从本机 gnome-calculator 的 Cache.GetItems 原样取的一段
+        let raw = "([((':1.2', objectpath '/org/a11y/atspi/accessible/root'), (':1.2', objectpath '/org/a11y/atspi/accessible/root'), ('', objectpath '/org/a11y/atspi/null'), -1, 0, ['org.a11y.atspi.Accessible', 'org.a11y.atspi.Application'], 'gnome-calculator', uint32 75, 'gnome-calculator', [uint32 0, 0])],)";
+        let out = parse_cache(raw);
+        assert_eq!(out.len(), 1, "解析出 {:?}", out);
+        assert_eq!(out[0].path, "/org/a11y/atspi/accessible/root");
+        assert_eq!(out[0].name, "gnome-calculator");
+        assert_eq!(out[0].role_num, 75);
+        assert!(out[0].ifaces.iter().any(|x| x == "org.a11y.atspi.Application"));
+    }
 }

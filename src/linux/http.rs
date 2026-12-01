@@ -269,3 +269,21 @@ v.addEventListener('keydown',e=>{if(e.key.length===1){send('c=type&s='+encodeURI
 v.tabIndex=0;
 v.src='/stream?t='+TK;
 </script>"#;
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_chinese() {
+        assert_eq!(percent_decode("%E4%B8%AD%E6%96%87"), "中文");
+        assert_eq!(percent_decode("a+b"), "a b");
+    }
+
+    #[test]
+    fn get_q_basic() {
+        assert_eq!(get_q("c=click&x=12&y=34", "x"), Some("12".into()));
+        assert_eq!(get_q("c=click", "z"), None);
+    }
+}

@@ -18,9 +18,11 @@ trap cleanup EXIT
 # 清掉上次遗留，否则端口会顺延到 47822，而脚本写死 47821 就连到旧进程上
 cleanup
 
-echo "=== 1/5 Windows 交叉编译 + Linux 编译 ==="
+echo "=== 1/5 Windows 交叉编译 + Linux 编译 + 单元测试 ==="
 ./tools/check-win-cross.sh >/dev/null
-echo "PASS 两端编译"
+cargo test --release >/tmp/ad_unit.log 2>&1
+grep -q 'test result: ok' /tmp/ad_unit.log || { tail -20 /tmp/ad_unit.log; echo FAIL-unittest; exit 1; }
+echo "PASS 两端编译 + 单元测试"
 
 echo "=== 2/5 Linux 端到端自检 ==="
 AGENTDESK_XVFB="$XVFB" timeout 60 ./target/release/agentdesk --selftest 2>&1 | grep -E '^PASS|^FAIL'
