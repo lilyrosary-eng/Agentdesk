@@ -306,6 +306,7 @@ pub fn run() {
 
     let trace = std::env::var("AGENTDESK_TRACE").ok().as_deref() == Some("1");
     let mut last_grab = Instant::now() - Duration::from_secs(1);
+    let mut last_capture = Instant::now() - Duration::from_secs(1);
     let mut last_active = usize::MAX;
     let mut title = String::new();
     let mut last_sent: Option<(u16, u16, Vec<u8>)> = None;
@@ -368,10 +369,19 @@ pub fn run() {
                 a.tasks.get(active).map(|t| (t.xs.clone(), t.last.clone()))
             };
             if let Some((xs, last_cell)) = t {
-                let grabbed = xs.lock().ok().and_then(|d| {
+                let force = last_capture.elapsed() >= Duration::from_secs(1);
+                let grabbed = xs.lock().ok().and_then(|mut d| {
+                    // XDamage：没变化就别做 5.7MB 的 XGetImage。
+                    // 每秒强制抓一次兜底（光标是我们自己画的，不产生 XDamage）。
+                    let dirty = d.poll_damage();
+                    if !dirty && !force {
+                        return None;
+                    }
                     let mut s = d.grab().ok()?;
                     let (cx, cy) = d.pointer();
                     x11::draw_cursor(&mut s.data, s.w, s.h, cx, cy);
+                    d.clear_damage();
+                    last_capture = Instant::now();
                     Some(s)
                 });
                 if let Some(shot) = grabbed {

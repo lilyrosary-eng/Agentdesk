@@ -12,6 +12,7 @@
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::damage::ConnectionExt as _;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::{COPY_FROM_PARENT, CURRENT_TIME};
@@ -54,6 +55,9 @@ pub struct Desk {
     /// 服务端的 keysyms_per_keycode。改映射时必须原样传回这个数，
     /// 否则等于把整张键盘表重排，别的键会一起坏掉。
     per: u8,
+    /// XDamage 对象：只在画面真的变了时才做 5.7MB 的 XGetImage
+    damage: Option<u32>,
+    dirty: bool,
 }
 
 impl Desk {
@@ -68,7 +72,40 @@ impl Desk {
             .and_then(|c| c.reply().ok())
             .map(|r| r.keysyms_per_keycode)
             .unwrap_or(1);
-        let mut d = Desk { conn, screen, root, w, h, keymap: Vec::new(), per };
+        let mut d = Desk {
+            conn,
+            screen,
+            root,
+            w,
+            h,
+            keymap: Vec::new(),
+            per,
+            damage: None,
+            dirty: true,
+        };
+        // XDamage：NON_EMPTY = 只报"有东西变了"，不传脏矩形（我们反正整屏抓）
+        if let Ok(dmg) = d.conn.generate_id() {
+            let created = d
+                .conn
+                .damage_create(dmg, root, x11rb::protocol::damage::ReportLevel::NON_EMPTY)
+                .is_ok();
+            if created {
+                // XDamage 的事件选择复用 SelectInput，mask bit0 = DamageNotify
+                let selected = d
+                    .conn
+                    .change_window_attributes(
+                        dmg,
+                        &xproto::ChangeWindowAttributesAux::new()
+                            .event_mask(xproto::EventMask::from(1u32)),
+                    )
+                    .is_ok();
+                let _ = d.conn.flush();
+                if selected {
+                    d.damage = Some(dmg);
+                    log(&format!("[x11] XDamage 已启用（damage=0x{dmg:x}）"));
+                }
+            }
+        }
         d.keymap = d.build_keymap();
         log(&format!(
             "[x11] 桌面 {name} 已连接，{w}x{h}，键盘映射 {} 条，keysyms_per_keycode={}",
@@ -93,6 +130,29 @@ impl Desk {
                     .find(|(k, _, _)| *k == keysym)
                     .map(|(_, c, s)| (*c, *s))
             })
+    }
+
+    /// 排空桌面连接上的事件，看有没有 DamageNotify。
+    /// 返回"自上次抓帧以来画面是否变过"。没有 XDamage 时恒 true（退回原来的轮询）。
+    pub fn poll_damage(&mut self) -> bool {
+        if self.damage.is_none() {
+            return true;
+        }
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            if matches!(ev, x11rb::protocol::Event::DamageNotify(_)) {
+                self.dirty = true;
+            }
+        }
+        self.dirty
+    }
+
+    /// 抓完一帧后清空 damage 状态，否则 X 会一直认为"还没修好"、事件停不下来。
+    pub fn clear_damage(&mut self) {
+        if let Some(d) = self.damage {
+            let _ = self.conn.damage_subtract(d, 0u32, 0u32);
+            let _ = self.conn.flush();
+            self.dirty = false;
+        }
     }
 
     /// 抓整块桌面。
