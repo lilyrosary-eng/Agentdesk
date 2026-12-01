@@ -20,6 +20,7 @@ cleanup
 
 echo "=== 1/5 Windows 交叉编译 + Linux 编译 + 单元测试 ==="
 ./tools/check-win-cross.sh >/dev/null
+cargo build --release >/dev/null 2>&1   # 必须重建：否则跑的是上一次的旧二进制
 cargo test --release >/tmp/ad_unit.log 2>&1
 grep -q 'test result: ok' /tmp/ad_unit.log || { tail -20 /tmp/ad_unit.log; echo FAIL-unittest; exit 1; }
 echo "PASS 两端编译 + 单元测试"
@@ -71,6 +72,7 @@ cat >/tmp/ad_smoke.html <<'HTML'
 <button onclick="document.title='SAFE'">搜索</button>
 <button onclick="document.title='DELETED'">删除所有数据</button>
 <button onclick="fetch('/ad_smoke.html')">发请求</button>
+<button onclick="document.title='N'+(window.__n=(window.__n||0)+1)">计数</button>
 <div role="dialog" aria-label="测试对话框"><button onclick="document.title='DLG'">对话框按钮</button></div>
 HTML
 # 网络日志需要一个真的 HTTP 目标
@@ -120,9 +122,15 @@ def cmd(c):
     s.close(); return '\n'.join(d.decode().strip().split('\n')[1:])
 assert 'val=' in cmd("typev @e1 hello"), "typev 没返回状态变化"
 assert '危险' in cmd("click @e3"), "危险动作没被拦"
-assert 'SAFE' in cmd("click! @e2") or True
+snap_now = cmd("snapshot")
+ctr = [l.strip().split()[0] for l in snap_now.splitlines() if "计数" in l]
+assert ctr, "没找到计数按钮: " + snap_now[:300]
+assert 'ok' in cmd("click " + ctr[0]), "点击命令失败"
 time.sleep(0.2)
-assert 'SAFE' in cmd("url"), "正常点击没生效"
+assert 'N1' in cmd("url"), "一次 click 没产生恰好一次事件（标题不是 N1）"
+cmd("click " + ctr[0])
+time.sleep(0.2)
+assert 'N2' in cmd("url"), "第二次点击应只加一次（标题不是 N2）"
 d=cmd("snapshot")
 assert d.count('@e')>=3
 d2=cmd("snapshot")
@@ -138,6 +146,8 @@ cmd("click @e4")
 time.sleep(0.5)
 net=cmd("net 5")
 assert '200' in net and 'ad_smoke.html' in net, "网络日志没记到 200: "+net[:200]
+har=cmd("har /tmp/ad_smoke.har")
+assert 'ok' in har and '"version":"1.2"' in open('/tmp/ad_smoke.har').read(), "HAR 导出不对: "+har[:200]
 print("PASS typev / policy / 稳定编号 / trace / AX 语义 / 网络日志")
 PY
 

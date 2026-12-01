@@ -1,0 +1,29 @@
+{
+  "name": "agentdesk-ctl",
+  "transport": "tcp://127.0.0.1:<port>, first line: auth <token>",
+  "state_dir": "/tmp/agentdesk/ctl_port_<pid>.txt + ctl_token_<pid>.txt (token file mode 600)",
+  "commands": [
+    { "name": "state", "args": "", "desc": "任务数、显示号、PiP 尺寸、光标位置" },
+    { "name": "session", "args": "", "desc": "会话名、实际 ctl 端口、私有目录" },
+    { "name": "snapshot", "args": "[full|diff|wait|ax]", "desc": "可交互树；@eN 跨快照稳定。ax=计算后的可访问名字（带层级）" },
+    { "name": "click", "args": "@eN", "desc": "点元素。危险动作会被拦" },
+    { "name": "click!", "args": "@eN", "desc": "显式强制点危险动作（记日志）；block 模式下仍拒绝" },
+    { "name": "click_when", "args": "名字片段", "desc": "等到元素出现再点，编号不过期" },
+    { "name": "type", "args": "@eN 文本", "desc": "填入输入框；支持中文" },
+    { "name": "clickv", "args": "@eN", "desc": "点击后自动 diff" },
+    { "name": "typev", "args": "@eN 文本", "desc": "输入后自动 diff" },
+    { "name": "fill", "args": "@e1 值 | @e2 值", "desc": "批量填表" },
+    { "name": "pin", "args": "x y [标签]", "desc": "手工把页面内坐标钉成 @eN" },
+    { "name": "goto", "args": "url", "desc": "导航并等 readyState=complete" },
+    { "name": "url", "args": "", "desc": "当前地址 | 标题" },
+    { "name": "net", "args": "[条数]", "desc": "网络请求及状态码" },
+    { "name": "netclear", "args": "", "desc": "清空网络日志" },
+    { "name": "har", "args": "输出路径", "desc": "导出 HAR 1.2" },
+    { "name": "trace", "args": "[条数]", "desc": "命令与回执轨迹" },
+    { "name": "replay", "args": "命令文件", "desc": "逐行重放（仍走危险动作策略）" },
+    { "name": "policy", "args": "[off|warn|block]", "desc": "危险动作策略，默认 warn" },
+    { "name": "frame", "args": "标签", "desc": "把当前帧存到会话私有目录" },
+    { "name": "show|hide", "args": "", "desc": "显示/收起 PiP" },
+    { "name": "quit", "args": "", "desc": "退出；还原无障碍开关、回收进程组" }
+  ]
+}

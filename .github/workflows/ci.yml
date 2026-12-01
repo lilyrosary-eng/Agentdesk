@@ -1,0 +1,15 @@
+name: agentdesk-ci
+on: [push, pull_request]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 单元测试
+        run: cargo test --release
+      - name: 交叉编译检查（Windows 分支不能被带坏）
+        run: ./tools/check-win-cross.sh
+      - name: 命令 schema 与客户端自检
+        run: |
+          python3 -c "import json; json.load(open('tools/ctl_schema.json'))"
+          python3 -m py_compile tools/agentdesk.py

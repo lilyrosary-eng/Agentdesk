@@ -595,7 +595,8 @@ fn spawn_browser(id: usize, url: &str, size: (u32, u32), display: &str) -> Optio
         })
         .map(|s| s.to_string())?;
     let profile = std::env::temp_dir().join(format!(
-        "agentdesk_browser_{}_{}",
+        "agentdesk_browser_{}_{}_{}",
+        crate::util::session(),
         std::process::id(),
         id
     ));

@@ -243,6 +243,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "trace" => (trace_lines(arg), false),
         "net" => (net_log(arg, app), false),
         "netclear" => (net_clear(app), false),
+        "har" => (har_export(arg, app), false),
         "session" => (session_info(app), false),
         "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
@@ -785,6 +786,24 @@ fn net_log(arg: &str, app: &Arc<Mutex<App>>) -> String {
         "err 读不到网络日志".into()
     } else {
         r
+    }
+}
+
+/// 导出 HAR 1.2 到文件：网络证据不再只活在下一条 net 命令里。
+fn har_export(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let path = arg.trim();
+    if path.is_empty() {
+        return "err 用法：har <输出路径>".into();
+    }
+    if cdp_of(app).is_err() {
+        return "err har 只对浏览器任务有效".into();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let _ = cdp_eval(app, "1");
+    let json = with_cdp(app, |c| c.har_json());
+    match std::fs::write(path, json) {
+        Ok(_) => format!("ok HAR 已写入 {path}"),
+        Err(e) => format!("err 写 HAR 失败：{e}"),
     }
 }
 

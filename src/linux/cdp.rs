@@ -22,6 +22,8 @@ pub struct NetEvent {
     pub url: String,
     pub status: Option<u16>,
     pub error: String,
+    /// 请求发出的时间（unix 毫秒），HAR 要用
+    pub started_ms: u64,
 }
 
 pub struct Cdp {
@@ -196,6 +198,10 @@ impl Cdp {
                     url,
                     status: None,
                     error: String::new(),
+                    started_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
                 });
                 if self.net.len() > 500 {
                     self.net.remove(0);
@@ -239,6 +245,52 @@ impl Cdp {
             out.push_str(&format!("\n{} {} -> {state}", e.method, url));
         }
         out
+    }
+
+    /// 导出 HAR 1.2。agent-browser 有 HAR，我们没有就等于"点了没反应"查完就丢。
+    pub fn har_json(&self) -> String {
+        let entries: Vec<serde_json::Value> = self
+            .net
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "startedDateTime": iso8601(e.started_ms),
+                    "time": 0,
+                    "request": {
+                        "method": e.method,
+                        "url": e.url,
+                        "httpVersion": "HTTP/1.1",
+                        "headers": [],
+                        "queryString": [],
+                        "cookies": [],
+                        "headersSize": -1,
+                        "bodySize": -1
+                    },
+                    "response": {
+                        "status": e.status.unwrap_or(0),
+                        "statusText": e.error,
+                        "httpVersion": "HTTP/1.1",
+                        "headers": [],
+                        "cookies": [],
+                        "content": {"size": 0, "mimeType": ""},
+                        "redirectURL": "",
+                        "headersSize": -1,
+                        "bodySize": -1
+                    },
+                    "cache": {},
+                    "timings": {"send": 0, "wait": 0, "receive": 0}
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "log": {
+                "version": "1.2",
+                "creator": {"name": "agentdesk", "version": env!("CARGO_PKG_VERSION")},
+                "pages": [],
+                "entries": entries
+            }
+        })
+        .to_string()
     }
 
     pub fn net_clear(&mut self) {
@@ -687,6 +739,49 @@ mod tests {
         let raw = r#"{"id":1,"result":{"result":{"type":"string","value":"a\nb\"c"}}}"#;
         assert_eq!(extract_string(raw, "\"value\":"), Some("a\nb\"c".into()));
         assert_eq!(extract_string(raw, "\"missing\":"), None);
+    }
+
+}
+
+
+/// unix 毫秒 → UTC ISO8601（HAR 要求的格式）。不引 chrono，手算民用日期。
+fn iso8601(ms: u64) -> String {
+    let secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = (secs / 86400) as i64;
+    let sod = secs % 86400;
+    // Howard Hinnant 的 civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        y,
+        m,
+        d,
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60,
+        millis
+    )
+}
+
+#[cfg(test)]
+mod har_tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_known_value() {
+        // 1614270449000 → 2021-02-25T16:27:29.000Z（用 Python datetime.utcfromtimestamp 独立核对过）
+        assert_eq!(iso8601(1614270449000), "2021-02-25T16:27:29.000Z");
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00.000Z");
     }
 
 }
