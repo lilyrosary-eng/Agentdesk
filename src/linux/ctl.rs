@@ -242,8 +242,14 @@ fn snapshot(app: &Arc<Mutex<App>>) -> String {
                 } else {
                     format!(" {{{}}}", el.actions.join(","))
                 };
+                // 坐标拿不到就别写成 (0,0 0x0)——那会让 agent 以为元素在左上角
+                let geo = if w > 0 && h > 0 {
+                    format!("({x},{y} {w}x{h})")
+                } else {
+                    "(无坐标)".to_string()
+                };
                 s.push_str(&format!(
-                    "@e{} {pad}{} \"{}\" ({x},{y} {w}x{h}){act}\n",
+                    "@e{} {pad}{} \"{}\" {geo}{act}\n",
                     el.idx, el.role, el.name
                 ));
             }
@@ -296,7 +302,12 @@ fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
             return format!("ok 触发 {}「{}」的动作", el.role, el.name);
         }
         // 没有可执行动作就退到"点几何中心"——两条都失败才算真失败
-        let Some(rect) = super::a11y::extents(&el) else {
+        let rect = if el.rect.2 > 0 && el.rect.3 > 0 {
+            Some(el.rect)
+        } else {
+            super::a11y::extents(&el)
+        };
+        let Some(rect) = rect else {
             return format!(
                 "err {}「{}」既没有动作也取不到位置（可能没实现 Component 接口）",
                 el.role, el.name

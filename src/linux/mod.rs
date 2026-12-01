@@ -259,7 +259,8 @@ pub fn run() {
 
     if let Some(port) = serve {
         let app_http = app.clone();
-        std::thread::spawn(move || http::serve(app_http, port));
+        let token = http::make_token();
+        std::thread::spawn(move || http::serve(app_http, port, token));
     }
 
     let trace = std::env::var("AGENTDESK_TRACE").ok().as_deref() == Some("1");

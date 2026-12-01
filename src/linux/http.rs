@@ -16,7 +16,23 @@ use crate::util::log;
 
 const MAX_CONN: usize = 8;
 
-pub fn serve(app: Arc<Mutex<App>>, port: u16) {
+/// 随机 token：所有请求都要带 `?t=<token>`。
+/// 端口只绑回环，但"回环"不等于安全——本机任何进程都能连上来驱动你的桌面。
+/// 没有 token 的话，随便哪个脚本 curl 一下就能替你点按钮。
+pub fn make_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    } else {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (std::process::id() as usize >> i) as u8 ^ (i as u8).wrapping_mul(97);
+        }
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn serve(app: Arc<Mutex<App>>, port: u16, token: String) {
     let addr = format!("127.0.0.1:{port}");
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -26,7 +42,7 @@ pub fn serve(app: Arc<Mutex<App>>, port: u16) {
         }
     };
     log(&format!(
-        "[http] 无窗口预览就绪：http://{addr}/ （浏览器打开即可看/操作，主桌面无窗口）"
+        "[http] 无窗口预览就绪：http://{addr}/?t={token} （带 token 才能访问；主桌面无窗口）"
     ));
     let live = Arc::new(Mutex::new(0usize));
     for s in listener.incoming() {
@@ -41,14 +57,15 @@ pub fn serve(app: Arc<Mutex<App>>, port: u16) {
         }
         let app = app.clone();
         let live2 = live.clone();
+        let tk = token.clone();
         std::thread::spawn(move || {
-            let _ = handle(s, app);
+            let _ = handle(s, app, &tk);
             *live2.lock().unwrap() -= 1;
         });
     }
 }
 
-fn handle(mut s: TcpStream, app: Arc<Mutex<App>>) -> std::io::Result<()> {
+fn handle(mut s: TcpStream, app: Arc<Mutex<App>>, token: &str) -> std::io::Result<()> {
     let mut rd = BufReader::new(s.try_clone()?);
     let mut line = String::new();
     rd.read_line(&mut line)?;
@@ -61,9 +78,21 @@ fn handle(mut s: TcpStream, app: Arc<Mutex<App>>) -> std::io::Result<()> {
     }
     let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
     let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    if get_q(query, "t").as_deref() != Some(token) {
+        let body = "403 缺少或错误的 token（看启动日志里的带 ?t= 的地址）\n";
+        let _ = write!(
+            s,
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        return Ok(());
+    }
     match route {
         "/" => {
-            let html = PAGE.replace("%PORT%", &s.local_addr()?.port().to_string());
+            let html = PAGE
+                .replace("%PORT%", &s.local_addr()?.port().to_string())
+                .replace("%TOKEN%", token);
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 html.len(),
@@ -220,11 +249,12 @@ html,body{margin:0;height:100%;background:#11151c;color:#c9d1d9;font:13px/1.5 ui
   <div id=bar><b>AgentDesk</b><span id=tip>点画面=点击 · 直接打字=输入 · Enter/Tab 等特殊键用下方</span>
     <input id=tx placeholder="输入文字后回车（支持中文）" autofocus>
   </div>
-  <img id=v src="/stream">
+  <img id=v>
 </div>
 <script>
 const v=document.getElementById('v'),tx=document.getElementById('tx'),tip=document.getElementById('tip');
-function send(q){return fetch('/in?'+q).then(r=>r.text()).then(t=>{tip.textContent=t.trim()}).catch(e=>{tip.textContent=''+e})}
+const TK='%TOKEN%';
+function send(q){return fetch('/in?'+q+'&t='+TK).then(r=>r.text()).then(t=>{tip.textContent=t.trim()}).catch(e=>{tip.textContent=''+e})}
 v.addEventListener('click',e=>{
   const w=v.naturalWidth,h=v.naturalHeight;
   const x=Math.round(e.offsetX*w/v.clientWidth), y=Math.round(e.offsetY*h/v.clientHeight);
@@ -237,4 +267,5 @@ tx.addEventListener('keydown',e=>{
 });
 v.addEventListener('keydown',e=>{if(e.key.length===1){send('c=type&s='+encodeURIComponent(e.key));e.preventDefault()}});
 v.tabIndex=0;
+v.src='/stream?t='+TK;
 </script>"#;

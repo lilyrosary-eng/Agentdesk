@@ -424,6 +424,20 @@ pub fn snapshot(pids: &[u32], max_nodes: usize) -> Result<Vec<El>, String> {
              确认两点：用 --a11y 启动；程序实现了 AT-SPI（xterm 没有）。"
         ));
     }
+
+    // 补几何：缓存里没有坐标，只能逐个问 Component.GetExtents。
+    // 只给"能点"的补，且设上限——每个节点一次 D-Bus 往返（~15ms），
+    // 无上限的话一棵大树能把快照拖到几秒。
+    let mut budget = 40usize;
+    for el in out.iter_mut() {
+        if !el.actionable || budget == 0 {
+            continue;
+        }
+        if let Some(r) = extents(el) {
+            el.rect = r;
+            budget -= 1;
+        }
+    }
     log(&format!("[a11y] snapshot 得到 {} 个节点", out.len()));
     Ok(out)
 }
