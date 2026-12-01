@@ -155,8 +155,9 @@ assert '@e' in cmd("snapshot"), "readonly 下应仍能观察"
 cmd("policy warn")
 # 视觉回退：vshot/vclick
 v=cmd("vshot 8 6")
-assert '@g' in v, "vshot 没给出网格编号: "+v[:200]
-assert 'ok' in cmd("vclick @g1"), "vclick 没生效"
+assert '@e1001' in v, "vshot 没给出统一编号 @e1001+: " + v[:200]
+assert 'ok' in cmd("click @e1001"), "统一编号 click 点不动网格"
+assert 'ok' in cmd("vclick @g1"), "老的 vclick @gN 别名失效"
 # frame 上下文在 ad_deep 页单独验（这里 smoke 无 iframe），只验命令存在
 assert '用法' in cmd("fctx"), "fctx 命令缺失"
 ax=cmd("snapshot ax")

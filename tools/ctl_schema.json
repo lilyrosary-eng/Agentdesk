@@ -116,12 +116,12 @@
     {
       "name": "vshot",
       "args": "[列 行]",
-      "desc": "视觉网格：给有内容的格子编号 @gN"
+      "desc": "视觉网格：给有内容的格子分配 @e1001+，与语义编号共用 click"
     },
     {
       "name": "vclick",
       "args": "@gN",
-      "desc": "点视觉网格格子中心"
+      "desc": "点视觉格子；@eN 或老的 @gN 都可"
     },
     {
       "name": "fctx",
@@ -140,5 +140,6 @@
     }
   ],
   "framing": "每条回执以 <END:agentdesk> 行结束；首行 auth 握手也有结束标记",
-  "discovery": "/tmp/agentdesk/current.json（pid/port/token/session/dir，权限 600）"
+  "discovery": "/tmp/agentdesk/current.json（pid/port/token/session/dir，权限 600）",
+  "numbering": "@e1..1000 = 语义元素；@e1001+ = 视觉网格格子；都由 click 处理"
 }

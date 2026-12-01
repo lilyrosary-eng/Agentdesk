@@ -24,6 +24,11 @@ use crate::util::log;
 static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
 /// 视觉网格：vshot 生成，vclick 用编号点格子中心。非浏览器应用的兜底通道。
 static GRID: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+/// 视觉格子也用 @eN 编号（从 1001 起），agent 只需认一套编号。
+/// 值 = (x, y, 生成时的世代)。
+static VGRID: std::sync::OnceLock<Mutex<std::collections::HashMap<usize, (i32, i32, u64)>>> =
+    std::sync::OnceLock::new();
+const VGRID_BASE: usize = 1001;
 /// 任务世代：每次 `use` 递增。编号必须带上当前世代，否则跨任务点错元素。
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static SNAP_EPOCH: Mutex<u64> = Mutex::new(0);
@@ -281,6 +286,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
                     let e = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     REFS.lock().unwrap().clear();
                     GRID.lock().unwrap().clear();
+                    vgrid().lock().unwrap().clear();
                     *LAST_SNAP.lock().unwrap() = String::new();
                     (format!("ok use {n}（{label}），编号已失效，请重新 snapshot（世代 {e}）"), false)
                 } else {
@@ -1023,6 +1029,10 @@ fn help(arg: &str) -> String {
     format!("err 没有命令 `{arg}`（help 看全部）")
 }
 
+fn vgrid() -> &'static Mutex<std::collections::HashMap<usize, (i32, i32, u64)>> {
+    VGRID.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 fn ref_of(arg: &str) -> Option<usize> {
     let t = arg.trim();
     let t = t.strip_prefix('@').unwrap_or(t);
@@ -1081,6 +1091,8 @@ fn stale_ref_error() -> Option<String> {
     let snap = *SNAP_EPOCH.lock().unwrap();
     if snap == cur {
         None
+    } else if snap == 0 {
+        Some("err 还没有 snapshot，@eN 不可用；先 snapshot".into())
     } else {
         Some(format!(
             "err @eN 属于上一个任务（快照世代 {snap}，当前 {cur}）；请重新 snapshot"
@@ -1133,6 +1145,20 @@ fn set_policy(arg: &str) -> String {
 }
 
 fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
+    // 统一编号：@e1001+ 是视觉格子，@e1..1000 是语义元素。agent 只认 @eN。
+    if let Some(n) = ref_of(arg) {
+        if n >= VGRID_BASE {
+            let g = vgrid().lock().unwrap();
+            if let Some(&(x, y, gen)) = g.get(&n) {
+                let cur = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+                if gen != cur {
+                    return format!("err @e{n} 属于上一个任务；请重新 vshot");
+                }
+                drop(g);
+                return click_xy(x, y, app, format!("视觉格子 @e{n}"));
+            }
+        }
+    }
     // 语义点击：click @e3 —— 按元素身份下手，不碰坐标
     if arg.trim().starts_with('@') {
         if let Some(e) = stale_ref_error() {
@@ -1432,15 +1458,21 @@ fn vshot(arg: &str, app: &Arc<Mutex<App>>) -> String {
             let cy = (y0 + ch / 2) as i32;
             let idx = centers.len() + 1;
             centers.push((cx, cy));
-            lines.push(format!("@g{idx} {cx},{cy} {cw}x{ch}"));
+            lines.push(format!("@e{} {cx},{cy} {cw}x{ch}", VGRID_BASE + idx - 1));
         }
     }
     *GRID.lock().unwrap() = centers.clone();
+    let gen = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let mut vg = vgrid().lock().unwrap();
+    vg.clear();
+    for (i, &(x, y)) in centers.iter().enumerate() {
+        vg.insert(VGRID_BASE + i, (x, y, gen));
+    }
     if lines.is_empty() {
         return format!("视觉网格 {cols}x{rows}：画面是纯色，没有可点的格子");
     }
     format!(
-        "视觉网格 {cols}x{rows}：{} 个有内容的格子（@gN 只对本次 vshot 有效）\n{}",
+        "视觉网格 {cols}x{rows}：{} 个有内容的格子（@eN 只对本次 vshot 有效）\n{}",
         lines.len(),
         lines.join("\n")
     )
@@ -1448,15 +1480,19 @@ fn vshot(arg: &str, app: &Arc<Mutex<App>>) -> String {
 
 fn vclick(arg: &str, app: &Arc<Mutex<App>>) -> String {
     let a = arg.trim();
-    let Some(n) = a.strip_prefix("@g").and_then(|x| x.parse::<usize>().ok()) else {
-        return "err 用法：vclick @g3".into();
+    let n = if let Some(x) = a.strip_prefix("@g").and_then(|x| x.parse::<usize>().ok()) {
+        x
+    } else if let Some(x) = ref_of(a) {
+        if x >= VGRID_BASE { x - VGRID_BASE + 1 } else { return "err vclick 需要网格编号 @e1001+".into() }
+    } else {
+        return "err 用法：vclick @e1001（或老的 @g1）".into();
     };
     let g = GRID.lock().unwrap();
     let Some(&(x, y)) = g.get(n.saturating_sub(1)) else {
-        return format!("err 没有 @g{n}（先 vshot）");
+        return format!("err 没有网格 {n}（先 vshot）");
     };
     drop(g);
-    click_xy(x, y, app, format!("网格 @g{n}"))
+    click_xy(x, y, app, format!("视觉格子 {n}"))
 }
 
 /// BMP 字节流。`dump_bmp` 与 HTTP 预览共用这份格式，避免两条路画出来的东西不一样。

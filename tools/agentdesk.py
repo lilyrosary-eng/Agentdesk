@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""AgentDesk 控制端。只做三件事：找 token、鉴权、发一行命令。
+"""AgentDesk 控制端。
 
 用法：
     from agentdesk import Desk
     d = Desk()                       # 自动找当前实例
     print(d.cmd("snapshot"))
     print(d.cmd("click @e3"))
+
+    # 一轮多条命令：复用一条连接，只握手一次
+    with Desk() as d:
+        for line in d.batch(["snapshot", "click @e2", "url"]):
+            print(line)
 
     # 命令行
     python3 tools/agentdesk.py snapshot
@@ -24,6 +29,29 @@ from pathlib import Path
 
 STATE = Path(os.environ.get("AGENTDESK_STATE", "/tmp/agentdesk"))
 END = "<END:agentdesk>"
+
+
+class Reply:
+    """统一回执：不管命令原本返回 ok/纯数据，agent 只看 kind 和 text。
+
+    print(reply) 仍然是原文，旧脚本不用改。
+    """
+
+    def __init__(self, text: str):
+        self.text = text.strip()
+        if self.text.startswith("err ") or self.text == "err":
+            self.kind = "err"
+        elif self.text.startswith("ok ") or self.text == "ok":
+            self.kind = "ok"
+        else:
+            self.kind = "data"
+        self.ok = self.kind != "err"
+
+    def __str__(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return f"<Reply {self.kind}: {self.text[:80]}>"
 
 
 def _endpoint() -> tuple[int, str]:
@@ -60,6 +88,8 @@ def _endpoint() -> tuple[int, str]:
 
 
 class Desk:
+    """单条 cmd() 保持"一次一连接"的老语义；with 块内复用连接。"""
+
     def __init__(self, port: int | None = None, token: str | None = None, timeout: float = 90.0):
         if port is None or token is None:
             p, t = _endpoint()
@@ -68,6 +98,9 @@ class Desk:
         self.port = port
         self.token = token
         self.timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._authed = False
 
     @staticmethod
     def _read_reply(s: socket.socket, buf: bytearray) -> str:
@@ -85,17 +118,56 @@ class Desk:
                 return "\n".join(lines)
             buf.extend(chunk)
 
-    def cmd(self, command: str) -> str:
-        """一条命令一次连接；按 END 标记精确取回执，不猜行数。"""
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
-        s.settimeout(self.timeout)
-        buf = bytearray()
+    def _ensure(self) -> socket.socket:
+        if self._sock is None:
+            self._sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            self._sock.settimeout(self.timeout)
+            self._buf = bytearray()
+            self._authed = False
+        return self._sock
+
+    def _send_one(self, command: str) -> str:
+        s = self._ensure()
+        s.sendall(f"{command}\n".encode())
+        return self._read_reply(s, self._buf)
+
+    def cmd(self, command: str) -> Reply:
+        """返回统一 Reply（kind=ok/data/err）；print 出来仍是原文。"""
+        if self._sock is not None:
+            return Reply(self._send_one(command))
+        s = self._ensure()
         try:
             s.sendall(f"auth {self.token}\n{command}\n".encode())
-            self._read_reply(s, buf)  # 握手回执
-            return self._read_reply(s, buf)
+            self._read_reply(s, self._buf)  # 握手回执
+            return Reply(self._read_reply(s, self._buf))
         finally:
-            s.close()
+            self.close()
+
+    def batch(self, commands: list[str]) -> list[Reply]:
+        """一条连接跑完所有命令，只握手一次。"""
+        s = self._ensure()
+        if not self._authed:
+            s.sendall(f"auth {self.token}\n".encode())
+            hello = self._read_reply(s, self._buf)
+            if "需要 auth" in hello:
+                raise RuntimeError(hello)
+            self._authed = True
+        return [Reply(self._send_one(c)) for c in commands]
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            finally:
+                self._sock = None
+                self._buf = bytearray()
+                self._authed = False
+
+    def __enter__(self) -> "Desk":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 if __name__ == "__main__":
