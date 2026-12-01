@@ -800,6 +800,33 @@ cargo build --release
 file:///tmp/ad_test.html | CLICKED:浏览器里打字
 ```
 
+**快照带状态**，一次就够 agent 判断要不要点，不用反复试：
+
+```
+@e1 input[text] "搜索框" 8,93 185x21 focus val=hello
+@e4 input[checkbox] "记住我" 342,95 13x13 unchecked
+```
+状态位：`disabled` / `checked` / `unchecked` / `expanded=..` / `focus` / `offscreen` / `val=..`。
+
+**`snapshot full`** 额外展开标题、label、列表项等结构节点（默认只给可交互的）。
+注意 `@eN` 只对**那一次**快照有效——`full` 会重新编号。
+
+**手工钉坐标**：`pin <x> <y> [标签]` 把一个屏幕上的点变成 `@eN`，之后照编号点。
+坐标是页面内 client 坐标，点击时走 `document.elementFromPoint`，所以钉在控件上就等价于点控件。
+
+**`goto <url>`** 会等到 `document.readyState == complete`（最多 12s）才返回标题，
+避免 agent 拿着上一页的编号就动手。
+
+**开销实测**（本地回环，取 5 次平均）：
+
+| 页面 | 快照耗时 | 输出 | 约 token |
+|---|---|---|---|
+| 4 个元素 | 3 ms | 184 字节 | ~61 |
+| 100 个按钮 | 9 ms | 4012 字节 | ~1337 |
+
+两点往返 + 页面内一次 `querySelectorAll`，成本基本线性；上限 150 个元素。
+"手工编号 + 按编号调用"并不重，重的是页面本身元素多——那是不可避免的信息量。
+
 浏览器跑在**虚拟桌面里**（`DISPLAY=:9x`），不是你的桌面。CDP 走
 `--remote-debugging-port=0`（真实端口写进 `DevToolsActivePort`），传输是手写的
 WebSocket，不引库；`snapshot` 的文本由页面里的 JS 拼好，Rust 只搬运字符串——

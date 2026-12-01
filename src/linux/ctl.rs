@@ -159,7 +159,9 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "read" => (read(app), false),
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
-        "snapshot" => (snapshot(app), false),
+        "snapshot" => (snapshot(arg == "full", app), false),
+        // 手工钉一个坐标："pin 120 340 登录按钮" → 拿到一个 @eN，之后照编号点
+        "pin" => (pin(arg, app), false),
         // 浏览器专属：打开页面 / 看当前地址
         "goto" => (goto(arg, app), false),
         "url" => (page_info(app), false),
@@ -251,11 +253,16 @@ fn tabs(app: &Arc<Mutex<App>>) -> String {
 
 /// 语义快照：把桌面读成"带编号的可点元素"。
 /// 输出刻意紧凑——每行一条，agent 直接照编号下手，不用猜坐标、不用看像素。
-fn snapshot(app: &Arc<Mutex<App>>) -> String {
+fn snapshot(full: bool, app: &Arc<Mutex<App>>) -> String {
     // 浏览器任务优先走 CDP：DOM 保证树是完整的，比 AT-SPI 靠谱得多
     if cdp_of(app).is_ok() {
         let _ = cdp_eval(app, super::cdp::JS_BOOT);
-        match cdp_eval(app, "window.__adCollect()") {
+        let expr = if full {
+            "window.__adCollect(true)"
+        } else {
+            "window.__adCollect(false)"
+        };
+        match cdp_eval(app, expr) {
             Ok(txt) => return format!("[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot\n{txt}"),
             Err(e) => return format!("err CDP 取页面失败：{e}"),
         }
@@ -300,6 +307,29 @@ fn snapshot(app: &Arc<Mutex<App>>) -> String {
     }
 }
 
+fn pin(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    let v: Vec<&str> = arg.split_whitespace().collect();
+    if v.len() < 2 {
+        return "err 用法：pin <x> <y> [标签]（坐标是页面内的 client 坐标）".into();
+    }
+    let (Ok(x), Ok(y)) = (v[0].parse::<i32>(), v[1].parse::<i32>()) else {
+        return "err 坐标必须是整数".into();
+    };
+    let label = v.get(2..).map(|s| s.join(" ")).unwrap_or_else(|| "手工坐标".into());
+    if cdp_of(app).is_err() {
+        return "err pin 只对浏览器任务有效".into();
+    }
+    let _ = cdp_eval(app, super::cdp::JS_BOOT);
+    let expr = format!(
+        "window.__adPin({x},{y},{})",
+        super::cdp::json_str(&label)
+    );
+    match cdp_eval(app, &expr) {
+        Ok(t) => format!("{t}（要看到它请重新 snapshot）"),
+        Err(e) => format!("err {e}"),
+    }
+}
+
 fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
     let url = unquote(arg);
     if url.is_empty() {
@@ -326,10 +356,24 @@ fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
     }
     let c = guard.as_mut().unwrap();
     let params = format!("{{\"url\":{}}}", super::cdp::json_str(&url));
-    match c.call("Page.navigate", &params) {
-        Ok(_) => format!("ok goto {url}"),
-        Err(e) => format!("err {e}"),
+    if let Err(e) = c.call("Page.navigate", &params) {
+        return format!("err {e}");
     }
+    drop(guard);
+    // 等页面真的加载完再返回：不然 agent 拿着上一页的 @eN 就动手了
+    let t0 = std::time::Instant::now();
+    loop {
+        match cdp_eval(app, "document.readyState") {
+            Ok(st) if st.contains("complete") => break,
+            _ => {}
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(12) {
+            return format!("ok goto {url}（12s 内没等到 complete，可能一直在加载）");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    let title = cdp_eval(app, "document.title").unwrap_or_default();
+    format!("ok goto {url} · {title}")
 }
 
 fn page_info(app: &Arc<Mutex<App>>) -> String {

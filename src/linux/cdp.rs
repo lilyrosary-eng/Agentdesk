@@ -271,39 +271,91 @@ fn extract_string(raw: &str, key: &str) -> Option<String> {
 /// 页面里注入的采集/操作函数。放在字符串里是为了"一次 evaluate 建好，后续只调用"。
 pub const JS_BOOT: &str = r#"
 (()=>{
-  const SEL='a,button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=menuitem],[role=combobox],[onclick],[contenteditable=true]';
+  const SEL='a,button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=checkbox],[role=radio],[role=menuitem],[role=combobox],[onclick],[contenteditable=true]';
+  const FULL=SEL+',h1,h2,h3,label,li,td,th,[role=heading],[role=row],[role=cell]';
   window.__ad = window.__ad || {refs:[]};
-  window.__adCollect = () => {
+
+  function labelOf(e){
+    for (const a of ['aria-label','title','alt','placeholder']) {
+      const v=e.getAttribute(a); if(v && v.trim()) return v.trim();
+    }
+    if (e.isContentEditable) return (e.innerText||'').trim();
+    // checkbox/radio 的 value 恒为 "on"，拿它当名字只会显示 "on"，没意义。
+    if (e.type==='checkbox' || e.type==='radio') {
+      const lab=e.closest('label');
+      return lab? lab.innerText.trim() : '';
+    }
+    if ('value' in e && e.value && e.tagName!=='BUTTON') return String(e.value);
+    return (e.innerText||e.textContent||'').trim();
+  }
+  function flagsOf(e){
+    const f=[];
+    if (e.disabled) f.push('disabled');
+    if (e.checked === true) f.push('checked');
+    else if (e.getAttribute && e.getAttribute('aria-checked')==='true') f.push('checked');
+    else if (e.type==='checkbox' || e.type==='radio' || e.getAttribute('role')==='checkbox') f.push('unchecked');
+    if (e.getAttribute && e.getAttribute('aria-expanded')) f.push('expanded='+e.getAttribute('aria-expanded'));
+    if (e===document.activeElement) f.push('focus');
+    const r=e.getBoundingClientRect();
+    if (r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth) f.push('offscreen');
+    const txt = ['text','search','email','password','url','tel','number'].includes(e.type) || e.tagName==='TEXTAREA';
+    if (txt && e.value) f.push('val='+String(e.value).slice(0,32).replace(/\s+/g,' '));
+    return f.length? ' '+f.join(' ') : '';
+  }
+  function pointOf(item){
+    if (item.__adXY) return {x:item.x,y:item.y,el:document.elementFromPoint(item.x,item.y)};
+    const e=item; e.scrollIntoView({block:'center'});
+    const r=e.getBoundingClientRect();
+    return {x:r.x+r.width/2,y:r.y+r.height/2,el:e};
+  }
+  function fire(p){
+    const e=p.el; if(!e) return 'err 那个坐标上没有元素';
+    const o={bubbles:true,cancelable:true,clientX:p.x,clientY:p.y};
+    e.dispatchEvent(new MouseEvent('mousedown',o));
+    e.dispatchEvent(new MouseEvent('mouseup',o));
+    e.dispatchEvent(new MouseEvent('click',o));
+    return 'ok 点了 '+(e.tagName?e.tagName.toLowerCase():'坐标');
+  }
+
+  window.__adCollect = (full) => {
     const out=[]; window.__ad.refs=[];
-    for (const e of document.querySelectorAll(SEL)) {
+    const sel=full?FULL:SEL;
+    for (const e of document.querySelectorAll(sel)) {
       const r=e.getBoundingClientRect();
       if (r.width<2 || r.height<2) continue;
       const st=getComputedStyle(e);
       if (st.visibility==='hidden' || st.display==='none' || st.opacity==='0') continue;
-      const nm=(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||e.getAttribute('title')||e.value||'').trim().replace(/\s+/g,' ').slice(0,48);
+      const nm=labelOf(e).replace(/\s+/g,' ').slice(0,48);
+      if (!full && !nm && !e.matches(SEL)) continue;
       window.__ad.refs.push(e);
       const tag=e.tagName.toLowerCase();
       const ty=e.type?('['+e.type+']'):'';
-      out.push('@e'+window.__ad.refs.length+' '+tag+ty+' "'+nm+'" '+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+(e.disabled?' [disabled]':''));
+      out.push('@e'+window.__ad.refs.length+' '+tag+ty+' "'+nm+'" '+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+flagsOf(e));
       if(out.length>=150) break;
+    }
+    // 手工钉住的坐标也算编号，排在后面
+    for (const p of (window.__adPins||[])) {
+      window.__ad.refs.push(p);
+      out.push('@e'+window.__ad.refs.length+' pin "'+p.label+'" '+p.x+','+p.y+' 1x1');
     }
     return out.length? out.join('\n') : '(页面上没有可交互元素)';
   };
+  window.__adPin = (x,y,label) => {
+    window.__adPins = window.__adPins || [];
+    window.__adPins.push({__adXY:true,x:Math.round(x),y:Math.round(y),label:String(label||'手工坐标')});
+    return 'ok 已钉 @e'+(window.__adPins.length + (window.__ad.refs?window.__ad.refs.length:0));
+  };
   window.__adClick = (n) => {
-    const e=window.__ad.refs[n-1]; if(!e) return 'err 没有 @e'+n;
-    e.scrollIntoView({block:'center'});
-    const r=e.getBoundingClientRect();
-    const o={bubbles:true,cancelable:true,clientX:r.x+r.width/2,clientY:r.y+r.height/2};
-    e.dispatchEvent(new MouseEvent('mousedown',o));
-    e.dispatchEvent(new MouseEvent('mouseup',o));
-    e.dispatchEvent(new MouseEvent('click',o));
-    return 'ok 点了 '+e.tagName.toLowerCase();
+    const it=window.__ad.refs[n-1]; if(!it) return 'err 没有 @e'+n+'（先 snapshot）';
+    return fire(pointOf(it));
   };
   window.__adType = (n,s) => {
-    const e=window.__ad.refs[n-1]; if(!e) return 'err 没有 @e'+n;
+    const it=window.__ad.refs[n-1]; if(!it) return 'err 没有 @e'+n+'（先 snapshot）';
+    let e = it.__adXY ? document.elementFromPoint(it.x,it.y) : it;
+    if(!e || !('value' in e) && !e.isContentEditable) return 'err @e'+n+' 不是输入框';
     e.focus();
     if (e.isContentEditable) { e.textContent=s; }
-    else if ('value' in e) { e.value=s; }
+    else { e.value=s; }
     e.dispatchEvent(new Event('input',{bubbles:true}));
     e.dispatchEvent(new Event('change',{bubbles:true}));
     return 'ok 输入了 '+s.length+' 字符';
