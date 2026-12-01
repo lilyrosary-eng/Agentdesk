@@ -817,6 +817,24 @@ file:///tmp/ad_test.html | CLICKED:浏览器里打字
 **`goto <url>`** 会等到 `document.readyState == complete`（最多 12s）才返回标题，
 避免 agent 拿着上一页的编号就动手。
 
+**增量观察** `snapshot diff` / `snapshot wait`：
+
+```
+> snapshot diff
+差异：新增 1 / 消失 0 / 变化 0（@eN 是本次快照的编号）
++ @e3 button[submit] "新按钮1" 270,8 63x25
+
+> snapshot wait        # 等到有变化才返回，最多 8s，实测 1.2s 返回
+```
+
+比较的"身份"是 标签+名字+位置大小，状态位单列——所以输入框里多打一个字报"变化"，
+不会被当成"删掉旧的又新增一个"。
+
+| 100 按钮页面 | 字节 |
+|---|---|
+| 整页快照 | 4012 |
+| 无变化的 diff | **35** |
+
 **开销实测**（本地回环，取 5 次平均）：
 
 | 页面 | 快照耗时 | 输出 | 约 token |

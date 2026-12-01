@@ -22,6 +22,8 @@ use crate::util::log;
 /// 最近一次 snapshot 的结果。`@eN` 就是这个表里的下标 +1。
 /// 和 agent-browser 一样：**引用只对那一次快照有效**，页面/界面变了要重新 snapshot。
 static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
+/// 上一次快照的正文（不含表头），用于 `snapshot diff`。
+static LAST_SNAP: Mutex<String> = Mutex::new(String::new());
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
@@ -159,7 +161,15 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "read" => (read(app), false),
         "state" => (state(app), false),
         "frame" => (frame(arg, app), false),
-        "snapshot" => (snapshot(arg == "full", app), false),
+        "snapshot" => {
+            let mode = arg.split_whitespace().next().unwrap_or("");
+            match mode {
+                "full" => (snapshot(false, true, app), false),
+                "diff" => (snap_diff(app), false),
+                "wait" => (snap_wait(app), false),
+                _ => (snapshot(false, false, app), false),
+            }
+        }
         // 手工钉一个坐标："pin 120 340 登录按钮" → 拿到一个 @eN，之后照编号点
         "pin" => (pin(arg, app), false),
         // 浏览器专属：打开页面 / 看当前地址
@@ -253,7 +263,7 @@ fn tabs(app: &Arc<Mutex<App>>) -> String {
 
 /// 语义快照：把桌面读成"带编号的可点元素"。
 /// 输出刻意紧凑——每行一条，agent 直接照编号下手，不用猜坐标、不用看像素。
-fn snapshot(full: bool, app: &Arc<Mutex<App>>) -> String {
+fn snapshot(record: bool, full: bool, app: &Arc<Mutex<App>>) -> String {
     // 浏览器任务优先走 CDP：DOM 保证树是完整的，比 AT-SPI 靠谱得多
     if cdp_of(app).is_ok() {
         let _ = cdp_eval(app, super::cdp::JS_BOOT);
@@ -263,7 +273,12 @@ fn snapshot(full: bool, app: &Arc<Mutex<App>>) -> String {
             "window.__adCollect(false)"
         };
         match cdp_eval(app, expr) {
-            Ok(txt) => return format!("[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot\n{txt}"),
+            Ok(txt) => {
+                if record {
+                    *LAST_SNAP.lock().unwrap() = txt.clone();
+                }
+                return format!("[页面语义] @eN 只对这次快照有效；界面变了要重新 snapshot\n{txt}");
+            }
             Err(e) => return format!("err CDP 取页面失败：{e}"),
         }
     }
@@ -381,6 +396,106 @@ fn page_info(app: &Arc<Mutex<App>>) -> String {
         Ok(t) => t,
         Err(e) => format!("err {e}"),
     }
+}
+
+/// 一行快照拆成"身份"和"状态"两部分。
+/// 身份 = 标签 + 名字 + 位置大小；状态 = disabled/val=/focus 这些。
+/// 这样输入框里多打一个字，只报"变化"，不会被当成"删掉旧的又新增一个"。
+fn snap_line(line: &str) -> Option<(String, String, String)> {
+    let t = line.strip_prefix('@')?;
+    let (idx, rest) = t.split_once(' ')?;
+    let (left, after) = rest.split_once('"')?;
+    let (name, tail) = after.split_once('"')?;
+    let tokens: Vec<&str> = tail.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let id = format!("{}|{}|{} {}", left.trim(), name, tokens[0], tokens[1]);
+    Some((idx.to_string(), id, tokens[2..].join(" ")))
+}
+
+fn collect_now(app: &Arc<Mutex<App>>) -> Result<String, String> {
+    if cdp_of(app).is_err() {
+        return Err("diff 目前只对浏览器任务有效".into());
+    }
+    let _ = cdp_eval(app, super::cdp::JS_BOOT);
+    cdp_eval(app, "window.__adCollect(false)")
+}
+
+/// 只输出两次快照之间的增量：agent 循环里高频观察用，token 从整页的 1300 降到几十。
+fn snap_diff(app: &Arc<Mutex<App>>) -> String {
+    let now = match collect_now(app) {
+        Ok(t) => t,
+        Err(e) => return format!("err {e}"),
+    };
+    let prev = LAST_SNAP.lock().unwrap().clone();
+    *LAST_SNAP.lock().unwrap() = now.clone();
+    if prev.is_empty() {
+        return format!("基线已记录（{} 行）。下一次 diff 才有增量。", now.lines().count());
+    }
+    let mut old: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    for l in prev.lines() {
+        if let Some((idx, id, st)) = snap_line(l) {
+            old.insert(id, (idx, st));
+        }
+    }
+    let mut new: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    for l in now.lines() {
+        if let Some((idx, id, st)) = snap_line(l) {
+            new.insert(id, (idx, st));
+        }
+    }
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for l in now.lines() {
+        let Some((idx, id, st)) = snap_line(l) else { continue };
+        match old.get(&id) {
+            None => added.push(l.to_string()),
+            Some((_, oldst)) if oldst != &st => {
+                changed.push(format!("{l}   ← 之前 [{oldst}]"));
+            }
+            Some(_) => {}
+        }
+        let _ = idx;
+    }
+    for l in prev.lines() {
+        let Some((_, id, _)) = snap_line(l) else { continue };
+        if !new.contains_key(&id) {
+            removed.push(l.to_string());
+        }
+    }
+    let mut out = format!(
+        "差异：新增 {} / 消失 {} / 变化 {}（@eN 是本次快照的编号）",
+        added.len(),
+        removed.len(),
+        changed.len()
+    );
+    for l in added {
+        out.push_str(&format!("\n+ {l}"));
+    }
+    for l in removed {
+        out.push_str(&format!("\n- {l}"));
+    }
+    for l in changed {
+        out.push_str(&format!("\n~ {l}"));
+    }
+    out
+}
+
+/// 等到页面出现增量（最多 8 秒）再返回 diff。给 agent 循环用。
+fn snap_wait(app: &Arc<Mutex<App>>) -> String {
+    let t0 = std::time::Instant::now();
+    let mut n = 0usize;
+    while t0.elapsed() < std::time::Duration::from_secs(8) {
+        let r = snap_diff(app);
+        if !r.starts_with("差异：新增 0 / 消失 0 / 变化 0") {
+            return r;
+        }
+        n += 1;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    format!("8s 内没有变化（比较了 {n} 次）")
 }
 
 fn ref_of(arg: &str) -> Option<usize> {
