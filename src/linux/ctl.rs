@@ -24,6 +24,8 @@ use crate::util::log;
 static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
 /// 上一次快照的正文（不含表头），用于 `snapshot diff`。
 static LAST_SNAP: Mutex<String> = Mutex::new(String::new());
+/// 危险动作策略：0=off 全放行，1=warn 拦下但可 `click!` 强制，2=block 一律拒绝。
+static POLICY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
@@ -154,7 +156,8 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
             }
             Err(_) => ("err 用法：use <任务号>".into(), false),
         },
-        "click" => (click(arg, app), false),
+        "click" => (click(arg, false, app), false),
+        "click!" => (click(arg, true, app), false),
         "type" => (type_text(arg, app), false),
         "key" => (key(arg, app), false),
         "windows" => (windows(app), false),
@@ -172,6 +175,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         }
         // 手工钉一个坐标："pin 120 340 登录按钮" → 拿到一个 @eN，之后照编号点
         "pin" => (pin(arg, app), false),
+        "policy" => (set_policy(arg), false),
         // 等到某个名字出现再点：把 wait→diff→click 合成一步，编号不会过期
         "click_when" => (click_when(arg, app), false),
         // 浏览器专属：打开页面 / 看当前地址
@@ -527,6 +531,9 @@ fn click_when(needle: &str, app: &Arc<Mutex<App>>) -> String {
                 .and_then(|x| x.strip_prefix('e'))
                 .and_then(|x| x.parse::<usize>().ok());
             if let Some(n) = n {
+                if let Some(reason) = guard(app, n, false) {
+                    return reason;
+                }
                 return match cdp_eval(app, &format!("window.__adClick({n})")) {
                     Ok(r) => format!("{r}（等了 {}ms，试了 {tries} 次）", t0.elapsed().as_millis()),
                     Err(e) => format!("err 点到但失败：{e}"),
@@ -563,7 +570,50 @@ fn focus_el(arg: &str, _app: &Arc<Mutex<App>>) -> String {
     }
 }
 
-fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
+/// 危险动作检查。返回 Some(拒绝原因) 表示不该执行。
+/// 策略管家在 ctl 进程里，判定交给页面（它有真实文本），两边不重复实现关键词表。
+fn guard(app: &Arc<Mutex<App>>, n: usize, force: bool) -> Option<String> {
+    let mode = POLICY.load(std::sync::atomic::Ordering::Relaxed);
+    if mode == 0 {
+        return None;
+    }
+    if cdp_of(app).is_err() {
+        return None;
+    }
+    let _ = cdp_eval(app, super::cdp::JS_BOOT);
+    let r = cdp_eval(app, &format!("window.__adGuard({n})")).unwrap_or_default();
+    if !r.starts_with("危险:") {
+        return None;
+    }
+    if mode == 2 {
+        return Some(format!("err 危险动作已被策略拒绝：{r}（policy block）"));
+    }
+    if force {
+        log(&format!("[policy] 用户强制放行危险动作 @e{n}：{r}"));
+        return None;
+    }
+    Some(format!(
+        "err 危险动作被拦截：{r}。确认要继续就用 click! @e{n}，或 policy off"
+    ))
+}
+
+fn set_policy(arg: &str) -> String {
+    let m = match arg.trim() {
+        "" => {
+            let v = POLICY.load(std::sync::atomic::Ordering::Relaxed);
+            return format!("当前策略 {}（off=放行 / warn=拦下可强制 / block=一律拒绝）", ["off", "warn", "block"][v]);
+        }
+        "off" => 0,
+        "warn" => 1,
+        "block" => 2,
+        _ => return "err 用法：policy [off|warn|block]".into(),
+    };
+    POLICY.store(m, std::sync::atomic::Ordering::Relaxed);
+    log(&format!("[policy] 危险动作策略改为 {}", ["off", "warn", "block"][m]));
+    format!("ok policy {}", ["off", "warn", "block"][m])
+}
+
+fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
     // 语义点击：click @e3 —— 按元素身份下手，不碰坐标
     if arg.trim().starts_with('@') {
         let Some(n) = ref_of(arg) else {
@@ -572,6 +622,9 @@ fn click(arg: &str, app: &Arc<Mutex<App>>) -> String {
         // 浏览器任务：@eN 是页面里 __ad.refs 的下标，直接让页面自己点，
         // 不查 REFS（那是 a11y 的表，两套编号别混）
         if cdp_of(app).is_ok() {
+            if let Some(reason) = guard(app, n, force) {
+                return reason;
+            }
             let _ = cdp_eval(app, super::cdp::JS_BOOT);
             return match cdp_eval(app, &format!("window.__adClick({n})")) {
                 Ok(t) => t,

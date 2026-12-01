@@ -817,6 +817,22 @@ file:///tmp/ad_test.html | CLICKED:浏览器里打字
 **`click_when <元素名字的一部分>`** 把 `wait → diff → click` 合成一步：
 编号从采集到点击之间不会过期。实测 1.6s 等到动态出现的按钮并点中，页面标题变成 `NEW_CLICKED`。
 
+**危险动作策略**（`policy`）：
+
+```
+> policy
+当前策略 warn（off=放行 / warn=拦下可强制 / block=一律拒绝）
+> click @e3                 # 名字里有"删除所有数据"
+err 危险动作被拦截：危险:删除。确认要继续就用 click! @e3，或 policy off
+> click! @e3                # 显式强制，放行并记录日志
+ok 点了 button
+> policy block              # 连 click! 也拒绝
+```
+
+判定在页面里做（它有真实文本），关键词只覆盖"明确不可逆"的动作
+（删除/清空/支付/下单/注销/格式化/permanently…，不含普通的"确认/提交"）。
+`click_when` 同样受约束。
+
 **进程组回收**：Chromium 会再起十几个 renderer/GPU 子进程。以前只杀直接 child，
 实测留下了 **31 个 msedge 孤儿**；现在每个子进程独占进程组（`process_group(0)`），
 退出时对 `-pgid` 发 TERM+KILL。实测 14 个 msedge → `pkill agentdesk` 后 0 个。

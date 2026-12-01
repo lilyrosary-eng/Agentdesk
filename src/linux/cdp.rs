@@ -345,6 +345,15 @@ pub const JS_BOOT: &str = r#"
     window.__adPins.push({__adXY:true,x:Math.round(x),y:Math.round(y),label:String(label||'手工坐标')});
     return 'ok 已钉 @e'+(window.__adPins.length + (window.__ad.refs?window.__ad.refs.length:0));
   };
+  // 危险动作指纹：只拦"明确不可逆"的词，不拦普通的"确认/提交"。
+  window.__adGuard = (n) => {
+    const it=window.__ad.refs[n-1]; if(!it || it.__adXY) return 'ok';
+    const nm=((it.innerText||'')+' '+(it.getAttribute('aria-label')||'')+' '+(it.title||'')+' '+(it.id||'')).toLowerCase();
+    const keys=['删除','移除','清空','支付','付款','购买','下单','提交订单','注销','重置','格式化','永久删除','不可逆',
+                'delete','remove','purge','erase','pay now','purchase','checkout','place order','format disk','permanently'];
+    const hit=keys.filter(k=>nm.includes(k));
+    return hit.length? ('危险:'+hit.join(',')) : 'ok';
+  };
   window.__adClick = (n) => {
     const it=window.__ad.refs[n-1]; if(!it) return 'err 没有 @e'+n+'（先 snapshot）';
     return fire(pointOf(it));
