@@ -30,6 +30,8 @@ pub struct Cdp {
     stream: TcpStream,
     next_id: u64,
     pub net: Vec<NetEvent>,
+    /// Runtime.exceptionThrown：点了之后页面报错，必须让 agent 看见
+    pub exceptions: Vec<String>,
 }
 
 impl Cdp {
@@ -50,10 +52,12 @@ impl Cdp {
             stream,
             next_id: 1,
             net: Vec::new(),
+            exceptions: Vec::new(),
         };
         cdp.handshake(&ws_path)?;
         // 打开网络记录：之后每一次点击引发的请求都能查到
         let _ = cdp.call("Network.enable", "{}");
+        let _ = cdp.call("Runtime.enable", "{}");
         Ok(cdp)
     }
 
@@ -176,6 +180,18 @@ impl Cdp {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
             return;
         };
+        if v.get("method").and_then(|x| x.as_str()) == Some("Runtime.exceptionThrown") {
+            let d = &v["params"]["exceptionDetails"];
+            let text = d["text"].as_str().unwrap_or("");
+            let desc = d["exception"]["description"].as_str().unwrap_or(text);
+            if !desc.is_empty() {
+                self.exceptions.push(desc.chars().take(200).collect());
+                if self.exceptions.len() > 30 {
+                    self.exceptions.remove(0);
+                }
+            }
+            return;
+        }
         let Some(method) = v.get("method").and_then(|x| x.as_str()) else {
             return;
         };
@@ -291,6 +307,11 @@ impl Cdp {
             }
         })
         .to_string()
+    }
+
+    /// 取走新异常（取完清空），点击反馈用
+    pub fn take_exceptions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.exceptions)
     }
 
     pub fn net_clear(&mut self) {

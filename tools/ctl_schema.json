@@ -132,6 +132,13 @@
       "name": "allow",
       "args": "[域名...|reset]",
       "desc": "goto 域名白名单，空=不限制"
+    },
+    {
+      "name": "help",
+      "args": "[命令]",
+      "desc": "工具内自描述：无参列命令表，带参给参数说明"
     }
-  ]
+  ],
+  "framing": "每条回执以 <END:agentdesk> 行结束；首行 auth 握手也有结束标记",
+  "discovery": "/tmp/agentdesk/current.json（pid/port/token/session/dir，权限 600）"
 }

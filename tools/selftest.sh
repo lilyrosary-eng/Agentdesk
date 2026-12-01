@@ -49,11 +49,22 @@ PORT=int(os.environ.get("AD_PORT","47821"))
 def raw(lines):
     s=socket.create_connection(("127.0.0.1",PORT),3); s.settimeout(4)
     s.sendall(("".join(x+"\n" for x in lines)).encode()); d=b''
-    while d.count(b'\n')<2:
+    while b'<END:agentdesk>' not in d:
         x=s.recv(300)
         if not x: break
         d+=x
-    s.close(); return d.decode().strip()
+    parts=d.decode().strip().split('<END:agentdesk>')
+    first=parts[0].strip()
+    if '需要 auth' in first:
+        s.close(); return first
+    if not any(x.startswith('auth ') for x in lines):
+        s.close(); return first
+    while d.count(b'<END:agentdesk>')<2:
+        x=s.recv(300)
+        if not x: break
+        d+=x
+    s.close()
+    return d.decode().strip().split('<END:agentdesk>')[1].strip()
 assert 'auth' in raw(["state"]), "无 token 没被拒"
 assert 'auth' in raw(["auth deadbeef","state"]), "错 token 没被拒"
 ok=raw(["auth "+tok,"state"])
@@ -96,11 +107,11 @@ for i in $(seq 1 60); do
 import socket,sys,os
 s=socket.create_connection(("127.0.0.1",int(os.environ.get("AD_PORT","47821"))),3); s.settimeout(5)
 s.sendall(("auth "+sys.argv[1]+"\nsnapshot\n").encode()); d=b''
-while d.count(b'\n')<2:
+while d.count(b'<END:agentdesk>')<2:
     x=s.recv(16384)
     if not x: break
     d+=x
-s.close(); print(d.decode())
+s.close(); print(d.decode().strip().split('<END:agentdesk>')[1].strip())
 PY
 )
   echo "$R" | grep -q '@e' && break
@@ -115,23 +126,23 @@ PORT=int(os.environ.get("AD_PORT","47821"))
 def cmd(c):
     s=socket.create_connection(("127.0.0.1",PORT),3); s.settimeout(30)
     s.sendall(("auth "+tok+"\n"+c+"\n").encode()); d=b''
-    while d.count(b'\n')<2:
+    while d.count(b'<END:agentdesk>')<2:
         x=s.recv(16384)
         if not x: break
         d+=x
-    s.close(); return '\n'.join(d.decode().strip().split('\n')[1:])
+    s.close(); return d.decode().strip().split('<END:agentdesk>')[1].strip()
 assert 'val=' in cmd("typev @e1 hello"), "typev 没返回状态变化"
 assert '危险' in cmd("click @e3"), "危险动作没被拦"
 snap_now = cmd("snapshot")
 import re
 ctr = [m for l in snap_now.splitlines() if "计数" in l for m in re.findall(r"@e\d+", l)]
 assert ctr, "没找到计数按钮: " + snap_now[:300]
-assert 'ok' in cmd("click " + ctr[0]), "点击命令失败"
+r1 = cmd("click " + ctr[0])
+assert 'ok' in r1 and 'title=N1' in r1, "一次 click 没恰好一次事件或没反馈: " + r1
 time.sleep(0.2)
-assert 'N1' in cmd("url"), "一次 click 没产生恰好一次事件（标题不是 N1）"
-cmd("click " + ctr[0])
-time.sleep(0.2)
-assert 'N2' in cmd("url"), "第二次点击应只加一次（标题不是 N2）"
+assert 'N1' in cmd("url"), "标题不是 N1"
+r2 = cmd("click " + ctr[0])
+assert 'title=N2' in r2, "第二次点击应只加一次: " + r2
 d=cmd("snapshot")
 assert d.count('@e')>=3
 d2=cmd("snapshot")

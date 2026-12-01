@@ -24,6 +24,9 @@ use crate::util::log;
 static REFS: Mutex<Vec<El>> = Mutex::new(Vec::new());
 /// 视觉网格：vshot 生成，vclick 用编号点格子中心。非浏览器应用的兜底通道。
 static GRID: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+/// 任务世代：每次 `use` 递增。编号必须带上当前世代，否则跨任务点错元素。
+static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SNAP_EPOCH: Mutex<u64> = Mutex::new(0);
 /// 上一次快照的正文（不含表头），用于 `snapshot diff`。
 static LAST_SNAP: Mutex<String> = Mutex::new(String::new());
 /// 危险动作策略：0=off 全放行，1=warn 拦下但可 `click!` 强制，2=block 一律拒绝。
@@ -35,6 +38,9 @@ static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// 同时活着的连接上限。没有上限时，本机任意进程随手开几千条连接就能把线程吃光。
 const MAX_CONN: usize = 8;
+
+/// 回执结束标记。客户端读到以它开头的行就知道这条命令回执完整了。
+pub const END_MARK: &str = "<END:agentdesk>";
 
 static ACTUAL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
@@ -93,8 +99,35 @@ pub fn serve(app: Arc<Mutex<App>>) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600));
     }
+    // 固定入口：客户端不用按 mtime 猜实例，直接读这个文件
+    let entry = serde_json::json!({
+        "pid": who,
+        "port": used,
+        "token": token,
+        "session": crate::util::session(),
+        "dir": crate::util::session_dir().display().to_string(),
+    });
+    let entry_path = dir.join("current.json");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&entry_path)
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &entry_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
+        use std::io::Write as _;
+        let _ = write!(f, "{entry}");
+    }
     log(&format!(
-        "[ctl] 就绪 tcp://{addr}，首行需发 `auth {token}`（token 文件 {}，权限 600）",
+        "[ctl] 就绪 tcp://{addr}，首行需发 `auth {token}`（入口 {}，token 文件 {}，权限 600）",
+        entry_path.display(),
         token_file.display()
     ));
 
@@ -164,11 +197,13 @@ fn handle(stream: TcpStream, app: Arc<Mutex<App>>, token: &str) {
     let supplied = first.strip_prefix("auth ").unwrap_or(first);
     if supplied != token {
         let _ = out.write_all("err 需要 auth <token>；token 在启动日志或 /tmp/agentdesk/ctl_token_<pid>.txt\n".as_bytes());
+        let _ = write!(out, "{END_MARK}\n");
         let _ = out.flush();
         log(&format!("[ctl] 拒绝未授权连接 {peer}"));
         return;
     }
     let _ = out.write_all(b"ok authenticated\n");
+    let _ = write!(out, "{END_MARK}\n");
     let _ = out.flush();
 
     loop {
@@ -202,7 +237,12 @@ fn handle(stream: TcpStream, app: Arc<Mutex<App>>, token: &str) {
         {
             let _ = writeln!(f, "{line}");
         }
-        if writeln!(out, "{resp}").is_err() || out.flush().is_err() {
+        // 帧边界：每条回执末尾加结束标记。之前客户端靠"凑够两行换行"或等连接关闭
+        // 判断读完，多行回执（snapshot/trace）反复读错。标记让客户端能精确截断。
+        if writeln!(out, "{resp}").is_err()
+            || write!(out, "{END_MARK}\n").is_err()
+            || out.flush().is_err()
+        {
             break;
         }
         if close {
@@ -237,7 +277,12 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
                     let label = a.tasks[n - 1].label.clone();
                     drop(a);
                     set_active(n - 1);
-                    (format!("ok use {n}（{label}）"), false)
+                    // 任务一换，所有 @eN/@gN/diff 基线立刻作废。不清就会静默点到别的任务。
+                    let e = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    REFS.lock().unwrap().clear();
+                    GRID.lock().unwrap().clear();
+                    *LAST_SNAP.lock().unwrap() = String::new();
+                    (format!("ok use {n}（{label}），编号已失效，请重新 snapshot（世代 {e}）"), false)
                 } else {
                     (format!("err 任务号越界：{n}（共 {} 个）", a.tasks.len()), false)
                 }
@@ -261,6 +306,7 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
         "netclear" => (net_clear(app), false),
         "har" => (har_export(arg, app), false),
         "session" => (session_info(app), false),
+        "help" => (help(arg), false),
         "allow" => (allow_hosts(arg), false),
         "replay" => (replay(arg, app), false),
         "type" => (type_text(arg, app), false),
@@ -393,6 +439,7 @@ fn snapshot(record: bool, full: bool, app: &Arc<Mutex<App>>) -> String {
             Ok(txt) => {
                 if record {
                     *LAST_SNAP.lock().unwrap() = txt.clone();
+                    *SNAP_EPOCH.lock().unwrap() = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
                 }
                 return format!("[页面语义] @eN 跨快照稳定；[fN] 是 frame 号（0=主文档）\n{txt}");
             }
@@ -767,7 +814,11 @@ fn click_when(needle: &str, app: &Arc<Mutex<App>>) -> String {
                     return reason;
                 }
                 return match cdp_eval(app, &format!("window.__adClick({n})")) {
-                    Ok(r) => format!("{r}（等了 {}ms，试了 {tries} 次）", t0.elapsed().as_millis()),
+                    Ok(r) => format!(
+                        "{r}（等了 {}ms，试了 {tries} 次）{}",
+                        t0.elapsed().as_millis(),
+                        click_feedback(app)
+                    ),
                     Err(e) => format!("err 点到但失败：{e}"),
                 };
             }
@@ -925,6 +976,53 @@ fn session_info(app: &Arc<Mutex<App>>) -> String {
     )
 }
 
+/// 自描述：工具内就能查命令，不用去翻 README/schema。
+fn help(arg: &str) -> String {
+    const CMDS: &[(&str, &str, &str)] = &[
+        ("tabs", "", "列出任务（* = 当前）"),
+        ("use", "<N>", "切到第 N 个任务；切换后所有 @eN 失效"),
+        ("state", "", "任务、显示号、PiP 尺寸、光标"),
+        ("session", "", "会话名、实际端口、私有目录"),
+        ("snapshot", "[full|diff|wait|ax]", "可交互树；@eN 跨快照稳定"),
+        ("click", "@eN", "点元素；危险动作会被拦"),
+        ("click!", "@eN", "强制点危险动作（记日志）"),
+        ("click_when", "名字片段", "等到元素出现再点，编号不过期"),
+        ("type", "@eN 文本", "填入输入框（支持中文）"),
+        ("clickv / typev", "@eN ...", "动作后自动 diff"),
+        ("fill", "@e1 值 | @e2 值", "批量填表"),
+        ("pin", "x y [标签]", "把页面内坐标钉成 @eN"),
+        ("goto", "url", "导航并等加载完（受 allow 白名单约束）"),
+        ("url", "", "当前地址 | 标题"),
+        ("net / netclear", "[条数]", "网络请求与状态；netclear 清空"),
+        ("har", "路径", "导出 HAR 1.2"),
+        ("trace", "[条数]", "命令与回执轨迹"),
+        ("replay", "命令文件", "逐行重放（仍走策略）"),
+        ("policy", "[off|warn|block|readonly]", "危险动作策略，默认 warn"),
+        ("allow", "[域名...|reset]", "goto 白名单，空=不限制"),
+        ("vshot", "[列 行]", "视觉网格；给有内容的格子编号 @gN"),
+        ("vclick", "@gN", "点视觉网格格子中心"),
+        ("fctx", "<frame号|reset>", "只看某个 frame 的快照"),
+        ("frame", "[标签]", "存帧图片到会话目录"),
+        ("show / hide", "", "显示/收起 PiP"),
+        ("quit", "", "退出并还原会话"),
+        ("help", "[命令]", "本帮助"),
+    ];
+    let q = arg.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        let mut out = String::from("命令表（help <命令> 看参数）：");
+        for (n, a, d) in CMDS {
+            out.push_str(&format!("\n{n:<20} {a:<28} {d}"));
+        }
+        return out;
+    }
+    for (n, a, d) in CMDS {
+        if n.split('/').any(|x| x.trim() == q) {
+            return format!("{n} {a}\n  {d}");
+        }
+    }
+    format!("err 没有命令 `{arg}`（help 看全部）")
+}
+
 fn ref_of(arg: &str) -> Option<usize> {
     let t = arg.trim();
     let t = t.strip_prefix('@').unwrap_or(t);
@@ -977,6 +1075,46 @@ fn guard(app: &Arc<Mutex<App>>, n: usize, force: bool) -> Option<String> {
     ))
 }
 
+/// 编号是否属于上一个任务。返回 Some(错误) 表示必须先重新 snapshot。
+fn stale_ref_error() -> Option<String> {
+    let cur = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let snap = *SNAP_EPOCH.lock().unwrap();
+    if snap == cur {
+        None
+    } else {
+        Some(format!(
+            "err @eN 属于上一个任务（快照世代 {snap}，当前 {cur}）；请重新 snapshot"
+        ))
+    }
+}
+
+/// 点击之后告诉 agent 发生了什么。之前只回"ok 点了 button"，
+/// 页面有没有反应、有没有报错全靠 agent 自己再发一条命令查。
+fn click_feedback(app: &Arc<Mutex<App>>) -> String {
+    if cdp_of(app).is_err() {
+        return String::new();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let mut out = String::new();
+    let state = cdp_eval(app, "[location.href,document.title].join('\\u0001')")
+        .unwrap_or_default();
+    let parts: Vec<&str> = state.split('\u{1}').collect();
+    if parts.len() >= 2 {
+        out.push_str(&format!("\n  → url={} | title={}", parts[0], parts[1]));
+    }
+    // 异常事件是异步推的，再走一次往返排空
+    let _ = cdp_eval(app, "1");
+    if let Ok(cell) = cdp_of(app) {
+        let mut g = cell.lock().unwrap();
+        if let Some(c) = g.as_mut() {
+            for e in c.take_exceptions() {
+                out.push_str(&format!("\n  ! JS 异常: {}", e.lines().next().unwrap_or("")));
+            }
+        }
+    }
+    out
+}
+
 fn set_policy(arg: &str) -> String {
     let m = match arg.trim() {
         "" => {
@@ -997,6 +1135,9 @@ fn set_policy(arg: &str) -> String {
 fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
     // 语义点击：click @e3 —— 按元素身份下手，不碰坐标
     if arg.trim().starts_with('@') {
+        if let Some(e) = stale_ref_error() {
+            return e;
+        }
         let Some(n) = ref_of(arg) else {
             return "err 用法：click @e3".into();
         };
@@ -1008,7 +1149,7 @@ fn click(arg: &str, force: bool, app: &Arc<Mutex<App>>) -> String {
             }
             let _ = cdp_eval(app, super::cdp::JS_BOOT);
             return match cdp_eval(app, &format!("window.__adClick({n})")) {
-                Ok(t) => t,
+                Ok(t) => format!("{t}{}", click_feedback(app)),
                 Err(e) => format!("err CDP 点击失败：{e}"),
             };
         }

@@ -895,6 +895,18 @@ agent 按编号点格子中心。任何 X11 应用都能"指哪打哪"。
 **权限分级** `policy readonly` + `allow <域名...>`：readonly 在 dispatch 最外层拦下所有
 动作类命令（只留观察），白名单限制 `goto` 的目标域名。空白名单=不限制。
 
+**点击反馈**：`click` 的回执现在直接带后果，不用再发一条 `url`：
+
+```
+ok 点了 button
+  → url=file:///tmp/ad_fb.html | title=CLICKED_OK
+  ! JS 异常: Error: boom        ← 页面抛异常时才有
+```
+
+**协议帧边界**：每条回执以 `<END:agentdesk>` 行结束，客户端不用靠"凑够两行换行"猜。
+
+**自描述**：`help` 列全部命令，`help snapshot` 给参数——工具内就能查，不用翻 README。
+
 **动作后自动验证**：`clickv @eN` / `typev @eN 文本` = 动作 + 立刻 diff，
 不再需要 agent 自己发第二条命令。实测输入后返回 `~ @e1 ... focus val=王五 ← 之前 []`。
 
