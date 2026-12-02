@@ -288,14 +288,32 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
                     return None;
                 }
-                Some((s.seq, s.w, s.h, s.data.clone()))
+                let age_ms = if s.frame_ms == 0 {
+                    0
+                } else {
+                    unsafe { crate::win::GetTickCount64() }.saturating_sub(s.frame_ms)
+                };
+                // 同 state()：抓帧线程休眠时不会刷新 s.alive，这里即时 IsWindow 兜底，
+                // 否则目标刚退出那一秒 frame 仍会 ok + 旧帧。
+                let win_alive =
+                    s.hwnd != 0 && unsafe { crate::win::IsWindow(s.hwnd as crate::win::HWND) } != 0;
+                Some((s.seq, s.w, s.h, s.data.clone(), s.alive && win_alive, age_ms))
             });
+            // 【2026-12-02 修】目标已退出（桌面无可见窗口）时，哪怕还有旧像素也直接报错。
+            // 旧行为是 ok + "复用上一帧"，agent 会对着 8 秒前的死帧继续决策/点击，全部点空
+            // 却每条都回 ok —— 对控制型工具是最危险的默认。
+            if let Some(Some((_, _, _, _, false, _))) = &snap {
+                return (
+                    "err target_gone：目标桌面无可见窗口（旧帧仅留取证，不再当新帧返回）".into(),
+                    false,
+                );
+            }
             let t_save = std::time::Instant::now();
-            let got = snap.flatten().and_then(|(seq, w, h, data)| {
+            let got = snap.flatten().and_then(|(seq, w, h, data, alive, age_ms)| {
                 let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
                 crate::thumb::save_bmp(&path, w as i32, h as i32, &data)
                     .ok()
-                    .map(|_| (path, seq, w, h))
+                    .map(|_| (path, seq, w, h, alive, age_ms))
             });
             let save_ms = t_save.elapsed().as_millis();
             if wait_ms + save_ms > 800 {
@@ -307,14 +325,19 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             // with_app 返回 Option<Option<T>>（外层=有没有 App，内层=闭包里有没有取到东西），
             // 上面已经 flatten 过一次，这里 got 就是 Option<(path,seq,w,h)>。
             match got {
-                Some((p, seq, w, h)) => (
-                    format!(
-                        "ok frame {} ({w}x{h} seq={seq}{})",
-                        p.display(),
-                        if fresh { "" } else { " 复用上一帧(未等到新帧)" }
-                    ),
-                    false,
-                ),
+                Some((p, seq, w, h, _alive, age_ms)) => {
+                    // stale/age_ms 让调用方自己判断"画面是不是真的在动"：
+                    // 旧回执只说"复用上一帧"，不说是 50ms 前还是 8 秒前。
+                    let stale = if fresh { 0 } else { 1 };
+                    (
+                        format!(
+                            "ok frame {} ({w}x{h} seq={seq} stale={stale} age_ms={age_ms}{})",
+                            p.display(),
+                            if fresh { "" } else { " 复用上一帧(未等到新帧)" }
+                        ),
+                        false,
+                    )
+                }
                 None => ("err frame 取不到（没有活动任务，或还没出第一帧）".into(), false),
             }
         }
@@ -375,6 +398,8 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                     park_offscreen(pip);
                 } else {
                     place_clear_of_user(pip);
+                    // 位置摆好后再处理 Z 序：插到前台窗口下方，不做"盖住用户一切窗口"的那一层。
+                    sink_below_foreground(pip);
                 }
                 // 立刻叫醒抓帧线程跑一轮：后端切换（PrintWindow ↔ DWM 缩略图）发生在抓帧线程里，
                 // 它可能正处在 IDLE_MS/OFF_MS 的休眠中，不唤醒的话 `state` 会滞后 1~2 秒
@@ -533,6 +558,47 @@ fn park_offscreen(pip: HWND) {
         let ok = SetWindowPos(pip, std::ptr::null_mut(), x, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         crate::util::log(&format!(
             "[ctl] show off：窗口 {w}x{h} 移到 ({x},0)（虚拟屏左边界 {vx}）→ {}",
+            if ok != 0 { "成功" } else { "失败" }
+        ));
+    }
+}
+
+/// 把 PiP 插到"当前前台窗口"的**下方**（Z 序），让它可见但不盖住用户正在用的窗口。
+///
+/// 动机（用户原话）："虚拟桌面窗口会出现在所有窗口之上，即使不是抢前台，但这也挺烦的"。
+/// 顶层窗口一旦显示就天然处于 Z 序顶端，因此会盖住用户的一切窗口。
+///
+/// 不用 `HWND_BOTTOM`：用户已明确否决"沉底 = 假后台"。这里只是把它插到前台窗口下面，
+/// 它仍是正常 Z 序里的窗口（Alt-Tab 能切到、点它就能升上来），只是不挡当前工作。
+///
+/// 前台是桌面/任务栏时不插（否则会被桌面盖住，变成"假消失"）。
+/// `AGENTDESK_SHOW_TOPMOST=1` 跳过本步（诊断/录屏时要它一直待在最上面）。
+fn sink_below_foreground(pip: HWND) {
+    if std::env::var("AGENTDESK_SHOW_TOPMOST").as_deref() == Ok("1") {
+        crate::util::log("[ctl] show：AGENTDESK_SHOW_TOPMOST=1，保持 Z 序顶端");
+        return;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg == pip {
+            crate::util::log("[ctl] show：没有前台窗口（或前台就是自己），Z 序不动");
+            return;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let cls = String::from_utf16_lossy(&buf[..n]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            crate::util::log(&format!("[ctl] show：前台是桌面/任务栏（{cls}），不动 Z 序"));
+            return;
+        }
+        // hWndInsertAfter = fg → pip 排在 fg 之后，也就是它的下方。
+        let ok = SetWindowPos(pip, fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        crate::util::log(&format!(
+            "[ctl] show：Z 序插到前台 0x{:x}({cls}) 下方 → {}",
+            fg as usize,
             if ok != 0 { "成功" } else { "失败" }
         ));
     }
@@ -867,8 +933,18 @@ fn state() -> Option<String> {
     with_app(|a| {
         let t = a.tasks.get(a.active)?;
         let s = t.shared.lock().ok()?;
+        let age_ms = if s.frame_ms == 0 {
+            0
+        } else {
+            unsafe { crate::win::GetTickCount64() }.saturating_sub(s.frame_ms)
+        };
+        // 【2026-12-02 修】不能只看抓帧线程写的 s.alive：它休眠时目标被杀，
+        // alive 会一直是 1（实测杀 mspaint 后 state 仍 alive=1 age_ms=3375）。
+        // 这里即时 IsWindow 校验：窗口句柄销毁后立刻 alive=0，不等抓帧线程醒来。
+        let win_alive = s.hwnd != 0 && unsafe { crate::win::IsWindow(s.hwnd as crate::win::HWND) } != 0;
+        let alive = s.alive && win_alive;
         Some(format!(
-            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} 视图={} title=\"{}\"",
+            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} age_ms={} alive={} 视图={} title=\"{}\"",
             a.active,
             s.hwnd,
             s.w,
@@ -877,6 +953,8 @@ fn state() -> Option<String> {
             s.cursor.y,
             crate::capture::backend_now(),
             s.seq,
+            age_ms,
+            if alive { 1 } else { 0 },
             s.views.len(),
             s.title
         ))

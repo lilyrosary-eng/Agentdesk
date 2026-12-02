@@ -1,4 +1,4 @@
-# 打发布包：release exe + 并行启动工具 + README + 快速开始
+﻿# 打发布包：release exe + 并行启动工具 + README + 快速开始
 #
 # 用法：
 #   .\tools\pack.ps1                       # 默认输出到 ..\AgentDesk-发布包
@@ -9,7 +9,10 @@ param(
     [switch]$SkipBuild
 )
 
-$ErrorActionPreference = 'Stop'
+# 【2026-12-02 修】不能用 Stop：PowerShell 5.1 把 native 命令（cargo）写到 stderr 的
+# warning 也当 terminating error，导致"构建其实成功、脚本却退出"。构建结果用下面的
+# _pack_build.log 里 ': error' 行数自己判，warning 只显示不中断。
+$ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
 $cargo = "C:\Users\Rosary\.cargo\bin\cargo.exe"
 

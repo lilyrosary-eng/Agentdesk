@@ -250,6 +250,48 @@ fn running_same_name(exe: &str) -> Vec<u32> {
     out
 }
 
+/// 通用命令行宿主白名单：这些程序天生多实例、没有"单实例重定向到用户已有窗口"的语义。
+/// 挡它们只会制造假红——用户跑任何 .bat/.ps1 都得先设 AGENTDESK_ALLOW_SHARED=1。
+/// 注意这里只放**宿主**，不放记事本/资源管理器这类真正单实例、会重定向到主桌面的 GUI 程序。
+fn is_multi_instance_host(exe: &str) -> bool {
+    matches!(
+        exe_base(exe).as_str(),
+        "cmd.exe"
+            | "cmd"
+            | "powershell.exe"
+            | "powershell"
+            | "pwsh.exe"
+            | "pwsh"
+            | "bash.exe"
+            | "bash"
+            | "wsl.exe"
+            | "wsl"
+            | "conhost.exe"
+            | "wt.exe"
+            | "python.exe"
+            | "python"
+            | "python3.exe"
+            | "py.exe"
+            | "node.exe"
+            | "node"
+    )
+}
+
+/// 判断是否需要用 `conhost.exe` 包一层再启动。
+///
+/// 只包**会创建控制台窗口的宿主**：`cmd` / `powershell` / `pwsh` / `bash` / `wsl`。
+/// 不包 GUI 程序（`wt.exe` 是 GUI 客户端，包了反而怪），不包已经是 `conhost` 的。
+///
+/// 原因见 `launch()` 里的注释：Windows 的"默认终端应用"会把控制台委派给主桌面上的
+/// WindowsTerminal，终端窗口就会出现在用户屏幕上；conhost 包装能完全绕开。
+fn needs_conhost_wrap(exe: &str) -> bool {
+    matches!(
+        exe_base(exe).as_str(),
+        "cmd.exe" | "cmd" | "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh" | "bash.exe"
+            | "bash" | "wsl.exe" | "wsl"
+    )
+}
+
 pub fn launch(
     desk_name: &str,
     exe: &str,
@@ -267,6 +309,10 @@ pub fn launch(
         log(&format!(
             "[desktop] {exe} 是测试靶标（editwin），多实例安全，跳过单实例检查"
         ));
+    } else if is_multi_instance_host(exe) {
+        log(&format!(
+            "[desktop] {exe} 是通用命令行宿主（多实例安全，无重定向语义），跳过单实例检查"
+        ));
     } else if std::env::var("AGENTDESK_ALLOW_SHARED").as_deref() != Ok("1") {
         let same = running_same_name(exe);
         if !same.is_empty() {
@@ -280,10 +326,34 @@ pub fn launch(
             return Err(5);
         }
     }
+    // ---- 控制台程序必须用 conhost 包一层，否则终端会跑到用户主桌面 ----
+    //
+    // 实测（2026-12-02，本机默认终端 = Windows Terminal）：
+    //   `--launch powershell.exe` 会新增 OpenConsole + WindowsTerminal，
+    //   并在**主桌面**弹出一个 CASCADIA_HOSTING_WINDOW_CLASS 窗口（标题 "Windows PowerShell 5.1"）。
+    //   根因是 Windows 的"默认终端应用"把新建控制台的 conhost **委派**给主桌面上已运行的
+    //   WindowsTerminal；`STARTUPINFO.lpDesktop` 能管住进程长在哪块桌面，管不住这个委派。
+    //   `-WindowStyle Hidden` 也挡不住（实测仍弹 WT）。
+    //   `conhost.exe powershell.exe ...` 可以完全绕开委派：实测主桌面新增可见窗口 0 个。
+    // 所以这里对"会创建控制台的宿主"统一包一层。已经是 conhost 的不再套。
+    let (launch_exe, launch_args): (String, Vec<String>) = if needs_conhost_wrap(exe) {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let conhost = format!("{sysroot}\\System32\\conhost.exe");
+        let mut v = Vec::with_capacity(extra.len() + 1);
+        v.push(exe.to_string());
+        v.extend(extra.iter().cloned());
+        log(&format!(
+            "[desktop] {exe} 是控制台程序 → 用 conhost 包一层启动，避免终端被委派到主桌面"
+        ));
+        (conhost, v)
+    } else {
+        (exe.to_string(), extra.to_vec())
+    };
+
     let mut cmd = String::from("\"");
-    cmd.push_str(exe);
+    cmd.push_str(&launch_exe);
     cmd.push('"');
-    for a in extra {
+    for a in &launch_args {
         cmd.push(' ');
         cmd.push_str(&quote_arg(a));
     }

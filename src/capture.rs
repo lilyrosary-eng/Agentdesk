@@ -356,6 +356,17 @@ fn capture_loop(
 
             let Some((hwnd, _rc)) = slot else {
                 empty_streak += 1;
+                // 【2026-12-02 修】目标退出后必须让上层知道，否则 frame 一直 ok + 旧帧，
+                // agent 会对着死帧继续点击。共享帧像素保留（便于取证），但 alive 置 0。
+                if let Ok(mut s) = shared.lock() {
+                    if s.alive {
+                        log(&format!(
+                            "[capture] 目标桌面暂无可见窗口（第 {empty_streak} 次）→ alive=0，\
+                             frame 将回 err target_gone（旧帧仅留取证）"
+                        ));
+                    }
+                    s.alive = false;
+                }
                 if empty_streak % 20 == 1 {
                     log(&format!("[capture] 目标桌面暂无可见窗口（第 {empty_streak} 次）"));
                 }
@@ -666,6 +677,8 @@ fn capture_loop(
                 s.hwnd = hwnd as usize;
                 s.title = title.clone();
                 s.seq += 1;
+                s.frame_ms = GetTickCount64();
+                s.alive = true;
                 s.last_ok = any_ok;
                 s.views = views;
                                         s.cw = cw_c;
@@ -740,7 +753,14 @@ pub fn start_cursor_track(
             .unwrap_or(16);
         if unsafe { SetThreadDesktop(hd) } == 0 {
             let e = unsafe { GetLastError() };
-            log(&format!("[cursor#{task_id}] 警告：SetThreadDesktop 失败 err={e}（光标跟踪可能不准）"));
+            // 【2026-12-02 修】旧代码只警告继续：留在主桌面的话，下面 16ms 一轮的
+            // GetCursorPos 读的是**用户真实光标**，会把用户鼠标位置写进共享态、驱动
+            // PiP 覆盖层乱动。与 input.rs 的硬停同口径，直接退出跟踪线程。
+            log(&format!(
+                "[cursor#{task_id}] 致命：SetThreadDesktop 失败 err={e}，光标跟踪拒绝启动\
+                 （防止把主桌面光标同步给 PiP）；光标位置改由输入线程 Move 写回 + PiP 鼠标事件维护"
+            ));
+            return;
         }
         log(&format!("[cursor#{task_id}] 光标跟踪启动，间隔 {ms}ms，仅位置变化时通知"));
         let mut last: (i32, i32) = (-1, -1);

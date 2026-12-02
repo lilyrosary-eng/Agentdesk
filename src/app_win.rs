@@ -269,7 +269,28 @@ pub fn run() {
     let mut i = 0;
     while i < argv.len() {
         let a = argv[i].clone();
-        if a == "--launch" {
+        if a == "--help" || a == "-h" {
+            // 【2026-12-02 修】此前 --help 未实现，落进"忽略未知参数"分支后
+            // 静默启动完整实例（在用户桌面开 PiP + 拉起 mspaint）。帮助必须退 0 且不启动。
+            println!(
+                "AgentDesk — 隐藏桌面里的 GUI 自动化（agent 控制接口见 README）\n\
+                 \n用法：agentdesk [选项]\n\
+                   --launch <exe> [args...]   在隐藏桌面启动程序（-- 后的参数透传给子进程）\n\
+                   --tasks N                  并发任务数 1..6\n\
+                   --spawn <exe>              同一桌面再添一个进程\n\
+                   --extra-win <exe>          同 --spawn\n\
+                   --envtest                  环境块隔离探针\n\
+                   --selftest / --ctltest     自检 / 控制接口自检\n\
+                   --colorbmp / --geomtest    通道顺序 / 几何映射自检\n\
+                   --focustest / --bartest    前台命中 / 任务栏探针\n\
+                   --cursortest / --thumbtest / --hivetest / --barshot / --barshot 探针\n\
+                   --front / --pw / --thumb   前台显示 / 强制 PrintWindow / DWM 缩略图\n\
+                   --res <native|320..4096>   抓帧分辨率\n\
+                   --help, -h                 本帮助（不启动任何实例）\n\
+                 \n未知 --xxx 一律 err unknown arg 并退 2，不会静默启动。"
+            );
+            std::process::exit(0);
+        } else if a == "--launch" {
             if i + 1 < argv.len() {
                 exe = argv[i + 1].clone();
                 after_launch = true;
@@ -371,9 +392,20 @@ pub fn run() {
             }
         } else if after_launch && !a.starts_with("--") {
             extra.push(a);
+        } else if a.starts_with("--") {
+            // 【2026-12-02 修】静默忽略未知参数是危险的：
+            // 打错一个字（--colorbmp 写成 --colorbmp2）不会报错，而是落进正常启动流程，
+            // 在用户桌面无声开一个实例、拉起 mspaint。CLI 契约：未知 --xxx 必须硬失败。
+            // 例外：`--launch` 之后透传给子进程的 --xxx 不在这里（上面 after_launch 分支处理）。
+            util::log(&format!(
+                "[main] 错误：未知参数 {a}（不进入启动流程）。可用参数见 --help 或 README。"
+            ));
+            std::process::exit(2);
         } else {
-            // 关键：未知参数绝不能透传给目标程序，否则它会把它当文件名/命令解析
-            util::log(&format!("[main] 忽略未知参数 {a}"));
+            util::log(&format!(
+                "[main] 错误：无法识别的位置参数 {a}（不进入启动流程）"
+            ));
+            std::process::exit(2);
         }
         i += 1;
     }

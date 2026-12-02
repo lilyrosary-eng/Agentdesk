@@ -101,14 +101,43 @@ pub fn start(desk: HDESK, shared: Arc<Mutex<Shared>>, pip: HWND) -> Sender<Actio
         let ok = unsafe { SetThreadDesktop(hd) };
         let err = unsafe { GetLastError() };
         if ok == 0 {
-            log(&format!("[input] 警告：SetThreadDesktop 失败 err={err}（句柄定位可能不准）"));
-        } else {
-            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+            // 【2026-12-02 修，用户一手报告"主桌面光标被移来移去"】
+            // 旧代码只打警告就继续跑。但注入线程若还留在**主桌面**，
+            // 后面的 SetCursorPos / SendInput 会直接移动/注入用户的真实光标——
+            // 这是最严重的越界，不能"警告后照做"。硬停：线程退出 → rx 全部断开，
+            // 所有 ctl 注入命令立刻拿到显式错误，绝不碰主桌面。
             log(&format!(
-                "[input] 已绑定 Agent 桌面(handle=0x{:x})，该桌面尺寸 {sw}x{sh}",
-                hd as usize
+                "[input] 致命：SetThreadDesktop 失败 err={err}，注入线程拒绝启动（防止移动主桌面光标）。\
+                 常见原因：调用前该线程已创建过窗口。修复后重启实例。"
             ));
+            return;
+        }
+        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        log(&format!(
+            "[input] 已绑定 Agent 桌面(handle=0x{:x})，该桌面尺寸 {sw}x{sh}",
+            hd as usize
+        ));
+
+        // 【第二道保险】SetThreadDesktop 返回 1 不代表真的绑到了隐藏桌面：
+        // 若该句柄其实指向主桌面，后面的 SetCursorPos 就会动用户光标。
+        // 判据：非输入桌面上 GetCursorPos 恒 err=5（README §257 / capture.rs 实测同款）。
+        // 这里若 GetCursorPos 居然成功，说明线程不在隐藏桌面 → 立刻退出，不发任何输入。
+        {
+            let mut probe = POINT { x: 0, y: 0 };
+            let got = unsafe { GetCursorPos(&mut probe) };
+            if got != 0 {
+                log(&format!(
+                    "[input] 致命：绑定后 GetCursorPos 仍成功({},{}) err={}，\
+                     说明线程没在非输入桌面（可能绑到了主桌面）。注入线程拒绝启动，\
+                     防止移动用户真实光标。",
+                    probe.x,
+                    probe.y,
+                    unsafe { GetLastError() }
+                ));
+                return;
+            }
+            log("[input] 桌面归属自检通过：GetCursorPos=err5（非输入桌面），SetCursorPos 安全");
         }
 
         let mut st = Inj {

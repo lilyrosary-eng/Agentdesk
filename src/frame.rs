@@ -32,6 +32,12 @@ pub struct Shared {
     pub title: String,
     pub data: Vec<u8>,
     pub seq: u64,
+    /// 最近一帧写入时的 GetTickCount64()（ms）。用于 frame 回执里的 age_ms：
+    /// 没有这个字段，agent 看到 seq=6 无法区分"50ms 前的帧"和"8 秒前的死帧"。
+    pub frame_ms: u64,
+    /// 抓帧线程最近一次看到的"桌面上还有可见窗口"是否成立。
+    /// 目标进程退出后窗口消失，但共享帧还留着旧像素；没有这个字段 frame 只会 ok + 旧帧。
+    pub alive: bool,
     /// 最近一次注入的桌面坐标（用于画虚拟光标）
     pub cursor: POINT,
     /// PrintWindow 是否成功（false 时画面上可能全黑）
@@ -56,6 +62,8 @@ impl Default for Shared {
             title: String::new(),
             data: Vec::new(),
             seq: 0,
+            frame_ms: 0,
+            alive: false,
             cursor: POINT { x: -1, y: -1 },
             last_ok: false,
             views: Vec::new(),
