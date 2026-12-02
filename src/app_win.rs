@@ -2824,7 +2824,11 @@ unsafe fn paint_into(hwnd: HWND, hdc: HDC) {
                     bmi.bmiHeader.biBitCount = 32;
                     bmi.bmiHeader.biCompression = BI_RGB;
 
-                    SetStretchBltMode(hdc, HALFTONE);
+                    // 【2026-12-02 修】HALFTONE 在这个尺寸上是 61ms 量级，
+                    // COLORONCOLOR 抓帧侧已默认（5-9ms）。UI 线程不该更慢。
+                    // 要高清可设 AGENTDESK_HQ=1 换回 HALFTONE。
+                    let hq = std::env::var("AGENTDESK_HQ").as_deref() == Ok("1");
+                    SetStretchBltMode(hdc, if hq { HALFTONE } else { COLORONCOLOR });
                     StretchDIBits(
                         hdc,
                         ox,

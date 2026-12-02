@@ -162,11 +162,41 @@ fn handle(stream: TcpStream) {
     log(&format!("[ctl] 客户端断开 {peer}"));
 }
 
+/// 暂停/接管状态：只拦 agent 的注入命令，PiP 窗口里的**人工输入仍可用**
+/// （门放在 dispatch 而不是 app_win::send，否则接管操作自己也被拦）。
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
     let mut it = cmd.splitn(2, ' ');
     let head = it.next().unwrap_or("");
     let rest = it.next().unwrap_or("").trim();
+    // 【2026-12-02 修】暂停期间 agent 的写入命令一律拒绝，读命令照常。
+    const MUTATING: &[&str] = &[
+        "click", "move", "type", "typek", "key",
+        "uclick", "uclickname", "ucn", "utype", "wheel",
+    ];
+    if PAUSED.load(Ordering::Relaxed) && MUTATING.contains(&head) {
+        return ("err paused：agent 注入已暂停（人工接管中）；发 resume 恢复".into(), false);
+    }
     match head {
+        "pause" => {
+            PAUSED.store(true, Ordering::Relaxed);
+            ("ok paused（agent 注入已停；PiP 人工输入仍可用）".into(), false)
+        }
+        "resume" => {
+            PAUSED.store(false, Ordering::Relaxed);
+            ("ok resumed".into(), false)
+        }
+        "takeover" => {
+            PAUSED.store(true, Ordering::Relaxed);
+            // 只显示 PiP（不激活、不抢前台），叫醒抓帧线程让人看得见实时画面。
+            let pip = pip_hwnd();
+            if !pip.is_null() {
+                show_noactivate(pip);
+                crate::capture::demand();
+            }
+            ("ok takeover（agent 已暂停，PiP 已显示可人工操作；resume 恢复）".into(), false)
+        }
         "tabs" => (tabs(), false),
         "win" | "windows" => (windows(rest), false),
         "use" => match rest.parse::<usize>() {
@@ -234,6 +264,36 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 )
             }
         }
+        // 【2026-12-02 修】focus_at 已在 uia.rs:350 实现但没接线。自绘控件"先聚焦再打字"
+        // 需要它；不要复活 Action::Focus 的 SetForegroundWindow 路径（会抢前台）。
+        "ufocus" => {
+            let v: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() != 2 {
+                return ("err ufocus 需要两个客户区坐标".into(), false);
+            }
+            match resolve_screen(v[0], v[1]) {
+                Some((x, y)) if crate::uia::focus_at(target_hwnd(), x, y) => {
+                    ("ok ufocus 已聚焦该元素".into(), false)
+                }
+                Some(_) => ("err ufocus 该元素不支持 SetFocus".into(), false),
+                None => ("err ufocus 坐标不在画面区".into(), false),
+            }
+        }
+        // wheel 底层 Action::Wheel 已实现（input.rs:231/403），ctl 分派表之前没有。
+        "wheel" => match rest.parse::<i32>() {
+            Ok(delta) => {
+                if active_hwnd() == 0 {
+                    ("err target_not_ready：当前任务窗口还没就绪".into(), false)
+                } else {
+                    send(Action::Wheel(delta));
+                    (format!("ok wheel {delta}"), false)
+                }
+            }
+            Err(_) => ("err wheel 需要滚动量，例如 wheel -120".into(), false),
+        },
         "uinfo" => {
             let v: Vec<i32> = rest
                 .split_whitespace()
@@ -619,8 +679,11 @@ const HELP: &str =
      \x20 uread X Y          读该点的值/文本\n\
      \x20 ureadname|urn 名   按名字读值/文本\n\
      \x20 uclick X Y         按坐标点（同样走 UIA）\n\
+     \x20 ufocus X Y         聚焦该点元素（自绘控件先聚焦再打字）\n\
      \x20 utype X Y 文本     把文本直接写进该元素（ValuePattern）\n\
+     \x20 wheel delta        滚动（如 wheel -120）\n\
      窗口/任务：tabs | use N | win [N] | frame [tag] | shot [tag] | state | show | hide\n\
+     接管：pause(停 agent 注入) | takeover(暂停+显示 PiP 供人工操作) | resume(恢复 agent)\n\
      退出：quit(仅断开连接) | exit(退出实例)";
 
 /// `WINDOWPLACEMENT`：`SetWindowPlacement` 用它恢复窗口位置，**不会激活窗口**。
@@ -1176,7 +1239,7 @@ fn state() -> Option<String> {
             "gone"
         };
         Some(format!(
-            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} age_ms={} alive={} phase={} 视图={} title=\"{}\"",
+            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} age_ms={} alive={} phase={} paused={} 视图={} title=\"{}\"",
             a.active,
             s.hwnd,
             s.w,
@@ -1188,6 +1251,7 @@ fn state() -> Option<String> {
             age_ms,
             if alive { 1 } else { 0 },
             phase,
+            if PAUSED.load(Ordering::Relaxed) { 1 } else { 0 },
             s.views.len(),
             s.title
         ))

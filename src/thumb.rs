@@ -73,6 +73,9 @@ pub fn visible_rect(hwnd: HWND) -> RECT {
 
 pub struct Thumb {
     handle: isize,
+    /// 【2026-12-02 修】缓存上次下发的矩形/可见性：每轮无条件 DwmUpdateThumbnailProperties
+    /// 是跨进程 IPC（最多 8 次 / 帧），窗口没动时纯浪费。相等就跳过。
+    last: Option<(i32, i32, i32, i32, bool)>,
 }
 
 pub fn attach(src: HWND, dst: HWND, rc: RECT) -> Option<Thumb> {
@@ -82,7 +85,7 @@ pub fn attach(src: HWND, dst: HWND, rc: RECT) -> Option<Thumb> {
         log(&format!("[thumb] DwmRegisterThumbnail 失败 hr=0x{hr:08x}（src=0x{:x}）", src as usize));
         return None;
     }
-    let t = Thumb { handle: h };
+    let mut t = Thumb { handle: h, last: None };
     t.set(rc, true);
     // 把"源到底多大"量出来，这是映射几何唯一可信的锚点
     let mut sz = SIZE::default();
@@ -113,7 +116,12 @@ pub fn attach(src: HWND, dst: HWND, rc: RECT) -> Option<Thumb> {
 }
 
 impl Thumb {
-    pub fn set(&self, rc: RECT, visible: bool) {
+    pub fn set(&mut self, rc: RECT, visible: bool) {
+        let key = (rc.left, rc.top, rc.right, rc.bottom, visible);
+        if self.last == Some(key) {
+            return; // 没变化就不做跨进程 IPC
+        }
+        self.last = Some(key);
         let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
             rcDestination: rc,

@@ -419,9 +419,9 @@ fn capture_loop(
                 // 多窗口：一块桌面里的**每个可见窗口**各挂一张缩略图，按它们在桌面上的
                 // 相对位置缩进画面区 —— 这就是"窗口能堆叠"。以前只挂一个，等于桌面里
                 // 只显示一个窗口，第二个程序白开。
-                let wins = crate::desktop::window_list(desk);
+                let wins = crate::desktop::window_rects(desk);
                 let mut items: Vec<(usize, RECT)> = Vec::new();
-                for (h, _t, _r) in wins.iter().take(MAX_VIEWS) {
+                for (h, _r) in wins.iter().take(MAX_VIEWS) {
                     let vr = crate::thumb::visible_rect(*h as HWND);
                     if vr.width() >= 120 && vr.height() >= 80 {
                         items.push((*h, vr));
@@ -488,9 +488,9 @@ fn capture_loop(
             // 这是"不抢前台、最小化也照样看得到"的关键：画面来自本进程内存位图，
             // 与 PiP 是否可见/最小化/被遮挡完全无关。DWM 缩略图必须"目的窗口可见"才渲染，
             // 所以缩略图模式天生做不到这一点（它只在 PiP 露出来的时候才刷新）。
-            let wins = crate::desktop::window_list(desk);
+            let wins = crate::desktop::window_rects(desk);
             let mut items: Vec<(usize, RECT, POINT)> = Vec::new();
-            for (h, _t, _r) in wins.iter().take(MAX_VIEWS) {
+            for (h, _r) in wins.iter().take(MAX_VIEWS) {
                 let vr = crate::thumb::visible_rect(*h as HWND);
                 if vr.width() >= 120 && vr.height() >= 80 {
                     let mut gr = RECT::default();
@@ -662,6 +662,10 @@ fn capture_loop(
             if !need_pip_fallback {
                 if unsafe { looks_blank(pdc, w, h) } {
                     need_pip_fallback = true;
+                    // 【2026-12-02 修】这里漏置会让"目标白图 + PiP 不可见/兜底失败"
+                    // 变成 s.blank=false → ctl frame 不打警告 → agent 对白图瞎点。
+                    // 既然检测到白图，无论兜底走不走得通，这一帧都是"没内容"。
+                    still_blank = true;
                 }
             } else {
                 still_blank = true;
@@ -715,8 +719,11 @@ fn capture_loop(
                         "[capture] 目标窗口没有 GDI 内容（GPU 合成）→ 改抓 PiP 的 DWM 画面 {pw}x{ph}，偏移=({bx},{by})，兜底后仍空白={still_blank}"
                     ));
                 } else {
+                    // 兜底也失败 = 确定没内容，保持 still_blank=true，不能回到 false。
+                    still_blank = true;
                     log(&format!(
-                        "[capture] GPU 兜底失败：PrintWindow(PiP) err={}（PiP 不可见时这条路不成立）",
+                        "[capture] GPU 兜底失败：PrintWindow(PiP) err={}（PiP 不可见时这条路不成立）；\
+                         本帧标记 blank=1，agent 不应按坐标点击",
                         unsafe { GetLastError() }
                     ));
                 }

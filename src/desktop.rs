@@ -577,6 +577,31 @@ pub fn children(parent: HWND) -> Vec<(usize, String, String)> {
     v
 }
 
+/// 同 window_list 的筛选条件，但**不取标题**：抓帧线程每帧只需要 hwnd+矩形，
+/// 标题要跨进程 SendMessage（GetWindowTextW），每帧最多 8 次是实打实的 IPC 开销。
+/// 给 ctl 展示用的 window_list 仍带标题（只在调用时取一次）。
+pub fn window_rects(desk: HDESK) -> Vec<(usize, RECT)> {
+    let mut v: Vec<(usize, RECT)> = Vec::new();
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let v = &mut *(lparam as *mut Vec<(usize, RECT)>);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if style & WS_CHILD != 0 {
+            return 1;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc) == 0 || rc.width() < 200 || rc.height() < 150 {
+            return 1;
+        }
+        v.push((hwnd as usize, rc));
+        1
+    }
+    unsafe { EnumDesktopWindows(desk, Some(cb), &mut v as *mut _ as LPARAM) };
+    v
+}
+
 /// 目标桌面上"可用作视图"的窗口列表（可见、非最小化、够大），按 Z 序。
 pub fn window_list(desk: HDESK) -> Vec<(usize, String, RECT)> {
     let mut v: Vec<(usize, String, RECT)> = Vec::new();
