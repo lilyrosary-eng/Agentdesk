@@ -36,10 +36,10 @@ AgentDesk 在**隔离、注入多样性、ctl 可观测性、跨端（Linux）**
 | 剪贴板桥 | 有 | **无**（Windows 无 OpenClipboard 相关代码） | 无 | 全库检索无命中 |
 | **注入（做）** ||||
 | 鼠标点击/移动 | 有 | SendInput→PostMessage 降级 + 最内层窗口命中 | 有 | `input.rs:217-243,504-576` |
-| ctl 滚轮 / 右键命令 | 有 | 无（只能 PiP 鼠标事件触发） | 部分 | `ctl.rs:169-575` 无 wheel；`app_win.rs:1901-1933` |
+| ctl 滚轮 / 右键命令 | 有 | `wheel delta` 已接线；右键仍只能 PiP 鼠标事件触发 | 部分 | `ctl.rs wheel` |
 | 键盘三路 | 有 | WM_CHAR / KEYDOWN / WriteConsoleInput 按目标分流 | 有 | `input.rs:414-484`；`conin.rs:117-218` |
 | UIA Invoke / SetValue | 有 | 有（见感知 UIA 行） | 有 | `uia.rs:219-360` |
-| 焦点控制 | 有（接管时 SetFocus） | `Action::Focus` 被提前短路，native 分支不可达；`uia::focus_at` 未接线 | 未接线 | `input.rs:165-170,266-309`；`uia.rs:317-321` |
+| 焦点控制 | 有（接管时 SetFocus） | UIA `ufocus X Y` 已接线（用 `uia::focus_at`）；原生 SetForegroundWindow 路径故意不复活（会抢前台） | 有 | `ctl.rs ufocus`；`uia.rs focus_at` |
 | **交互** ||||
 | PiP 小窗实时显示 | 有 | 有，默认最小化不抢前台 | 有 | `app_win.rs:432-478,577-609` |
 | **暂停/接管状态机** | 有（产品核心：暂停、随时接管） | **无** pause/takeover 命令与状态字段 | 无 | `ctl.rs:169-575` 无相关命令；`app_win.rs:761-792` |
