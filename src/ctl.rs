@@ -373,6 +373,8 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 // 移到屏幕外之后 ShowWindow 又把窗口恢复成 2100x1450 盖回屏幕中央。
                 if off {
                     park_offscreen(pip);
+                } else {
+                    place_clear_of_user(pip);
                 }
                 // 立刻叫醒抓帧线程跑一轮：后端切换（PrintWindow ↔ DWM 缩略图）发生在抓帧线程里，
                 // 它可能正处在 IDLE_MS/OFF_MS 的休眠中，不唤醒的话 `state` 会滞后 1~2 秒
@@ -423,6 +425,81 @@ struct Wpl {
 extern "system" {
     fn GetWindowPlacement(h: HWND, p: *mut Wpl) -> BOOL;
     fn SetWindowPlacement(h: HWND, p: *const Wpl) -> BOOL;
+}
+
+/// 普通 `show` 之前调用：把窗口放到**不压住用户光标**的位置。
+///
+/// 动机：用户原话"本应后台启动与验证的虚拟桌面，但总是在前台出现"。
+/// 查下来不是抢前台（冷启动 30s、`show` 后 40s、focustest 六动作全是 0 次），
+/// 是 2100x1450 的窗口弹在 (48,32) 正好盖住工作区 —— 视觉上就是"冒出来了"。
+///
+/// 这里不改尺寸，只按"光标在屏幕哪一半"把窗口放到对面那一半；
+/// 若算出来仍盖住光标，就翻到对角。`AGENTDESK_SHOW_KEEP_POS=1` 保持原位。
+fn place_clear_of_user(pip: HWND) {
+    if std::env::var("AGENTDESK_SHOW_KEEP_POS").as_deref() == Ok("1") {
+        crate::util::log("[ctl] show：AGENTDESK_SHOW_KEEP_POS=1，保持原位");
+        return;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(pip, &mut r) == 0 {
+            return;
+        }
+        let mut w = r.right - r.left;
+        let mut h = r.bottom - r.top;
+        if w < 800 || h < 600 {
+            let (tw, th) = crate::app_win::pip_size();
+            w = tw;
+            h = th;
+        }
+        let mut cu = POINT::default();
+        if GetCursorPos(&mut cu) == 0 {
+            crate::util::log("[ctl] show：GetCursorPos 失败，保持原位");
+            return;
+        }
+        // SPI_GETWORKAREA = 0x0030：工作区（去掉任务栏）。拿不到就退化成整屏。
+        let mut wa = RECT::default();
+        let got = SystemParametersInfoW(
+            0x0030,
+            0,
+            &mut wa as *mut RECT as *mut core::ffi::c_void,
+            0,
+        );
+        if got == 0 || wa.right <= wa.left || wa.bottom <= wa.top {
+            wa.left = 0;
+            wa.top = 0;
+            wa.right = GetSystemMetrics(0);
+            wa.bottom = GetSystemMetrics(1);
+        }
+        let midx = (wa.left + wa.right) / 2;
+        let midy = (wa.top + wa.bottom) / 2;
+        let m = 24;
+        let maxx = (wa.right - w - m).max(wa.left + m);
+        let maxy = (wa.bottom - h - m).max(wa.top + m);
+        let mut x = if cu.x < midx { maxx } else { wa.left + m };
+        let mut y = if cu.y < midy { maxy } else { wa.top + m };
+        x = x.max(wa.left + m).min(maxx);
+        y = y.max(wa.top + m).min(maxy);
+        if cu.x >= x && cu.x <= x + w && cu.y >= y && cu.y <= y + h {
+            // 光标正好在算出来的位置上，翻到对角再试一次（大窗口可能仍覆盖，尽力而为）
+            x = if x <= wa.left + m { maxx } else { wa.left + m };
+            y = if y <= wa.top + m { maxy } else { wa.top + m };
+            crate::util::log("[ctl] show：算出来的位置仍压着光标，翻到对角");
+        }
+        crate::util::log(&format!(
+            "[ctl] show：光标=({},{}) 工作区=({},{})-({},{}) → 窗口放 ({x},{y}) {w}x{h}",
+            cu.x, cu.y, wa.left, wa.top, wa.right, wa.bottom
+        ));
+        SetWindowPos(
+            pip,
+            std::ptr::null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// 把 PiP 停到**虚拟屏左侧之外**（仍然可见、仍然被 DWM 合成，只是不在任何显示器里）。

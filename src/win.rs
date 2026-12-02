@@ -466,6 +466,9 @@ extern "system" {
     pub fn GetLastError() -> u32;
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    /// 取工作区（排除任务栏）。`SPI_GETWORKAREA = 0x0030`，`uiParam` 传 0。
+    /// 用于把 PiP 放到"不压住用户正在用的东西"的位置。
+    pub fn SystemParametersInfoW(uiAction: u32, uiParam: u32, pvParam: *mut core::ffi::c_void, fWinIni: u32) -> BOOL;
     /// 控制台通道：进程级挂到目标控制台（同会话内可用，无需驱动/提权）
     pub fn AttachConsole(dwProcessId: u32) -> BOOL;
     pub fn FreeConsole() -> BOOL;

@@ -237,13 +237,13 @@ function Sample-Fg([IntPtr]$pip) {
     if ($fg -eq $pip) {
         if ($ms -le $FG_CMD_WINDOW_MS) {
             $script:fgHitsInCmd++
-            "  [fg] 命中（命令窗口内 {ms}ms，上一条命令 '$($script:lastCmd)'）← 真失败"
+            "  [fg] 命中（命令窗口内 ${ms}ms，上一条命令 '$($script:lastCmd)'）← 真失败"
         } else {
             $script:fgHitsLate++
-            "  [fg] 命中（距命令 {ms}ms，上一条命令 '$($script:lastCmd)'）← 疑似外部操作（用户/系统动过前台），不计失败"
+            "  [fg] 命中（距命令 ${ms}ms，上一条命令 '$($script:lastCmd)'）← 疑似外部操作（用户/系统动过前台），不计失败"
         }
     } else {
-        "  [fg] ok（距命令 {ms}ms，上一条命令 '$($script:lastCmd)'）"
+        "  [fg] ok（距命令 ${ms}ms，上一条命令 '$($script:lastCmd)'）"
     }
 }
 
