@@ -1504,3 +1504,61 @@ Copy-Item agentdesk.exe "$env:TEMP\agentdesk\editwin.exe"
 探针里先 `SetProcessDPIAware()` 再读，三组才全部变成 False。
 **任何几何类取证都要先确认测量进程的 DPI 感知状态**，否则测的是缩放后的影子。
 
+### 13.16 启动控制台程序会在用户桌面弹出终端（已修：conhost 包一层）
+
+用户一手报告："主桌面经常出现终端窗口。" 不是抢前台，是**终端真的长在用户桌面上**。
+
+根因：本机默认终端应用是 **Windows Terminal**。`CreateProcessW` 带 `CREATE_NEW_CONSOLE`
+启动 `powershell.exe`/`cmd.exe` 时，系统把新建控制台的 conhost **委派**给已经在主桌面运行的
+`WindowsTerminal.exe`（单实例 + 已有控制台宿主）。`STARTUPINFO.lpDesktop` 管得住进程长在哪块桌面，
+管不住这个委派；`-WindowStyle Hidden` 也挡不住。
+
+实测三种启动方式（每项启动后等 7 秒，用 `EnumWindows` + `IsWindowVisible` 做差集）：
+
+```
+A --launch powershell.exe                      → 新增 OpenConsole + WindowsTerminal
+                                                 主桌面多出 3 个可见窗口，含 "Windows PowerShell 5.1"
+B --launch conhost.exe powershell.exe          → 新增终端进程 0 个，主桌面只多 PiP 自己
+C --launch powershell.exe -WindowStyle Hidden  → 与 A 相同（无效）
+```
+
+现在 `desktop.rs::needs_conhost_wrap()` 对 `cmd / powershell / pwsh / bash / wsl` 统一改写为
+`%SystemRoot%\System32\conhost.exe <原 exe> <原参数...>`；已经是 `conhost` 的不再套。
+不包 GUI 程序（`wt.exe` 是 GUI 客户端，包了反而怪）。
+
+**副作用与已核实的边界**：
+- 子进程父链变成 `agentdesk → conhost → powershell`，Job 继承正常：杀主进程后 conhost 和 powershell 一起回收（实测残留 0）。
+- 目标窗口标题会显示 conhost 的路径（`win` 会看到 `title="C:\WINDOWS\System32\conhost.exe"`），控制台内容本身在它里面。
+- 抓帧后端对控制台退化为 `printwindow`（conhost 窗口不走 DWM 缩略图），实测 1920x999 帧非黑像素 9.7%，画面正常。
+- conin 打字仍然通：`type` + `key enter` 能在 conhost 承载的 powershell 里执行（实测写入标记文件成功）。
+
+### 13.17 `show` 之后不许盖在所有窗口之上（Z 序插到前台下方）
+
+用户报："虚拟桌面窗口会出现在所有窗口之上，即使不是抢前台，但这也挺烦的。"
+这是顶层窗口显示后的天然 Z 序，不是置顶。沉底（`HWND_BOTTOM`）用户已明确否决（"假后台"）。
+
+现在的做法：`place_clear_of_user()` 摆好位置后，`sink_below_foreground()` 用
+`SetWindowPos(pip, GetForegroundWindow(), …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)` 把它插到
+**当前前台窗口的下方** —— 可见、可切换、不遮挡当前工作。前台是桌面/任务栏时不插（否则会被桌面盖住）。
+`AGENTDESK_SHOW_TOPMOST=1` 跳过本步。
+
+实测（前台=豆包 `Chrome_WidgetWin_1`）：`show` 后 `EnumWindows` 序里前台在第 3 位、PiP 在第 5 位，
+即正好在前台下面。
+
+### 13.18 "主桌面光标被移来移去"：产品路径不动，是探针动的
+
+结论用两种实测钉死：
+
+1. `input.rs` 里唯一的 `SetCursorPos` 在 `Action::Move`（注入线程内，已 `SetThreadDesktop` 绑定到隐藏桌面），
+   在非输入桌面上恒 `err=5`，失败被记录 —— 不碰用户光标。`start()` 还有两道保险（绑定失败硬停、
+   绑定后 `GetCursorPos` 若成功说明其实在主桌面也硬停），并打印"桌面归属自检通过：GetCursorPos=err5"。
+2. 对照实验：起实例后连续 20 秒以 60ms 采样 `GetCursorPos` + `GetLastInputInfo`，同时发 10 个 ctl 操作
+   （`move 10 10` / `move 700 400` / `click` 等）。判据是"`idle` 增量与采样间隔对齐（±45ms）= 该窗口无真人输入"。
+   结果：**286 个无输入窗口，光标位移 0 次**。
+
+因此历史上看到的"光标乱跑"来自**取证探针自己调的 `SetCursorPos`**（测 `show` 位置时用过 300,300 / 3500,1900 等）。
+另有一个容易误认的来源：PiP 里的 overlay 光标是自绘的，它跟着 `s.cursor` 走，与主桌面光标无关。
+
+> 尺子教训：第一版判据只写 `idle 增长 > 30ms` 就判"无输入"，结果用户中途动一下鼠标也被算成"无输入期间光标被移动"，
+> 差点误判成产品 bug。**判无输入必须用 Δidle ≈ Δt（实测采样间隔），不能用固定阈值。**
+
