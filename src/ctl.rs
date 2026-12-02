@@ -277,18 +277,36 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 }
             }
             let fresh = seq_now > seq_before;
-            let got = with_app(|a| {
+            let wait_ms = t0.elapsed().as_millis();
+            // 锁内**只拷一份快照**，不落盘。
+            // 以前 save_bmp 是在持锁时做的：写 7~8MB BMP 期间抓帧线程拿不到锁，
+            // 画面会"偶尔停一下"，而且落盘一旦被 Defender 扫到就会把整个 ctl 回执拖到几秒
+            // （另一条对话报的"frame 读超时但其实已经落盘"就是这个形状）。
+            let snap = with_app(|a| {
                 let t = a.tasks.get(a.active)?;
                 let s = t.shared.lock().ok()?;
                 if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
                     return None;
                 }
-                let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
-                crate::thumb::save_bmp(&path, s.w as i32, s.h as i32, &s.data).ok()?;
-                Some((path, s.seq, s.w, s.h))
+                Some((s.seq, s.w, s.h, s.data.clone()))
             });
-            // with_app 自己返回 Option，闭包再返回 Option → 双层，flatten 掉
-            match got.flatten() {
+            let t_save = std::time::Instant::now();
+            let got = snap.flatten().and_then(|(seq, w, h, data)| {
+                let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
+                crate::thumb::save_bmp(&path, w as i32, h as i32, &data)
+                    .ok()
+                    .map(|_| (path, seq, w, h))
+            });
+            let save_ms = t_save.elapsed().as_millis();
+            if wait_ms + save_ms > 800 {
+                crate::util::log(&format!(
+                    "[ctl] frame {tag} 慢：等帧 {wait_ms}ms + 落盘 {save_ms}ms = {}ms（客户端 ReadTimeout 建议 ≥ 8000）",
+                    wait_ms + save_ms
+                ));
+            }
+            // with_app 返回 Option<Option<T>>（外层=有没有 App，内层=闭包里有没有取到东西），
+            // 上面已经 flatten 过一次，这里 got 就是 Option<(path,seq,w,h)>。
+            match got {
                 Some((p, seq, w, h)) => (
                     format!(
                         "ok frame {} ({w}x{h} seq={seq}{})",
@@ -321,7 +339,12 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
         }
         "shotpw" => match crate::thumb::shot_printwindow(if rest.is_empty() { "ctl" } else { rest }) {
-            Some(p) => (format!("ok shotpw {}", p.display()), false),
+            // 这条**不进 HELP**：它是诊断用的残路，对 PiP（DWM 合成层）实测全黑，
+            // 留在 HELP 里会让人以为"能截到画面"，是标准的假绿。要画面就用 frame/shot。
+            Some(p) => (
+                format!("ok shotpw {}（诊断用；对合成窗口通常全黑，要画面请用 frame/shot）", p.display()),
+                false,
+            ),
             None => ("err shotpw 拿不到（合成层内容，PrintWindow 抓不到）".into(), false),
         },
         "read" => match read_active() {
@@ -367,7 +390,7 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
 }
 
 const HELP: &str =
-    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | shotpw [tag] | show | hide | quit";
+    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | show | hide | quit";
 
 /// `WINDOWPLACEMENT`：`SetWindowPlacement` 用它恢复窗口位置，**不会激活窗口**。
 /// 这是 `SW_SHOWNOACTIVATE` 失灵时的兜底（实测 `--tasks 2` 时稳定失灵）。
@@ -424,6 +447,7 @@ pub fn selftest() {
 
     let mut pass = 0;
     let mut fail = 0;
+    let mut skip = 0;
     let mut check = |name: &str, ok: bool, detail: &str| {
         if ok {
             pass += 1;
@@ -432,6 +456,12 @@ pub fn selftest() {
             fail += 1;
             log(&format!("[ctltest] 不通过 {name} {detail}"));
         }
+    };
+    // 靶标里没有文本控件时（默认 `mspaint.exe` 就是这种），read/key 两项在语义上不可测。
+    // 这种时候必须显式打 SKIP，不能算 FAIL —— 假红会掩护真 bug（用户明确要求区分真假红绿）。
+    let mut skip_check = |name: &str, why: &str| {
+        skip += 1;
+        log(&format!("[ctltest] 跳过 {name} —— {why}"));
     };
 
     // ---- A. 进程内直调 ----
@@ -454,7 +484,16 @@ pub fn selftest() {
     std::thread::sleep(Duration::from_millis(700));
 
     let read = dispatch("read").0;
-    check("read 含写入内容", read.contains(marker), &read);
+    // `read` 只能拿到顶层标题时，说明这个靶标没有可读文本控件（mspaint 就是这样）。
+    let textless = read.contains("顶层窗口文本=标题");
+    if textless {
+        skip_check(
+            "read 含写入内容",
+            "靶标没有文本控件（`--launch` 换成 editwin.exe 可覆盖这一项）",
+        );
+    } else {
+        check("read 含写入内容", read.contains(marker), &read);
+    }
 
     // click 用"画面正中"而不是写死的 (300,200)：窗口尺寸、标签栏高度都按 DPI 走了以后，
     // 写死的坐标会落在缩略图留边之外，测的就不是注入而是巧合。
@@ -467,11 +506,15 @@ pub fn selftest() {
     let z = dispatch("type Z").0;
     std::thread::sleep(Duration::from_millis(600));
     let read2 = dispatch("read").0;
-    check(
-        "key enter + 续写",
-        enter.starts_with("ok ") && z.starts_with("ok ") && read2.contains("\\r\\n"),
-        &read2,
-    );
+    if read2.contains("顶层窗口文本=标题") {
+        skip_check("key enter + 续写", "靶标没有文本控件");
+    } else {
+        check(
+            "key enter + 续写",
+            enter.starts_with("ok ") && z.starts_with("ok ") && read2.contains("\\r\\n"),
+            &read2,
+        );
+    }
 
     // ---- B. TCP 冒烟 ----
     use std::io::{Read, Write};
@@ -505,7 +548,7 @@ pub fn selftest() {
     }
 
     log(&format!(
-        "[ctltest] 结束：通过 {pass} 项，不通过 {fail} 项 → 结论={}",
+        "[ctltest] 结束：通过 {pass} 项，跳过 {skip} 项，不通过 {fail} 项 → 结论={}",
         if fail == 0 { "通过" } else { "不通过" }
     ));
 }
@@ -590,17 +633,31 @@ pub fn snapshot_bmp(tag: &str) -> Option<(std::path::PathBuf, i32, i32, bool)> {
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
     let fresh = active_seq() > seq_before;
-    let got = with_app(|a| {
+    let wait_ms = t0.elapsed().as_millis();
+    // 同 `frame`：锁内只拿快照，落盘在锁外做，避免卡住抓帧线程。
+    let snap = with_app(|a| {
         let t = a.tasks.get(a.active)?;
         let s = t.shared.lock().ok()?;
         if s.w == 0 || s.h == 0 || s.data.len() < (s.w as usize) * (s.h as usize) * 4 {
             return None;
         }
-        let p = crate::util::dir().join(format!("shot_{tag}.bmp"));
-        crate::thumb::save_bmp(&p, s.w as i32, s.h as i32, &s.data).ok()?;
-        Some((p, s.w, s.h))
+        Some((s.w, s.h, s.data.clone()))
     });
-    got.flatten().map(|(p, w, h)| (p, w as i32, h as i32, fresh))
+    let t_save = std::time::Instant::now();
+    let got = snap.flatten().and_then(|(w, h, data)| {
+        let p = crate::util::dir().join(format!("shot_{tag}.bmp"));
+        crate::thumb::save_bmp(&p, w as i32, h as i32, &data)
+            .ok()
+            .map(|_| (p, w, h))
+    });
+    let save_ms = t_save.elapsed().as_millis();
+    if wait_ms + save_ms > 800 {
+        crate::util::log(&format!(
+            "[ctl] shot {tag} 慢：等帧 {wait_ms}ms + 落盘 {save_ms}ms = {}ms",
+            wait_ms + save_ms
+        ));
+    }
+    got.map(|(p, w, h)| (p, w as i32, h as i32, fresh))
 }
 
 fn active_seq() -> u64 {    with_app(|a| {

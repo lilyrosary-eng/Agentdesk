@@ -186,9 +186,56 @@ impl Desk {
                 reply.depth
             ));
         }
+        // ---- 通道正规化（别假设内存顺序）----
+        // X11 的 ZPixmap 原始字节由两件事决定：连接的 image byte order，以及视觉的
+        // red/green/blue mask。老代码直接 `[px[0], px[1], px[2], 0xff]` 拷贝，等于假设
+        // "LSBFirst + 标准 R=0xff0000/G=0xff00/B=0xff" —— 这个假设在绝大多数 Linux 成立，
+        // 但它是个没写出来的假设，一旦不成立就是红蓝互换（Windows 侧正是这么把粉色截成紫色的）。
+        // 现在按 mask 真正解析，并在日志里把实际值打出来，取证时能对。
+        let setup = self.conn.setup();
+        let lsb = setup.image_byte_order == xproto::ImageOrder::LSB_FIRST;
+        let (rm, gm, bm) = {
+            let root_vis = setup.roots[self.screen].root_visual;
+            let mut found = None;
+            'outer: for d in &setup.roots[self.screen].allowed_depths {
+                for v in &d.visuals {
+                    if v.visual_id == root_vis {
+                        found = Some((v.red_mask, v.green_mask, v.blue_mask));
+                        break 'outer;
+                    }
+                }
+            }
+            match found {
+                Some(m) if m.0 != 0 && m.1 != 0 && m.2 != 0 => m,
+                other => {
+                    log(&format!(
+                        "[x11] 警告：拿不到根视觉的通道 mask（{other:?}），退回标准 R=0xff0000/G=0xff00/B=0xff；\
+                         若出现红蓝互换就是这里"
+                    ));
+                    (0x00ff_0000, 0x0000_ff00, 0x0000_00ff)
+                }
+            }
+        };
+        // 一次性把结论打进日志：出色彩问题时能立刻判断是"假设错"还是"别的原因"。
+        log(&format!(
+            "[x11] 像素序：byte_order={} R=0x{rm:06x} G=0x{gm:06x} B=0x{bm:06x} depth={} → 统一输出 BGRA",
+            if lsb { "LSBFirst" } else { "MSBFirst" },
+            reply.depth
+        ));
+        let rs = rm.trailing_zeros();
+        let gs = gm.trailing_zeros();
+        let bs = bm.trailing_zeros();
         let mut out = Vec::with_capacity(w * h * 4);
         for px in data.chunks_exact(4).take(w * h) {
-            out.extend_from_slice(&[px[0], px[1], px[2], 0xff]);
+            let v = if lsb {
+                u32::from_le_bytes([px[0], px[1], px[2], px[3]])
+            } else {
+                u32::from_be_bytes([px[0], px[1], px[2], px[3]])
+            };
+            let r = ((v & rm) >> rs) as u8;
+            let g = ((v & gm) >> gs) as u8;
+            let b = ((v & bm) >> bs) as u8;
+            out.extend_from_slice(&[b, g, r, 0xff]);
         }
         Ok(Shot { w, h, data: out })
     }
