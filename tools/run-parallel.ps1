@@ -36,8 +36,27 @@ if (-not (Test-Path -LiteralPath $AgentDesk)) {
 }
 
 if ($Stop) {
-    Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
-    Write-Host "[run-parallel] 已清理旧实例" -ForegroundColor Yellow
+    # 【只清自己起过的实例】以前这里是 `Get-Process agentdesk | Stop-Process`，
+    # 会把**别的目录、别的会话**里的 AgentDesk 一起关掉（发布版和开发版同名）。
+    # 现在只认两件事同时成立：① 在本脚本的记录文件里；② 进程路径还是本脚本那个 exe。
+    $recFile = Join-Path $env:TEMP ("agentdesk\run-parallel_{0}.json" -f ([IO.Path]::GetFileName($AgentDesk)))
+    $old = @()
+    if (Test-Path -LiteralPath $recFile) {
+        try { $old = @(Get-Content -LiteralPath $recFile -Raw | ConvertFrom-Json) } catch { $old = @() }
+    }
+    $killed = @()
+    foreach ($o in $old) {
+        $pr = Get-Process -Id $o.Pid -ErrorAction SilentlyContinue
+        if ($pr -and $pr.Path -eq $AgentDesk) {
+            Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue
+            $killed += $pr.Id
+        }
+    }
+    if ($killed.Count -gt 0) {
+        Write-Host "[run-parallel] 已清理上次由本脚本启动的实例：$($killed -join ',')" -ForegroundColor Yellow
+    } else {
+        Write-Host "[run-parallel] 没有本脚本记录在案的旧实例；其他 AgentDesk 一律没动（含发布版/别的会话）" -ForegroundColor Yellow
+    }
     Start-Sleep -Seconds 2
 }
 
@@ -65,6 +84,13 @@ for ($i = 0; $i -lt $Cmd.Count; $i++) {
 }
 
 Start-Sleep -Seconds $WaitSec
+
+# 把本次启动的实例记下来：下次 `-Stop` 只清这些，不碰任何别的 AgentDesk。
+$recFile = Join-Path $env:TEMP ("agentdesk\run-parallel_{0}.json" -f ([IO.Path]::GetFileName($AgentDesk)))
+New-Item -ItemType Directory -Force -Path (Split-Path $recFile) | Out-Null
+@($rows | ForEach-Object { [pscustomobject]@{ Pid = $_.PID; Cmd = $_.命令 } }) |
+    ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $recFile -Encoding utf8
+Write-Host "[run-parallel] 本次实例已记录到 $recFile（-Stop 只清这些）" -ForegroundColor DarkGray
 
 # 端口是自动顺延分配的，从落盘文件里认领各自的那一个
 foreach ($r in $rows) {

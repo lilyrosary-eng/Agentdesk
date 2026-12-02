@@ -5,3 +5,6 @@ _frame_*.png
 
 _*.png
 _*.jpg
+
+# Linux 交叉编译检查缓存（DB 本地用，别提交）
+target_linux_check/

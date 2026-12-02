@@ -29,7 +29,7 @@ const WIN_H: i32 = 760;
 
 /// PiP 的默认物理尺寸：按主屏宽度取一半左右（4K/250% 上固定 1100 会小得没法看），
 /// 1.45 的宽高比保住画面不变形。`AGENTDESK_WIN=<宽>x<高>` 可覆盖。
-fn pip_size() -> (i32, i32) {
+pub(crate) fn pip_size() -> (i32, i32) {
     static V: OnceLock<(i32, i32)> = OnceLock::new();
     *V.get_or_init(|| {
         if let Ok(s) = std::env::var("AGENTDESK_WIN") {

@@ -362,12 +362,27 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             if pip.is_null() {
                 ("err 没有窗口".into(), false)
             } else {
+                // `show off` / `show offscreen`：先把窗口停到虚拟屏左侧之外，再显示。
+                // 用途是"后台验收"—— 窗口算可见（DWM 缩略图后端生效、frame 能取真像素），
+                // 但用户屏幕上一个像素都不占。实测屏幕外窗口仍然被 DWM 合成，
+                // 抓帧白点采样 745/805，与屏内一致。
+                let off = rest.eq_ignore_ascii_case("off") || rest.eq_ignore_ascii_case("offscreen");
                 show_noactivate(pip);
+                // 顺序很重要：**先显示、后移屏**。
+                // 反过来的话 GetWindowRect 拿到的是最小化占位矩形（实测 391x61），
+                // 移到屏幕外之后 ShowWindow 又把窗口恢复成 2100x1450 盖回屏幕中央。
+                if off {
+                    park_offscreen(pip);
+                }
                 // 立刻叫醒抓帧线程跑一轮：后端切换（PrintWindow ↔ DWM 缩略图）发生在抓帧线程里，
                 // 它可能正处在 IDLE_MS/OFF_MS 的休眠中，不唤醒的话 `state` 会滞后 1~2 秒
                 // 仍报旧的 printwindow（实测：验收里"可见态自动切缩略图"因此假红）。
                 crate::capture::demand();
-                ("ok show（已显示，未抢前台/未置顶）".into(), false)
+                let where_ = if off { "（屏幕外，不占你屏幕）" } else { "" };
+                (
+                    format!("ok show{where_}（已显示，未抢前台/未置顶）"),
+                    false,
+                )
             }
         }
         "hide" => {
@@ -408,6 +423,42 @@ struct Wpl {
 extern "system" {
     fn GetWindowPlacement(h: HWND, p: *mut Wpl) -> BOOL;
     fn SetWindowPlacement(h: HWND, p: *const Wpl) -> BOOL;
+}
+
+/// 把 PiP 停到**虚拟屏左侧之外**（仍然可见、仍然被 DWM 合成，只是不在任何显示器里）。
+/// 这是"后台验收"的关键：`show` 默认会把窗口弹在屏幕中央盖住用户正在看的东西，
+/// 而验收需要的只是"窗口处于可见态"，不需要用户看见它。
+fn park_offscreen(pip: HWND) {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(pip, &mut r) == 0 {
+            crate::util::log(&format!(
+                "[ctl] show off：GetWindowRect 失败 err={}，跳过移屏",
+                GetLastError()
+            ));
+            return;
+        }
+        let mut w = r.right - r.left;
+        let mut h = r.bottom - r.top;
+        // 兜底：万一拿到的还是最小化占位矩形（391x61），就用 PiP 的目标尺寸，
+        // 免得把"移屏"算成移了个空壳。
+        if w < 800 || h < 600 {
+            let (tw, th) = crate::app_win::pip_size();
+            crate::util::log(&format!(
+                "[ctl] show off：窗口矩形异常 {w}x{h}（疑似最小化占位），改用目标尺寸 {tw}x{th}"
+            ));
+            w = tw;
+            h = th;
+        }
+        // SM_XVIRTUALSCREEN = 76：多显示器时取最左那一块的左边界，避免移到"副屏之外"仍可见
+        let vx = GetSystemMetrics(76);
+        let x = vx - w - 200;
+        let ok = SetWindowPos(pip, std::ptr::null_mut(), x, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        crate::util::log(&format!(
+            "[ctl] show off：窗口 {w}x{h} 移到 ({x},0)（虚拟屏左边界 {vx}）→ {}",
+            if ok != 0 { "成功" } else { "失败" }
+        ));
+    }
 }
 
 /// 显示 PiP 且**绝不激活它**。两条路依次尝试，每一步都打日志。

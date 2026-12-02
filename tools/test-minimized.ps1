@@ -175,6 +175,13 @@ if ($free.Count -eq 0) { throw "47821-47830 全被占用，无法启动（没有
 "清场完成：还有 $($free.Count) 个空闲端口（首用 $($free[0])），未按进程名误杀"
 
 # ============ B. 启动（后台）============
+# 虚拟屏最左边界（多显示器时取最左那块），"窗口是否完全在屏幕外"用它判定
+$script:screenL = 0
+try {
+    Add-Type -Name SM -Namespace WQ -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);' -ErrorAction SilentlyContinue
+    $script:screenL = [WQ.SM]::GetSystemMetrics(76)
+} catch { $script:screenL = 0 }
+"虚拟屏左边界 = $($script:screenL)"
 $a = Launch-One "--tasks $Tasks --launch `"$Target`""
 $fg0 = [WQ2]::GetForegroundWindow()
 Check '启动成功且拿到真实端口' (($a.Pid -gt 0) -and ($a.Port -ge 47821) -and ($a.Pip -ne 0)) "pid=$($a.Pid) 端口=$($a.Port) PiP=0x$('{0:x}' -f $a.Pip) 桌面=$($a.Desk)"
@@ -284,9 +291,16 @@ Check '两实例都保持最小化' ([WQ2]::IsIconic($a.Pip) -and [WQ2]::IsIconi
 # ============ H. 可见态：自动切 DWM 缩略图（CPU 极低，且仍能取到真像素）============
 # 这一段是"双后端"的验收：show 只是显示，不抢前台；可见后应自动切到缩略图后端，
 # 且 frame 必须还能拿到真画面（靠抓帧线程强制跑一轮 PrintWindow，不靠屏幕读——屏幕读会被遮挡物污染）。
-Send-Ctl $a.Port 'show' | Out-Null
+#
+# 用 `show off` 而不是 `show`：验收要的是"窗口处于可见态"，**不是**"让用户看见它"。
+# 普通 show 会把 2100x1450 的窗口弹在屏幕中央盖住用户正在看的东西（本项目用户明确抱怨过
+# "本应后台验证，但总在前台出现"）。`show off` 先把窗口停到虚拟屏左侧之外再显示，
+# 窗口仍是可见态、DWM 缩略图仍生效、frame 仍能取真像素，但用户屏幕上一个像素都不占。
+Send-Ctl $a.Port 'show off' | Out-Null
 Start-Sleep -Milliseconds 2500
 Sample-Fg $a.Pip
+$wrVis = New-Object RDM; [WQ2]::GetWindowRect($a.Pip, [ref]$wrVis) | Out-Null
+Check '可见态窗口完全在屏幕外（后台验收不打扰用户）' ($wrVis.R -lt $script:screenL) "窗口右边界=$($wrVis.R) 虚拟屏左边界=$($script:screenL)"
 $stVis = Send-Ctl $a.Port 'state'
 Check '可见态自动切到 DWM 缩略图' ($stVis -match '后端=dwm-thumbnail') $stVis
 $cpuVis0 = (Get-Process -Id $a.Pid).CPU

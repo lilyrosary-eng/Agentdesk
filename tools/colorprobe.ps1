@@ -13,7 +13,14 @@ $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'target\release\agentdesk.exe'
 if (-not (Test-Path $exe)) { throw "找不到 $exe（先 cargo build --release）" }
 
-Get-Process agentdesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID } | Stop-Process -Force
+Get-Process agentdesk -ErrorAction SilentlyContinue |
+    Where-Object { $_.Id -ne $PID -and $_.Path -eq $exe } |
+    ForEach-Object {
+        # 只清**本仓库这个 exe 路径**的实例；同名但别的目录（发布包 / 别的会话）一律不碰。
+        # 按进程名一锅端会把别人的会话关掉 —— 这条已经真出过事故。
+        Write-Host "[colorprobe] 清理本仓库旧实例 pid=$($_.Id)" -ForegroundColor Yellow
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
 
 # 目标程序：一个铺满纯色的 WinForms 窗口
 $code = @"
