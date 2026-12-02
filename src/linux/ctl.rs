@@ -363,7 +363,16 @@ fn dispatch(cmd: &str, app: &Arc<Mutex<App>>) -> (String, bool) {
             super::request_show(false);
             ("ok hide（收起 PiP 窗口；抓帧与注入照旧）".into(), false)
         }
-        "quit" => ("ok bye".into(), true),
+        // 【2026-12-02 修】与 Windows 对齐：quit 只断连接，exit 才真退出。
+        // 旧版 help 写"quit 退出并还原会话"，但 QUIT 从未被 store，语义是假的。
+        "quit" => (
+            "ok bye（仅断开本连接，实例继续运行；要退出请发 exit）".into(),
+            true,
+        ),
+        "exit" => {
+            super::QUIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            ("ok exiting（实例正在退出，会还原 a11y/会话）".into(), true)
+        }
         _ => (format!("err 未知命令：{head}"), false),
     }
 }
@@ -1096,7 +1105,8 @@ fn help(arg: &str) -> String {
         ("fctx", "<frame号|reset>", "只看某个 frame 的快照"),
         ("frame", "[标签]", "存帧图片到会话目录"),
         ("show / hide", "", "显示/收起 PiP"),
-        ("quit", "", "退出并还原会话"),
+        ("quit", "", "仅断开本连接（实例继续跑）"),
+        ("exit", "", "退出实例并还原 a11y/会话"),
         ("help", "[命令]", "本帮助"),
     ];
     let q = arg.trim().to_ascii_lowercase();
