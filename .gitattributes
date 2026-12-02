@@ -1,0 +1,53 @@
+# AgentDesk 跨 Windows/Linux 协作：统一换行，避免把 CRLF/LF 差异误记成代码改动。
+#
+# 事故背景（2026-12-02）：DB 在 Windows 写 CRLF、W 在 Linux 写 LF，
+# 没有 .gitattributes 时 git 把 app_win.rs 整文件记成 5528 行改动——
+# 真正改动是 0 行。最后靠手工 git checkout 恢复，这是本该由本文件自动处理的事。
+#
+# 规则原则：
+#   1. 文本一律 text=auto：入库统一 LF，检出时按平台 core.autocrlf 决定。
+#      两端 worktree 各用各的换行，但 git 里的 blob 只有一份 LF。
+#   2. 二进制明确 -text：图片/字体/压缩包/可执行文件不碰换行。
+#   3. 生成物与临时文件不参与。
+
+# ---- 默认：让 git 自己判断文本/二进制并归一化 ----
+* text=auto eol=lf
+
+# ---- 明确二进制：不做任何换行转换 ----
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.gif    binary
+*.bmp    binary
+*.ico    binary
+*.cur    binary
+*.svg    binary
+*.pdf    binary
+*.zip    binary
+*.gz     binary
+*.tar    binary
+*.woff   binary
+*.woff2  binary
+*.ttf    binary
+*.otf    binary
+*.exe    binary
+*.dll    binary
+*.pdb    binary
+*.bin    binary
+
+# ---- 明确文本（即使 git 检测犹豫也按文本处理）----
+*.rs     text eol=lf
+*.toml   text eol=lf
+*.md     text eol=lf
+*.sh     text eol=lf
+*.ps1    text eol=lf
+*.py     text eol=lf
+*.json   text eol=lf
+*.html   text eol=lf
+*.txt    text eol=lf
+*.yml    text eol=lf
+*.yaml   text eol=lf
+.gitignore text eol=lf
+
+# shell 脚本在 Windows 上检出也必须 LF，否则 bash 报 \r 错误
+*.sh text eol=lf
