@@ -42,6 +42,16 @@ pub struct Shared {
     pub cursor: POINT,
     /// PrintWindow 是否成功（false 时画面上可能全黑）
     pub last_ok: bool,
+    /// **这一帧是不是"明知拿不到内容"的空图**（GPU 合成窗口）。
+    ///
+    /// egui/wgpu、D3D、OpenGL 的目标窗口在隐藏桌面上不参与 DWM 合成，
+    /// `PrintWindow(目标)` 和 `PrintWindow(PiP 的 DWM 缩略图)` **都只能拿到标题栏 + 纯白**。
+    /// 实测 AboutMusic(egui) 两条路都是白图，帧哈希完全相同。
+    ///
+    /// 没有这个标记，`frame` 会回一句 `ok`，agent 以为"我看见界面了"，
+    /// 然后对着白图瞎点 —— 这比报错更糟。置 true 时 ctl 必须明确告诉 agent
+    /// "像素不可信，请用 ulist/uread 验证"。
+    pub blank: bool,
     /// 这块桌面上的全部可见窗口（**按 Z 序，最上面的在前**）。
     /// 空 = 还没采到 / 只有 PrintWindow 单窗口模式。
     pub views: Vec<View>,
@@ -66,6 +76,7 @@ impl Default for Shared {
             alive: false,
             cursor: POINT { x: -1, y: -1 },
             last_ok: false,
+            blank: false,
             views: Vec::new(),
             cw: 0,
             ch: 0,

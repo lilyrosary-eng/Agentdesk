@@ -319,14 +319,33 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             if active_hwnd() == 0 {
                 return ("err target_not_ready：当前任务窗口还没就绪，拒绝注入（防止打进上一个任务）；先看 state/tabs".into(), false);
             }
+            // 【2026-12-02 修 P0】Chromium/WebView2/Tauri 不认 WM_CHAR，旧版一律回 ok 是假绿
+            // （agent 实测 type agentdesk 搜索框仍空）。按目标类名自动改走 KEYDOWN 路。
+            let cls = crate::win::class_of(target_hwnd() as crate::win::HWND).to_ascii_lowercase();
+            let needs_keydown = cls.starts_with("chrome_widgetwin")
+                || cls.starts_with("chrome_renderwidgethost")
+                || cls.contains("webview2")
+                || cls.contains("tauri")
+                || cls == "windows.ui.core.corewindow";
             for ch in text.chars() {
                 let mut buf = [0u16; 2];
                 for u in ch.encode_utf16(&mut buf).iter() {
-                    send(Action::Char(*u));
+                    if needs_keydown {
+                        send(Action::KeyText(*u));
+                    } else {
+                        send(Action::Char(*u));
+                    }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                std::thread::sleep(std::time::Duration::from_millis(if needs_keydown { 12 } else { 8 }));
             }
-            (format!("ok type {} 字符", text.chars().count()), false)
+            (
+                format!(
+                    "ok type {} 字符{}",
+                    text.chars().count(),
+                    if needs_keydown { "（Chromium 系，自动走 KEYDOWN）" } else { "" }
+                ),
+                false,
+            )
         }
         // typek = "打字（键盘事件版）"：Chromium/Electron 类窗口（游戏、内嵌浏览器）不认 WM_CHAR，
         // 只能喂 KEYDOWN。Win32 文本控件请用 `type`（不然大小写会被键盘状态吃掉）。
@@ -414,23 +433,24 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
                 // 否则目标刚退出那一秒 frame 仍会 ok + 旧帧。
                 let win_alive =
                     s.hwnd != 0 && unsafe { crate::win::IsWindow(s.hwnd as crate::win::HWND) } != 0;
-                Some((s.seq, s.w, s.h, s.data.clone(), s.alive && win_alive, age_ms))
+                Some((s.seq, s.w, s.h, s.data.clone(), s.alive && win_alive, age_ms, s.blank))
             });
             // 【2026-12-02 修】目标已退出（桌面无可见窗口）时，哪怕还有旧像素也直接报错。
             // 旧行为是 ok + "复用上一帧"，agent 会对着 8 秒前的死帧继续决策/点击，全部点空
             // 却每条都回 ok —— 对控制型工具是最危险的默认。
-            if let Some(Some((_, _, _, _, false, _))) = &snap {
+            if let Some(Some((_, _, _, _, false, _, _))) = &snap {
                 return (
-                    "err target_gone：目标桌面无可见窗口（旧帧仅留取证，不再当新帧返回）".into(),
+                    "err target_gone：目标桌面无可见窗口（旧帧仅留取证，不再当新帧返回）。\
+                     若应用还在慢启动，先看 state 的 phase=starting，不要重启实例".into(),
                     false,
                 );
             }
             let t_save = std::time::Instant::now();
-            let got = snap.flatten().and_then(|(seq, w, h, data, alive, age_ms)| {
+            let got = snap.flatten().and_then(|(seq, w, h, data, alive, age_ms, blank)| {
                 let path = crate::util::dir().join(format!("frame_{tag}.bmp"));
                 crate::thumb::save_bmp(&path, w as i32, h as i32, &data)
                     .ok()
-                    .map(|_| (path, seq, w, h, alive, age_ms))
+                    .map(|_| (path, seq, w, h, alive, age_ms, blank))
             });
             let save_ms = t_save.elapsed().as_millis();
             if wait_ms + save_ms > 800 {
@@ -442,15 +462,26 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             // with_app 返回 Option<Option<T>>（外层=有没有 App，内层=闭包里有没有取到东西），
             // 上面已经 flatten 过一次，这里 got 就是 Option<(path,seq,w,h)>。
             match got {
-                Some((p, seq, w, h, _alive, age_ms)) => {
+                Some((p, seq, w, h, _alive, age_ms, blank)) => {
                     // stale/age_ms 让调用方自己判断"画面是不是真的在动"：
                     // 旧回执只说"复用上一帧"，不说是 50ms 前还是 8 秒前。
                     let stale = if fresh { 0 } else { 1 };
+                    // blank=1 是最重要的一条可观测性：GPU 合成窗口在隐藏桌面上
+                    // 只能拿到标题栏 + 纯白。不说清楚，agent 会对着白图瞎点还以为是真界面。
+                    let warn = if blank {
+                        " blank=1 注意：这张图**没有内容**（目标很可能是 GPU 合成：egui/wgpu/D3D/OpenGL，\
+                         隐藏桌面上不参与 DWM 合成，PrintWindow 与 DWM 缩略图都只有标题栏+纯白）。\
+                         像素不可信，请用 ulist / uread 读界面、uclickname 按语义点击，不要按坐标猜"
+                    } else {
+                        ""
+                    };
                     (
                         format!(
-                            "ok frame {} ({w}x{h} seq={seq} stale={stale} age_ms={age_ms}{})",
+                            "ok frame {} ({w}x{h} seq={seq} stale={stale} age_ms={age_ms} blank={}{}){}",
                             p.display(),
-                            if fresh { "" } else { " 复用上一帧(未等到新帧)" }
+                            blank as u8,
+                            if fresh { "" } else { " 复用上一帧(未等到新帧)" },
+                            warn
                         ),
                         false,
                     )
@@ -1088,6 +1119,19 @@ fn windows(arg: &str) -> String {
         }
         let (h, title, _) = &ws[n - 1];
         target.store(*h, std::sync::atomic::Ordering::Relaxed);
+        // 【2026-12-02 修】win N 以前只改 target（抓帧画面会切），但 state 的 hwnd
+        // 来自 shared.hwnd（抓帧线程的"主目标"），两者不同步 → agent 看到 state 仍指向旧窗口，
+        // 判定"win 2 没切换成功"。这里同步 shared.hwnd 并清 stale 标记，让 state 一致。
+        with_app(|a| {
+            if let Some(t) = a.tasks.get(a.active) {
+                if let Ok(mut s) = t.shared.lock() {
+                    s.hwnd = *h;
+                    s.title = title.clone();
+                    s.alive = true;
+                }
+            }
+            Some(())
+        });
         crate::capture::poke();
         return format!("ok 切到窗口 {n}/{} hwnd=0x{h:x} title=\"{title}\"", ws.len());
     }
@@ -1095,7 +1139,14 @@ fn windows(arg: &str) -> String {
     let mut out = format!("ok {} 个窗口（任务 {}）", ws.len(), idx_task);
     for (i, (h, title, _)) in ws.iter().enumerate() {
         let mark = if *h == cur { "*" } else { " " };
-        out.push_str(&format!("\n{}{} hwnd=0x{h:x} title=\"{title}\"", mark, i + 1));
+        // 【2026-12-02 修】无标题窗口以前显示 title="" ，agent 当成"没有可选窗口"。
+        // 类名总是有的，用它代替，至少一个可辨认的标识。
+        let shown = if title.is_empty() {
+            format!("<无标题 class={}>", crate::win::class_of(*h as crate::win::HWND))
+        } else {
+            title.clone()
+        };
+        out.push_str(&format!("\n{}{} hwnd=0x{h:x} title=\"{shown}\"", mark, i + 1));
     }
     out
 }
@@ -1114,8 +1165,18 @@ fn state() -> Option<String> {
         // 这里即时 IsWindow 校验：窗口句柄销毁后立刻 alive=0，不等抓帧线程醒来。
         let win_alive = s.hwnd != 0 && unsafe { crate::win::IsWindow(s.hwnd as crate::win::HWND) } != 0;
         let alive = s.alive && win_alive;
+        // 【2026-12-02 修】慢启动（VST3 扫描等 45s）期间 hwnd=0/alive=0，
+        // 但 win 已能枚举到窗口。二值 alive 会让 agent 误判"目标已死"并重启一个
+        // 正在启动的程序。alive=0 时查一次桌面窗口数：有窗口 = starting，没有 = gone。
+        let phase = if alive {
+            "ready"
+        } else if !t.desk.is_null() && !crate::desktop::window_list(t.desk).is_empty() {
+            "starting"
+        } else {
+            "gone"
+        };
         Some(format!(
-            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} age_ms={} alive={} 视图={} title=\"{}\"",
+            "task={} hwnd=0x{:x} 目标窗口={}x{} 光标=({},{}) 后端={} 帧={} age_ms={} alive={} phase={} 视图={} title=\"{}\"",
             a.active,
             s.hwnd,
             s.w,
@@ -1126,6 +1187,7 @@ fn state() -> Option<String> {
             s.seq,
             age_ms,
             if alive { 1 } else { 0 },
+            phase,
             s.views.len(),
             s.title
         ))
@@ -1252,18 +1314,32 @@ fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
         *CLICK_ARMED.lock().unwrap() = Some((task_id, target));
     }
 
-    send(Action::Move(x, y));
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    for i in 0..rounds {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-        send(Action::Button { right: false, down: true });
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        send(Action::Button { right: false, down: false });
-        std::thread::sleep(std::time::Duration::from_millis(150));
+    // 【2026-12-02 修 P0】真正的 UIA 优先：先试 UIA，成功就**不发**鼠标消息。
+    // 旧实现先发 PostMessage、再调 UIA 拼回执——对 WebView2/Chromium 这类不认消息注入的
+    // 目标，那一下必然无效，但回执带"经 UIA"还报 ok，是假绿（agent 实测搜索框仍为空）。
+    let uia_on = std::env::var("AGENTDESK_CLICK_UIA").map(|v| v != "0").unwrap_or(true);
+    let mut via_uia = None;
+    if uia_on {
+        // 鼠标消息只改变共享光标态，UIA 按坐标找元素不依赖它，但先 Move 让 state 一致。
+        send(Action::Move(x, y));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        via_uia = crate::uia::click_at(target_hwnd(), x, y);
     }
-    // 兼容性判定 + 通道选择（UIA 优先）：
+    let uia_how = via_uia.clone();
+    if via_uia.is_none() {
+        // UIA 找不到可点控件（纯画布/自绘区）才走老路：PostMessage 鼠标消息。
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        for i in 0..rounds {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            send(Action::Button { right: false, down: true });
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            send(Action::Button { right: false, down: false });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    // 兼容性判定（UIA 已试过，这里只决定警告文案）：
     //   隐藏桌面不是输入桌面，PostMessage 出去的鼠标消息带不了真实的按键/光标状态
     //   （GetKeyState 读不到），所以凡是要"按下"语义的界面都会无视它——实测新版画图
     //   单击不动、down+move+up 整条拖拽也一个像素不变；UWP/XAML 干脆连消息都不收。
@@ -1271,32 +1347,31 @@ fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
     //   所以这里改成 **先走 UIA**，按"包含该点的最小元素"找控件并 Invoke；
     //   找不到可 Invoke 的元素（纯画布/自绘区域/没有 provider）才退回 PostMessage。
     //   环境变量 AGENTDESK_CLICK_UIA=0 可强制只走老路（排障用）。
-    let uia_on = std::env::var("AGENTDESK_CLICK_UIA").map(|v| v != "0").unwrap_or(true);
-    let (warn, how) = {
-        let via_uia = if uia_on {
-            crate::uia::click_at(target_hwnd(), x, y)
-        } else {
-            None
-        };
-        match via_uia {
-            Some(way) => (String::new(), format!("；经 UIA（{way}），未经过鼠标消息")),
-            None => {
-                let cls = crate::input::last_hit_class();
-                let low = cls.to_ascii_lowercase();
-                let unresponsive = low.starts_with("afx:")
-                    || cls == "Windows.UI.Core.CoreWindow"
-                    || cls == "ApplicationFrameWindow"
-                    || cls == "Static";
-                if unresponsive {
-                    (
-                        format!(
-                            "；注意：此处没有可 Invoke 的 UIA 元素（纯画布/自绘区），窗口类 {cls} 又不认鼠标消息，这一下很可能没反应（见 README 13.21）"
-                        ),
-                        String::new(),
-                    )
-                } else {
-                    (String::new(), String::new())
-                }
+    let (warn, how) = match uia_how {
+        Some(way) => (String::new(), format!("；经 UIA（{way}），未经过鼠标消息")),
+        None => {
+            let cls = crate::input::last_hit_class();
+            let low = cls.to_ascii_lowercase();
+            // WebView2/Chromium/Electron/Tauri 一律不认 PostMessage 的鼠标消息（实测
+            // Chrome_WidgetWin_0 上 type/click 都假绿）。这类窗口必须显式警告。
+            let unresponsive = low.starts_with("afx:")
+                || cls == "Windows.UI.Core.CoreWindow"
+                || cls == "ApplicationFrameWindow"
+                || cls == "Static"
+                || low.starts_with("chrome_widgetwin")
+                || low.starts_with("chrome_renderwidgethost")
+                || low.contains("webview2")
+                || low.contains("tauri");
+            if unresponsive {
+                (
+                    format!(
+                        "；警告：此处没有可 Invoke 的 UIA 元素，窗口类 {cls} 不认 PostMessage 鼠标消息，\
+                         这一下很可能没反应。Web 内容请走内置 CDP 通道（--browser），或用 uclickname/utype"
+                    ),
+                    String::new(),
+                )
+            } else {
+                (String::new(), String::new())
             }
         }
     };

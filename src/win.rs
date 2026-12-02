@@ -631,6 +631,9 @@ extern "system" {
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn GetWindowDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+    /// 取单点像素（COLORREF = 0x00BBGGRR）。用来判断"这块画面是不是空的"：
+    /// GPU 合成窗口的 PrintWindow 会返回成功但客户区纯白，只有看像素才认得出来。
+    pub fn GetPixel(hDC: HDC, x: i32, y: i32) -> u32;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     /// 窗口类光标：记事本的输入框会挂 IDC_IBEAM，用它才能画出"该有的那支光标"
     pub fn GetClassLongPtrW(hWnd: HWND, nIndex: i32) -> usize;
@@ -772,6 +775,9 @@ pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     // COLORREF: 0x00BBGGRR
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
+
+/// `GetPixel` 失败时的返回值。
+pub const CLR_INVALID: u32 = 0xFFFF_FFFF;
 
 /// 窗口类名（小写），用于日志/判定。读不到时返回 "?"，不 panic。
 pub fn class_of(h: HWND) -> String {
@@ -936,4 +942,18 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
+    /// 复制句柄给退出码监视线程用，避免和 desktop::shutdown() 的 CloseHandle 双关。
+    pub fn DuplicateHandle(
+        h_source_process: HANDLE,
+        h_source_handle: HANDLE,
+        h_target_process: HANDLE,
+        lp_target_handle: *mut HANDLE,
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_options: u32,
+    ) -> i32;
+    /// 查子进程退出码；STILL_ACTIVE(259) = 仍在运行。
+    pub fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
 }
+
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x0002;

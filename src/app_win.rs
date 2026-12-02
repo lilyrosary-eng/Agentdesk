@@ -205,7 +205,16 @@ pub(crate) fn send(a: Action) {
 }
 
 pub fn run() {
+    // 版本查询必须放在 util::init() 之前：init 会往 stdout 打启动日志，
+    // 让 `--version` 的输出里混进别的东西，脚本就没法做严格字符串比对
+    // （pack.ps1 靠这个判断"exe 是不是本次编译的"）。
+    if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
+        println!("agentdesk {}", util::BUILD);
+        std::process::exit(0);
+    }
     util::init();
+    // 版本号必须是日志第一行：拿到日志就知道这是哪个包跑的，不用再猜 exe 是哪次编的。
+    util::log(&format!("[main] AgentDesk build={}（版本号=打包时间）", util::BUILD));
 
     // DPI 感知必须在**建任何窗口之前**设置，而且两条路径都要有：
     //   · 宿主：窗口尺寸/点击反算全按物理像素算；
@@ -286,8 +295,10 @@ pub fn run() {
                    --cursortest / --thumbtest / --hivetest / --barshot / --barshot 探针\n\
                    --front / --pw / --thumb   前台显示 / 强制 PrintWindow / DWM 缩略图\n\
                    --res <native|320..4096>   抓帧分辨率\n\
+                   --version, -V              打印版本号（= 打包时间）后退出\n\
                    --help, -h                 本帮助（不启动任何实例）\n\
-                 \n未知 --xxx 一律 err unknown arg 并退 2，不会静默启动。"
+                 \n注意：--no-gui 仅 Linux 端支持（Windows 端没有无窗口 ctl 模式）。\n\
+                 未知 --xxx 一律报错退 2，不会静默启动。"
             );
             std::process::exit(0);
         } else if a == "--launch" {
@@ -416,6 +427,14 @@ pub fn run() {
             }
         } else if after_launch && !a.starts_with("--") {
             extra.push(a);
+        } else if a == "--no-gui" {
+            // 【2026-12-02 修】Linux 端支持 --no-gui（不建 PiP、只跑 ctl），Windows 端没有这条路径。
+            // 以前它被静默忽略、落进正常启动流程（在用户桌面开 PiP），现在明确报错并指路。
+            util::log(
+                "[main] 错误：--no-gui 只在 Linux 端支持；Windows 端请用 --ctltest 自检，\
+                 或 --session/--browser（若走浏览器通道）。不进入启动流程。",
+            );
+            std::process::exit(2);
         } else if a.starts_with("--") {
             // 【2026-12-02 修】静默忽略未知参数是危险的：
             // 打错一个字（--colorbmp 写成 --colorbmp2）不会报错，而是落进正常启动流程，
@@ -708,6 +727,31 @@ fn spawn_task(id: usize) -> Option<()> {
             util::log(&format!("[task{id}] 建目录 {} 失败: {e}", d.display()));
         }
         env_extra.push((k.to_string(), d.display().to_string()));
+    }
+    // 【2026-12-02 修】隔离 APPDATA 后，某些应用依赖放在宿主 APPDATA 根的 anchor 文件
+    // （实测：安得云荟的 andeyunhui.dataroot.json 缺失 → setup 阶段断链崩溃）。
+    // 通用解法：AGENTDESK_SEED_FILES 指定要 seed 进每任务 APPDATA 根的文件（分号分隔）。
+    // 不复制整个 APPDATA（太重、会污染隔离），只搬显式列出的 anchor。
+    let seed_files = std::env::var("AGENTDESK_SEED_FILES").unwrap_or_default();
+    for src in seed_files.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let from = std::path::Path::new(src);
+        let Some(name) = from.file_name() else {
+            util::log(&format!("[task{id}] seed 跳过（无文件名）：{src}"));
+            continue;
+        };
+        let to = base.join("roaming").join(name);
+        match std::fs::copy(from, &to) {
+            Ok(n) => util::log(&format!(
+                "[task{id}] seed {} → {}（{n} 字节）",
+                from.display(),
+                to.display()
+            )),
+            Err(e) => util::log(&format!(
+                "[task{id}] seed 失败 {} → {}：{e}（源文件缺失时应用可能 setup 崩溃）",
+                from.display(),
+                to.display()
+            )),
+        }
     }
     util::log(&format!(
         "[task{id}] 可写层 = {}（共享底座：{}）",

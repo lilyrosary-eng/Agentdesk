@@ -8,6 +8,17 @@ use std::time::Instant;
 static START: OnceLock<Instant> = OnceLock::new();
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
+/// 构建版本号 = 打包时间（`yyyyMMdd-HHmm`），由 `tools/pack.ps1` 通过
+/// `AGENTDESK_BUILD` 注入、`build.rs` 编译进 exe。非发布构建是 `dev`。
+///
+/// 存在的意义只有一个：**让"哪个是新的"不用猜**。文件名、`--version`、
+/// 启动日志首行三处是同一个字符串，而且复制/解压不会改它（mtime 会）。
+pub const BUILD: &str = match option_env!("AGENTDESK_BUILD") {
+    Some(v) => v,
+    None => "dev",
+};
+
+
 pub fn dir() -> PathBuf {
     let d = std::env::temp_dir().join("agentdesk");
     let _ = std::fs::create_dir_all(&d);

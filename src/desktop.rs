@@ -426,6 +426,68 @@ pub fn launch(
         pi.dwThreadId,
         env_extra.len()
     ));
+    // 【2026-12-02 修】子进程"启动后立刻消失"以前只留一行"已启动 pid"，
+    // 看起来就是"窗口没出现"——实测一次是 create_dir_all 失败 os error 1921 + Rust panic，
+    // 靠外层包装器才抓到。这里起一个轻量守护线程轮询退出码并落日志，
+    // 至少让"进程起来了又没了 + 退出码"这件事显式可见。
+    // 不重定向 stdout/stderr：CREATE_NEW_CONSOLE 的控制台程序依赖自己的控制台，
+    // 改管道会破坏隐藏桌面里看终端的场景；需要时用 AGENTDESK_CAPTURE_STDOUT 另做。
+    {
+        let pid = pi.dwProcessId;
+        let mut watch_handle: *mut c_void = std::ptr::null_mut();
+        // 线程必须用自己的句柄副本：直接用 pi.hProcess 会和 shutdown() 的 CloseHandle
+        // 形成 use-after-close / double-close。DuplicateHandle 拿到独立句柄，线程自己关。
+        let dup_ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                pi.hProcess,
+                GetCurrentProcess(),
+                &mut watch_handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if dup_ok == 0 {
+            log(&format!(
+                "[desktop] pid={pid} DuplicateHandle 失败 err={}，不做退出码监视",
+                unsafe { GetLastError() }
+            ));
+        }
+        // HANDLE 是 `*mut c_void`，不满足 Send，不能直接 move 进线程；
+        // 按裸地址传，线程内再还原成 HANDLE。句柄本身由本进程持有，生命周期够。
+        let hproc_raw = watch_handle as usize;
+        let cmd_for_log = cmd.clone();
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let hproc = hproc_raw as HANDLE;
+            if hproc.is_null() {
+                return;
+            }
+            loop {
+                let mut code: u32 = 0;
+                let got = unsafe { GetExitCodeProcess(hproc, &mut code) };
+                if got == 0 {
+                    let e = unsafe { GetLastError() };
+                    log(&format!(
+                        "[desktop] pid={pid} 退出码查询失败 err={e}，停止监视（{cmd_for_log}）"
+                    ));
+                    break;
+                }
+                // STILL_ACTIVE = 259
+                if code != 259 {
+                    log(&format!(
+                        "[desktop] pid={pid} 已退出：exit_code={code}（0=正常，非0=失败）\
+                         存活 {}ms，命令={cmd_for_log}。若窗口没出现，先看这个退出码。",
+                        t0.elapsed().as_millis()
+                    ));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            unsafe { CloseHandle(hproc) }; // 这是 DuplicateHandle 出来的独立副本
+        });
+    }
     Ok(pi)
 }
 

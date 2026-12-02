@@ -1,11 +1,20 @@
 ﻿# 打发布包：release exe + 并行启动工具 + README + 快速开始
 #
 # 用法：
-#   .\tools\pack.ps1                       # 默认输出到 ..\AgentDesk-发布包
+#   .\tools\pack.ps1                       # 输出到 ..\AgentDesk-发布包-<版本>
 #   .\tools\pack.ps1 -Out "D:\某处\包"      # 指定输出目录
+#
+# 【版本号规则（2026-12-02 定）】
+#   版本号 = **打包时的时间** `yyyyMMdd-HHmmss`，同时写进三处：
+#     1. exe 内部（build.rs 读 AGENTDESK_BUILD → `--version` 与日志首行）
+#     2. 目录名 / zip 名
+#     3. 包内 `版本.txt`
+#   目的：让 agent（和人）不需要靠 mtime 猜新旧 —— 文件复制、解压都会改 mtime，
+#   但版本号字符串不会。看名字谁大谁新，exe 自报也是同一个值。
 
 param(
-    [string]$Out = "D:\新建文件夹 (9)\AgentDesk-发布包",
+    [string]$Out = "",
+    [string]$Version = "",
     [switch]$SkipBuild
 )
 
@@ -15,6 +24,18 @@ param(
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path -Parent $PSScriptRoot
 $cargo = "C:\Users\Rosary\.cargo\bin\cargo.exe"
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = Get-Date -Format 'yyyyMMdd-HHmmss'
+}
+if ([string]::IsNullOrWhiteSpace($Out)) {
+    $Out = Join-Path (Split-Path -Parent $repo) "AgentDesk-发布包-$Version"
+}
+# 构建期注入：Cargo 只在 AGENTDESK_BUILD **变化**时重编 build.rs 的产物，
+# 所以每次打包给一个新值，exe 自报的版本号才会跟着变。
+$env:AGENTDESK_BUILD = $Version
+Write-Host "[pack] 版本号（= 打包时间）: $Version" -ForegroundColor Cyan
+Write-Host "[pack] 输出目录: $Out" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
     Write-Host "[pack] cargo build --release" -ForegroundColor Cyan
@@ -76,6 +97,14 @@ if ($srcLen -ne $dstLen) {
     throw "[pack] 复制后大小不一致（目标 $dstLen / 源 $srcLen），发布包里是坏 exe，已中止"
 }
 Write-Host ("[pack] exe 校验通过：{0:N0} B / {1}" -f $dstLen, (Get-Item -LiteralPath $dstExe).LastWriteTime.ToString('HH:mm:ss')) -ForegroundColor Green
+
+# 自报版本必须和本次打包的版本号一致，否则就是拿到了上次编译的 exe（build.rs 没重跑）。
+$selfVer = (& $dstExe --version 2>&1 | Out-String).Trim()
+if ($selfVer -ne "agentdesk $Version") {
+    throw "[pack] exe 自报版本为 '$selfVer'，与本次版本 '$Version' 不一致 —— 大概率是复用旧 exe，已中止"
+}
+Write-Host "[pack] exe 自报版本核对通过：$selfVer" -ForegroundColor Green
+
 Copy-Item -LiteralPath (Join-Path $repo 'tools\run-parallel.ps1') -Destination (Join-Path $Out 'tools\run-parallel.ps1')
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $Out 'README.md')
 
@@ -106,6 +135,27 @@ AgentDesk 快速开始
 详细设计与坑：README.md
 '@
 Set-Content -LiteralPath (Join-Path $Out '快速开始.txt') -Value $quick -Encoding utf8
+
+# 版本清单：拿到包就能确认这是哪次构建，不用比对 mtime。
+$git = "C:\Program Files\Git\cmd\git.exe"
+$commit = ""
+if (Test-Path -LiteralPath $git) {
+    $commit = (& $git -C $repo log --oneline -1 2>&1 | Out-String).Trim()
+}
+$verTxt = @"
+AgentDesk 发布包
+================
+版本号（= 打包时间）: $Version
+exe 大小: $($dstLen.ToString('N0')) B
+构建提交: $commit
+打包时间: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+
+版本号规则：文件名里的版本号就是打包时间，字符串越大越新；
+exe 自己 `--version` 也会打印同一个值（启动日志第一行同样）。
+判断新旧请看版本号，不要看文件修改时间（复制/解压会改它）。
+"@
+Set-Content -LiteralPath (Join-Path $Out '版本.txt') -Value $verTxt -Encoding utf8
+
 
 $zip = "$Out.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }

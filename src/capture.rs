@@ -1,5 +1,4 @@
-//! 抓帧线程：在 Agent 桌面里挑最上层可见窗口，用 PrintWindow 抓，落进共享缓冲。
-//!
+//! 抓帧线程：在 Agent 桌面里挑最上层可见窗口，用 PrintWindow 抓，落进共享缓冲。//!
 //! 为什么不在主桌面抓？——DWM 只合成"活动桌面"的输出。Agent 桌面不是活动桌面，
 //! 从 Default 上 BitBlt/WGC 去抓通常只能拿到黑帧。所以抓取动作放在"能看到那块桌面"的
 //! 上下文里做（这里用 EnumDesktopWindows + PrintWindow，不需要在桌面内起 helper）。
@@ -90,6 +89,41 @@ static DEMAND: AtomicBool = AtomicBool::new(true);
 
 pub fn demand() {
     DEMAND.store(true, Ordering::Relaxed);
+}
+
+/// 判断"这块画布里几乎没有内容"——用来识别 GPU 合成窗口。
+///
+/// egui/wgpu、D3D、OpenGL 的内容在交换链里、不经 GDI，`PrintWindow(目标)` 会
+/// **返回成功但只画出标题栏、客户区纯白**。光看返回值 `ok` 是判不出来的，必须看像素。
+///
+/// 判据是**颜色多样性**，不是"白像素比例"：
+/// 第一版按"采样点里非白点 > 2 就算有内容"，结果画布四周的未绘制区域是纯黑，
+/// 被算成"有内容"，于是这种"黑框 + 白客户区"的白图直接漏判（实测 am-ui 复现）。
+/// 现在只数**出现了几种不同的颜色**：真界面是渐变的灰、图标、文字，颜色五花八门；
+/// 白图只有"纯黑边框 + 纯白客户区"那一两种。
+///
+/// 阈值故意偏激进（≤3 种就判空）：误判的代价是多抓一次 PiP（约 30ms、分辨率略低），
+/// 漏判的代价是 agent 对着一张白图瞎点 —— 两者不对等。
+unsafe fn looks_blank(dc: HDC, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return true;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(16);
+    for i in 0..7 {
+        for j in 0..7 {
+            let x = (w * (2 * i + 1)) / 14;
+            let y = (h * (2 * j + 1)) / 14;
+            let v = GetPixel(dc, x, y);
+            if v == CLR_INVALID {
+                continue;
+            }
+            seen.insert(v);
+            if seen.len() > 3 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// "请用 PrintWindow 真实抓一帧"：缩略图后端下共享缓冲里没有像素（画面是 DWM 合成的），
@@ -603,6 +637,97 @@ fn capture_loop(
                 );
             }
 
+            let (cw_c, ch_c) = client_size(pip);
+            let vr_items: Vec<(usize, RECT)> = items.iter().map(|(h, r, _)| (*h, *r)).collect();
+            let (scale, _ox, _oy, dests) =
+                crate::thumb::layout_views(&vr_items, union, cw_c, ch_c);
+            let _ = scale;
+
+            // ================= GPU 合成窗口兜底：改抓 PiP 自己 =================
+            //
+            // 实测（2026-12-02，agent 报 P0）：egui/wgpu、D3D、OpenGL 的目标窗口，
+            // `PrintWindow(目标)` **返回成功但只画出标题栏、客户区纯白** —— 因为内容在
+            // GPU 交换链里，从来不经过 GDI。所有现代渲染栈（浏览器 / Electron / Qt / 游戏）
+            // 都是这条路，等于"agent 看不见像素"。
+            //
+            // 但 PiP 窗口上的画面是 **DWM 缩略图合成**出来的，走的是 DWM 的合成表面，
+            // `PrintWindow(PiP, PW_RENDERFULLCONTENT)` 能完整拿到（实测 845x582 全画面，
+            // 计算器的按钮、菜单、数字都清晰可辨）。
+            //
+            // 判据两条，任一成立就走兜底：
+            //   1. 所有窗口 PrintWindow 都失败（any_ok == false）；
+            //   2. PrintWindow 成功但整块画面采样近乎全白（looks_blank）—— 就是上面那种。
+            let mut need_pip_fallback = !any_ok;
+            let mut still_blank = false;
+            if !need_pip_fallback {
+                if unsafe { looks_blank(pdc, w, h) } {
+                    need_pip_fallback = true;
+                }
+            } else {
+                still_blank = true;
+            }
+            if need_pip_fallback
+                && !pip.is_null()
+                && unsafe { IsWindowVisible(pip) } != 0
+                && unsafe { IsIconic(pip) } == 0
+            {
+                let mut wr = RECT::default();
+                unsafe { GetWindowRect(pip, &mut wr) };
+                let pw = wr.width().max(1);
+                let ph = wr.height().max(1);
+                let pipdc = unsafe { CreateCompatibleDC(screen) };
+                let pipbmp = unsafe { CreateCompatibleBitmap(screen, pw, ph) };
+                let old = unsafe { SelectObject(pipdc, pipbmp as HANDLE) };
+                let ok2 = unsafe { PrintWindow(pip, pipdc, PW_RENDERFULLCONTENT) };
+                if ok2 != 0 {
+                    // 客户区左上角在窗口位图里的偏移（边框 + 标题栏）。
+                    // `dest` 是**客户区坐标**，直接拿去当窗口坐标会整体偏一个标题栏高度。
+                    let mut p0 = POINT { x: 0, y: 0 };
+                    unsafe { ClientToScreen(pip, &mut p0) };
+                    let bx = p0.x - wr.left;
+                    let by = p0.y - wr.top;
+                    for ((_, vr, _), d) in items.iter().zip(dests.iter()) {
+                        let sw = d.width().max(1);
+                        let sh = d.height().max(1);
+                        unsafe {
+                            SetStretchBltMode(memdc, COLORONCOLOR);
+                            SetStretchBltMode(pipdc, COLORONCOLOR);
+                            StretchBlt(
+                                memdc,
+                                vr.left - union.left,
+                                vr.top - union.top,
+                                vr.width(),
+                                vr.height(),
+                                pipdc,
+                                bx + d.left,
+                                by + d.top,
+                                sw,
+                                sh,
+                                SRCCOPY,
+                            );
+                        }
+                    }
+                    any_ok = true;
+                    // 兜底也要验收：如果 PiP 那边同样是白图（隐藏桌面上的 GPU 窗口
+                    // 压根不参与 DWM 合成，实测 egui 就是），这一帧依然是"看不见"。
+                    still_blank = unsafe { looks_blank(memdc, w, h) };
+                    log(&format!(
+                        "[capture] 目标窗口没有 GDI 内容（GPU 合成）→ 改抓 PiP 的 DWM 画面 {pw}x{ph}，偏移=({bx},{by})，兜底后仍空白={still_blank}"
+                    ));
+                } else {
+                    log(&format!(
+                        "[capture] GPU 兜底失败：PrintWindow(PiP) err={}（PiP 不可见时这条路不成立）",
+                        unsafe { GetLastError() }
+                    ));
+                }
+                unsafe {
+                    SelectObject(pipdc, old);
+                    DeleteObject(pipbmp as HANDLE);
+                    DeleteDC(pipdc);
+                }
+            }
+            // ===================================================================
+
             let (src_dc, src_bmp) = if need_scale {
                 let t_scale = std::time::Instant::now();
                 // HALFTONE 缩小最清晰但极贵（2854→1920 实测 61ms/帧）；
@@ -653,12 +778,7 @@ fn capture_loop(
             }
 
             let title = crate::desktop::window_title(hwnd);
-            // 点击/光标映射要用"每扇窗在客户区里的位置"，和缩略图模式同一套算法，
-            // 否则换后端以后点哪儿都偏
-            let (cw_c, ch_c) = client_size(pip);
-            let vr_items: Vec<(usize, RECT)> = items.iter().map(|(h, r, _)| (*h, *r)).collect();
-            let (scale, _ox, _oy, dests) =
-                crate::thumb::layout_views(&vr_items, union, cw_c, ch_c);
+            // 布局（views/dests）在抓取阶段就算过了（GPU 兜底要用），这里只装配
             let views: Vec<crate::frame::View> = vr_items
                 .iter()
                 .zip(dests.iter())
@@ -668,7 +788,6 @@ fn capture_loop(
                     dest: *d,
                 })
                 .collect();
-            let _ = scale;
             {
                 let mut s = shared.lock().unwrap();
                 s.w = tw as u32;
@@ -680,6 +799,7 @@ fn capture_loop(
                 s.frame_ms = GetTickCount64();
                 s.alive = true;
                 s.last_ok = any_ok;
+                s.blank = still_blank;
                 s.views = views;
                                         s.cw = cw_c;
                                         s.ch = ch_c;
