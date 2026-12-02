@@ -1616,3 +1616,83 @@ C --launch powershell.exe -WindowStyle Hidden  → 与 A 相同（无效）
 底部标签栏带（`cy >= 画面高`）不贴合 —— 那是保留区，不能当成点击画面。
 `AGENTDESK_CLICK_VERIFY` 已废弃（像素判据撤销）。
 
+### 13.21 UIAutomation 通道：从"点不动"到"能用"（2026-12-02，本轮核心）
+
+**问题定性**：13.19 只说得出"有的程序点不动"，说不清为什么、也没有出路。用户判定
+"几乎只有系统自带的软件能用，这个完全是失败的"。实测矩阵把根因锁死在一句话上：
+
+> 隐藏桌面**不是输入桌面**。`PostMessage` 出去的 `WM_LBUTTONDOWN` 只是往队列里塞一条消息，
+> 它不改变线程的物理按键状态（`GetKeyState`）、不改变光标位置、不产生捕获。
+> 凡是"按下"有语义的界面都不认它：画图的画布、UWP/XAML 的整个岛、任何读 `GetKeyState` 的自绘控件。
+
+三条绕法只剩一条可用：
+
+| 方案 | 结论 |
+|---|---|
+| `SendInput` | 要求当前线程在**输入桌面**，隐藏桌面恒 `err=5`；配 `SwitchDesktop` 会闪屏抢前台，已否决 |
+| `InitializeTouchInjection` | 同样是会话级输入栈，同上 |
+| **UIAutomation** | **进程间的辅助功能协议，不受输入桌面限制** —— 采用 |
+
+**实现**（`src/uia.rs`，约 400 行，`windows` 0.58 crate）：
+
+- `ElementFromHandle(hwnd)` 建根，`FindAll(TreeScope_Descendants, CreateTrueCondition())` 铺平子树，
+  每个元素取 `CurrentBoundingRectangle`，命中规则是"包含该点且**面积最小**"。
+- 命中后按 `InvokePattern` → `LegacyIAccessible.DoDefaultAction` 触发。
+- **两个靠实测才发现的坑**：
+  1. `ElementFromPoint` 查的是**输入桌面**。在隐藏桌面里调它，拿回来的是主桌面上同坐标的无关窗口
+     （实测查计算器，拿回豆包窗口的 Chromium 元素，`name='那得先确认这是个真需求'`）。
+     → 一律走 `ElementFromHandle`，绝不调 `ElementFromPoint`。
+  2. `Legacy DoDefaultAction` 在**容器**上也返回 `S_OK`，但什么都不会发生。
+     画图的白画布（Pane/Custom）就属于这种，会让我们误报"点成功"。
+     → 加控件类型白名单 `is_interactive()`（Button/CheckBox/ComboBox/Hyperlink/ListItem/
+     MenuItem/RadioButton/Slider/Spinner/TabItem/TreeItem/DataItem/SplitButton），容器一律不认。
+
+**普通 `click` 改成 UIA 优先**：先按坐标走 UIA，找到可点控件就 Invoke（回执写明"经 UIA，
+未经过鼠标消息"）；找不到（纯画布/自绘区/没有 provider）才退回 `PostMessage`。
+`AGENTDESK_CLICK_UIA=0` 可强制走老路（排障用）。这样 agent 不用自己判断该用哪条通道。
+
+**ctl 新增命令**（客户区坐标，内部 `resolve_screen()` 转屏幕坐标）：
+
+```
+ulist [N]          列出所有带名字的元素：序号 | 名称 | 类型 | 屏幕矩形
+uclickname|ucn 名  按名字点（推荐）
+uinfo X Y          该点是什么元素
+uread X Y          读该点的值/文本
+ureadname|urn 名   按名字读值/文本
+uclick X Y / utype X Y 文本
+```
+
+**实测覆盖（2026-12-02，本机）**：
+
+| 程序 | 类型 | 结果 |
+|---|---|---|
+| 计算器 | UWP / XAML | `ulist` 40 个按钮；`uclickname 7 → 加 → 8 → 等于`，`ureadname 结果` 得 **15** |
+| 记事本 | Win11 单实例 UWP 化 | `ulist` 23 元素；`type` 打入 `hello123hello456`，状态栏"第 1 行，第 17 列" |
+| 画图 | MFC / Afx Ribbon | `ulist` 65 元素（铅笔/橡皮擦/形状/颜色全在）；`uclickname 橡皮擦`、`用颜色填充` 帧哈希逐个变化，工具真的切了 |
+| WinRAR | 经典 Win32 | 能启动，UIA 树正常 |
+| gopeed | Electron / Chromium | `ulist` 35+ 元素，更新日志正文可整段读出 |
+
+**剩下的真边界**（会不会有解，见 13.22）：
+
+- **画布手绘**：画图白画布没有可 Invoke 的元素，`PostMessage` 又不带按键状态，画不出线。
+  要画只有 `SwitchDesktop`，会闪屏抢前台 —— 不做。
+- **画布抓帧**：画图的 Direct2D 画布用 `PrintWindow` 抓出来是**全黑**（Ribbon 正常）。
+  这是抓帧后端的限制，不影响点击判断。
+
+### 13.22 `--launch` 路径带空格且没加引号会启动失败（已修）
+
+`--launch C:\Program Files\WinRAR\WinRAR.exe` 这种**没加引号**的写法，argv 会被空格拆成两段，
+直接取 `argv[i+1]` 就变成 `C:\Program`，`CreateProcessW` 报 `err=2`。
+
+本机上大多数第三方软件都装在 `Program Files` 下，这一步几乎是必踩的坑——
+用户"第三方软件用不了"的体感，很可能有一部分就来自这里（程序根本没起来，PiP 里是空桌面）。
+
+现在 `app_win.rs` 在 `--launch` 分支做路径拼接：**含分隔符但不是真实文件**时，
+一段段吞入后续参数直到路径存在，并打日志：
+
+```
+[main] --launch 路径含空格且未加引号，已自动合并为 C:\Program Files\WinRAR\WinRAR.exe
+```
+
+只对含 `\` 或 `/` 的第一段做这件事，`--launch mspaint.exe foo` 这种"命令名 + 参数"不受影响。
+

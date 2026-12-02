@@ -292,9 +292,33 @@ pub fn run() {
             std::process::exit(0);
         } else if a == "--launch" {
             if i + 1 < argv.len() {
-                exe = argv[i + 1].clone();
+                // 路径容错：`--launch C:\Program Files\X\X.exe` 这种**没加引号**的写法，
+                // argv 会被空格拆成两段，直接取 argv[i+1] 就变成 `C:\Program`（err=2 启动失败）。
+                // 本机上大多数第三方软件都装在 `Program Files` 下，这一步几乎是必踩的坑。
+                // 做法：拼不出真实文件就把后面的参数一段段吞进来，直到路径真的存在。
+                let mut cand = argv[i + 1].clone();
+                let mut j = i + 1;
+                // 只对**看起来是路径**的第一段做合并：含分隔符但文件不存在。
+                // `--launch mspaint.exe foo` 这种"命令名 + 参数"不含分隔符，绝不能吞参数。
+                let looks_like_path = cand.contains('\\') || cand.contains('/');
+                if looks_like_path && !std::path::Path::new(&cand).is_file() {
+                    while j + 1 < argv.len() && !argv[j + 1].starts_with("--") {
+                        j += 1;
+                        cand.push(' ');
+                        cand.push_str(&argv[j]);
+                        if std::path::Path::new(&cand).is_file() {
+                            break;
+                        }
+                    }
+                    if cand != argv[i + 1] {
+                        util::log(&format!(
+                            "[main] --launch 路径含空格且未加引号，已自动合并为 {cand}"
+                        ));
+                    }
+                }
+                exe = cand;
                 after_launch = true;
-                i += 2;
+                i = j + 1;
                 continue;
             }
             util::log("[main] --launch 后面缺少程序路径，忽略");

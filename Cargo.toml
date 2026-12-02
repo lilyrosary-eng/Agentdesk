@@ -6,6 +6,22 @@ description = "独立桌面 Agent：Windows 用 CreateDesktop 隐藏桌面，Lin
 
 [dependencies]
 
+# 【2026-12-02 架构性引入】UIAutomation 通道。
+#
+# 为什么必须破"零依赖"：用户实测反馈"几乎只有系统自带软件能用"，画图（Afx）、
+# 计算器（UWP/XAML）对 PostMessage 的鼠标消息**完全无反应** —— 隐藏桌面不是输入桌面，
+# SendInput 恒 err=5，只剩 UIA 一条通用路。手写 IUIAutomation/IUIAutomationElement
+# 的 vtable 要精确到方法序号（40+ 项），错一位就是未定义行为，风险高于收益。
+#
+# windows 是微软官方 crate（MIT OR Apache-2.0），只开 UIA + COM + OLE 四个 feature。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Accessibility",
+] }
+
 # 只有 Linux 目标才解析这条依赖：Windows 侧保持零依赖、单 exe 的形态不变。
 # x11rb 是纯 Rust 实现（MIT/Apache-2.0），不需要 libX11 头文件与运行时链接，
 # 省掉跨发行版的 .so 版本问题。

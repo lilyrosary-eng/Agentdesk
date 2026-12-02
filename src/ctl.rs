@@ -176,6 +176,116 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
             Err(_) => ("err use 需要任务号，例如 use 1".into(), false),
         },
+        "uclick" => {
+            let v: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() != 2 {
+                return ("err uclick 需要两个客户区坐标，例如 uclick 400 300".into(), false);
+            }
+            match resolve_screen(v[0], v[1]) {
+                Some((x, y)) => match crate::uia::click_at(target_hwnd(), x, y) {
+                    Some(how) => (
+                        format!("ok uclick ({},{}) → 屏幕({x},{y}) 经 {how}", v[0], v[1]),
+                        false,
+                    ),
+                    None => (
+                        format!(
+                            "err uclick ({},{}) → 屏幕({x},{y}) 的元素不支持 Invoke/LegacyIAccessible（多半是自绘区域）",
+                            v[0], v[1]
+                        ),
+                        false,
+                    ),
+                },
+                None => ("err uclick 坐标不在画面区".into(), false),
+            }
+        }
+        "uclickname" | "ucn" => {
+            if rest.is_empty() {
+                return ("err uclickname 需要名字，例如 uclickname 7".into(), false);
+            }
+            match crate::uia::click_by_name(target_hwnd(), rest) {
+                Some((name, how)) => (format!("ok uclickname '{name}' 经 {how}"), false),
+                None => (
+                    format!("err uclickname 找不到可点的元素 '{rest}'（ulist 看看有哪些）"),
+                    false,
+                ),
+            }
+        }
+        "ureadname" | "urn" => {
+            if rest.is_empty() {
+                return ("err ureadname 需要名字".into(), false);
+            }
+            match crate::uia::read_by_name(target_hwnd(), rest) {
+                Some(v) => (format!("ok {v}"), false),
+                None => (format!("err ureadname 找不到元素 '{rest}' 或它没有值"), false),
+            }
+        }
+        "ulist" => {
+            let limit = rest.trim().parse::<usize>().unwrap_or(60).clamp(1, 300);
+            let items = crate::uia::list(target_hwnd(), limit);
+            if items.is_empty() {
+                ("err ulist 该窗口没有可读的 UIA 元素（自绘/无辅助功能提供程序）".into(), false)
+            } else {
+                (
+                    format!("ok ulist {} 个元素\n{}", items.len(), items.join("\n")),
+                    false,
+                )
+            }
+        }
+        "uinfo" => {
+            let v: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() != 2 {
+                return ("err uinfo 需要两个客户区坐标".into(), false);
+            }
+            match resolve_screen(v[0], v[1]) {
+                Some((x, y)) => match crate::uia::info_at(target_hwnd(), x, y) {
+                    Some(i) => (format!("ok uinfo ({},{}) → {i}", v[0], v[1]), false),
+                    None => ("err uinfo 取不到该点元素".into(), false),
+                },
+                None => ("err uinfo 坐标不在画面区".into(), false),
+            }
+        }
+        "uread" => {
+            let v: Vec<i32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() != 2 {
+                return ("err uread 需要两个客户区坐标".into(), false);
+            }
+            match resolve_screen(v[0], v[1]) {
+                Some((x, y)) => match crate::uia::read_at(target_hwnd(), x, y) {
+                    Some(t) => (format!("ok {t}"), false),
+                    None => ("err uread 该元素没有 Value/Name".into(), false),
+                },
+                None => ("err uread 坐标不在画面区".into(), false),
+            }
+        }
+        "utype" => {
+            // utype <x> <y> <文本...>
+            let mut it2 = rest.splitn(3, ' ');
+            let x: i32 = it2.next().unwrap_or("").parse().unwrap_or(i32::MIN);
+            let y: i32 = it2.next().unwrap_or("").parse().unwrap_or(i32::MIN);
+            let text = it2.next().unwrap_or("");
+            if x == i32::MIN || y == i32::MIN || text.is_empty() {
+                return ("err utype 用法：utype <x> <y> <文本>".into(), false);
+            }
+            match resolve_screen(x, y) {
+                Some((sx, sy)) => {
+                    if crate::uia::set_value_at(target_hwnd(), sx, sy, text) {
+                        (format!("ok utype ({x},{y}) 已写入 {} 字符", text.chars().count()), false)
+                    } else {
+                        ("err utype 该元素不支持 ValuePattern.SetValue".into(), false)
+                    }
+                }
+                None => ("err utype 坐标不在画面区".into(), false),
+            }
+        }
         "click" => {
             let v: Vec<i32> = rest
                 .split_whitespace()
@@ -465,7 +575,22 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
 }
 
 const HELP: &str =
-    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | show | hide | quit(仅断开连接) | exit(退出实例)";
+    "鼠标/键盘：\n\
+     \x20 click X Y [n]      点一下（客户区坐标）。**先走 UIA**，找不到可点控件才发鼠标消息\n\
+     \x20 move X Y           移动目标桌面的光标\n\
+     \x20 type 文本          往当前焦点打字（WM_CHAR）\n\
+     \x20 typek 文本         同上但用 KEYDOWN（Chromium/Electron 认这个）\n\
+     \x20 key 名字|vk:0x5a   按一个键\n\
+     UIA（看懂界面 / 语义点按，绕开鼠标消息的全部限制）：\n\
+     \x20 ulist [N]          列出窗口里所有带名字的元素：序号 | 名称 | 类型 | 屏幕矩形\n\
+     \x20 uclickname|ucn 名  按**名字**点（最稳，推荐 agent 用这个）\n\
+     \x20 uinfo X Y          该点是什么元素\n\
+     \x20 uread X Y          读该点的值/文本\n\
+     \x20 ureadname|urn 名   按名字读值/文本\n\
+     \x20 uclick X Y         按坐标点（同样走 UIA）\n\
+     \x20 utype X Y 文本     把文本直接写进该元素（ValuePattern）\n\
+     窗口/任务：tabs | use N | win [N] | frame [tag] | shot [tag] | state | show | hide\n\
+     退出：quit(仅断开连接) | exit(退出实例)";
 
 /// `WINDOWPLACEMENT`：`SetWindowPlacement` 用它恢复窗口位置，**不会激活窗口**。
 /// 这是 `SW_SHOWNOACTIVATE` 失灵时的兜底（实测 `--tasks 2` 时稳定失灵）。
@@ -1065,6 +1190,31 @@ fn pip_center() -> (i32, i32) {
 /// 想强制单点（例如已知窗口已激活）就用 `click x y 1`。
 static CLICK_ARMED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
+/// 当前活动任务的目标窗口句柄（0 = 没有）。UIA 通道要按句柄查元素（隐藏桌面上
+/// `ElementFromPoint` 查的是输入桌面，会指到主桌面的无关窗口），所以每个 UIA 命令都得带上它。
+///
+/// 取 `frame::active()` 的共享态，不用 `with_app`：实测 ctl 线程里 `with_app` 拿不到 App
+/// （返回 None → 句柄恒为 0，UIA 于是又退回全局路径，指到豆包窗口上）。
+fn target_hwnd() -> isize {
+    if let Some(sp) = crate::frame::active() {
+        if let Ok(s) = sp.lock() {
+            return s.hwnd as isize;
+        }
+    }
+    0
+}
+
+/// 客户区坐标 → 屏幕坐标（带无帧重试）。`uclick`/`uinfo`/`uread`/`utype` 共用。
+fn resolve_screen(cx: i32, cy: i32) -> Option<(i32, i32)> {
+    let pip = pip_hwnd();
+    if let Some(p) = crate::app_win::map_pointer(pip, cx, cy) {
+        return Some(p);
+    }
+    crate::capture::demand();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    crate::app_win::map_pointer(pip, cx, cy)
+}
+
 fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
     let pip = pip_hwnd();
     // 没帧就先叫一次抓帧再等一会儿：冷启动时 mspaint 这类程序窗口出来得比首帧晚，
@@ -1113,35 +1263,51 @@ fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
         send(Action::Button { right: false, down: false });
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    // 兼容性提示：**静态判断，不做像素判定**。
-    // 实测新版画图（窗口类 `Afx:...`）和 UWP/XAML 窗口完全不处理 PostMessage 鼠标消息——
-    // 单击、甚至完整 down+move+up 拖拽序列都毫无反应，画面一个像素都不变。
-    // 曾经试过"点击前后比像素"，但单次点击画面不变是正常的（焦点转移、插入符移动不一定出像素），
-    // 在自家靶标 editwin 上就误报过一次 —— 那种判据不能进产品。
-    // 现在只按窗口类给一句提示，宁可少说，不说错。
-    let warn = {
-        // 类名取注入线程实际命中的那个窗口（最内层子窗口），不是顶层 ——
-        // 画图的顶层是普通框架窗口，真正吃消息的是里面的 `Afx:...` 客户区。
-        let cls = crate::input::last_hit_class();
-        let low = cls.to_ascii_lowercase();
-        if low.starts_with("afx:")
-            || cls == "Windows.UI.Core.CoreWindow"
-            || cls == "ApplicationFrameWindow"
-        {
-            format!(
-                "；注意：点击落到的窗口类 {cls} 常忽略合成鼠标消息，点了可能没反应（已知边界，见 README 13.19）"
-            )
+    // 兼容性判定 + 通道选择（UIA 优先）：
+    //   隐藏桌面不是输入桌面，PostMessage 出去的鼠标消息带不了真实的按键/光标状态
+    //   （GetKeyState 读不到），所以凡是要"按下"语义的界面都会无视它——实测新版画图
+    //   单击不动、down+move+up 整条拖拽也一个像素不变；UWP/XAML 干脆连消息都不收。
+    //   而 UIA 是进程间的辅助功能协议，不受输入桌面限制：计算器 7+8=15 已经完全打通。
+    //   所以这里改成 **先走 UIA**，按"包含该点的最小元素"找控件并 Invoke；
+    //   找不到可 Invoke 的元素（纯画布/自绘区域/没有 provider）才退回 PostMessage。
+    //   环境变量 AGENTDESK_CLICK_UIA=0 可强制只走老路（排障用）。
+    let uia_on = std::env::var("AGENTDESK_CLICK_UIA").map(|v| v != "0").unwrap_or(true);
+    let (warn, how) = {
+        let via_uia = if uia_on {
+            crate::uia::click_at(target_hwnd(), x, y)
         } else {
-            String::new()
+            None
+        };
+        match via_uia {
+            Some(way) => (String::new(), format!("；经 UIA（{way}），未经过鼠标消息")),
+            None => {
+                let cls = crate::input::last_hit_class();
+                let low = cls.to_ascii_lowercase();
+                let unresponsive = low.starts_with("afx:")
+                    || cls == "Windows.UI.Core.CoreWindow"
+                    || cls == "ApplicationFrameWindow"
+                    || cls == "Static";
+                if unresponsive {
+                    (
+                        format!(
+                            "；注意：此处没有可 Invoke 的 UIA 元素（纯画布/自绘区），窗口类 {cls} 又不认鼠标消息，这一下很可能没反应（见 README 13.21）"
+                        ),
+                        String::new(),
+                    )
+                } else {
+                    (String::new(), String::new())
+                }
+            }
         }
     };
     (
         format!(
-            "ok click ({cx},{cy}) → 目标窗口 ({x},{y})，点击 {rounds} 次{}{warn}",
+            "ok click ({cx},{cy}) → 目标窗口 ({x},{y})，点击 {rounds} 次{}{how}{warn}",
             if rounds > 1 { "（该窗口首次点击，补一次激活）" } else { "" }
         ),
         false,
     )
 }
+
 
 

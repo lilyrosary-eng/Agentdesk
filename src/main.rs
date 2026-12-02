@@ -43,6 +43,8 @@ mod taskbar;
 #[cfg(windows)]
 mod thumb;
 #[cfg(windows)]
+pub(crate) mod uia;
+#[cfg(windows)]
 mod win;
 
 // 子模块里有 `crate::pip_hwnd()` 这类写法（把 PiP 窗口过程里的几个查询/刷新入口
