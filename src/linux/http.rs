@@ -179,6 +179,9 @@ fn input(app: &Arc<Mutex<App>>, q: &str) -> String {
     let Some((xs, (dw, dh))) = xs else {
         return "err 没有任务".into();
     };
+    let Some(xs) = xs else {
+        return "err HTTP 点击只支持有桌面的任务；headless 模式请用 ctl click @eN".into();
+    };
     let Ok(d) = xs.lock() else {
         return "err 桌面连接被占".into();
     };

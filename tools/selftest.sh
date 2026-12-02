@@ -8,11 +8,14 @@ export PATH="$HOME/.cargo/bin:$PATH"
 XVFB="${AGENTDESK_XVFB:-$HOME/.local/opt/xvfb/usr/bin/Xvfb}"
 PIDS=()
 cleanup() {
+  # 绝不按进程名全局杀。用户主桌面上可能正跑着 agentdesk 或 msedge，
+  # pkill -x 会连它们一起收掉（实测把用户的 Edge 关了）。
+  # 只杀本脚本记录下来的 PID；进程组留给 agentdesk 自己的 die_with_parent。
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  pkill -x agentdesk 2>/dev/null || true
-  pkill -x msedge 2>/dev/null || true
-  pkill -x Xvfb 2>/dev/null || true
-  sleep 0.4
+  PIDS=()
+  # SIGTERM 收尾要几百 ms（先 TERM 进程组，150ms 后 KILL 组长）。
+  # 不等待就检查残留，会看到还没退干净的子进程而假红。
+  sleep 1.5
 }
 trap cleanup EXIT
 # 清掉上次遗留，否则端口会顺延到 47822，而脚本写死 47821 就连到旧进程上
@@ -175,13 +178,85 @@ assert 'ok' in har and '"version":"1.2"' in open('/tmp/ad_smoke.har').read(), "H
 print("PASS typev / policy / 稳定编号 / trace / AX 语义 / 网络日志")
 PY
 
-echo "=== 5/5 清理 ==="
+echo "=== 5/6 清理 ==="
 cleanup
 PIDS=()
-LEFT=$(pgrep -c -x msedge 2>/dev/null || true)
-LEFT=${LEFT:-0}
-[ "$LEFT" = "0" ] || { echo "FAIL 残留 $LEFT 个 msedge"; exit 1; }
-ST=$(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled 2>/dev/null || true)
+# 精确清理本测试启动的浏览器：按 /proc 的 user-data-dir 标记识别，
+# 绝不 pkill -x msedge——那会杀掉用户自己的 Edge（实测事故）。
+python3 - <<'PYEOF'
+import os, signal, subprocess, time
+MARK = "agentdesk_browser_"
+for _ in range(12):
+    victims = []
+    for pid in subprocess.run(["pgrep", "-x", "msedge"], capture_output=True, text=True).stdout.split():
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+            if cmd.startswith("/opt/microsoft/msedge/msedge") and MARK in cmd:
+                victims.append(int(pid))
+        except OSError:
+            pass
+    if not victims:
+        break
+    for pid in victims:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    time.sleep(0.5)
+PYEOF
+# 只检查"测试专用 profile"起的浏览器有没有残留。绝不按进程名判断——
+# 用户自己的 Edge 会随时起新子进程，集合比对会假红；而 pkill -x 会误杀它。
+# 用 /proc/<pid>/cmdline 精确判断：pgrep -af 会把"自己的命令行"也匹配进去，
+# 因为检查命令里就带着 agentdesk_browser_ 这个字符串（实测假红 18 个）。
+# 给进程组一点收尾时间：kill 主进程后 Chromium 子进程要几百 ms 才退出。
+sleep 2
+LEFT=$(python3 - <<'PYEOF'
+import subprocess
+out = subprocess.run(["pgrep", "-x", "msedge"], capture_output=True, text=True).stdout.split()
+n = 0
+for pid in out:
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+        if cmd.startswith("/opt/microsoft/msedge/msedge") and "agentdesk_browser_" in cmd:
+            n += 1
+    except OSError:
+        pass
+print(n)
+PYEOF
+)
+[ "$LEFT" = "0" ] || { echo "FAIL 残留 $LEFT 个测试浏览器进程"; exit 1; }
+EDGE_N=$(pgrep -c -x msedge 2>/dev/null | tr -d '\n' || true)
+echo "PASS 测试进程清理（用户 msedge 未受影响：${EDGE_N:-0} 个仍在跑）"
+ST=$(timeout 5 gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled 2>/dev/null || true)
 echo "$ST" | grep -q false || { echo "FAIL 会话无障碍没还原：$ST"; exit 1; }
-echo "PASS 进程与会话清理"
+echo "PASS 会话清理"
+
+echo "=== 6/6 浏览器子命令（headless CDP + BiDi）==="
+# 新功能之前只手工探针，没进自动化——这里补上，否则"零回归"是有条件的。
+BIN_SELF="$PWD/target/release/agentdesk"
+# 两端 doctor：脚本自己起实例、发 ctl 命令、关掉，不碰用户桌面
+AGENTDESK_BROWSER_CONFIG=/tmp/agentdesk_selftest_browser.json \
+  "$BIN_SELF" browser use microsoft-edge >/dev/null 2>&1 || \
+  AGENTDESK_BROWSER_CONFIG=/tmp/agentdesk_selftest_browser.json \
+  "$BIN_SELF" browser use firefox >/dev/null 2>&1
+if AGENTDESK_BROWSER_CONFIG=/tmp/agentdesk_selftest_browser.json \
+     "$BIN_SELF" browser doctor 2>&1 | grep -q '^PASS'; then
+  echo "PASS browser doctor（当前选中浏览器）"
+else
+  echo "FAIL browser doctor"
+  exit 1
+fi
+# 切到另一个内核再跑一次（有 firefox 才测，没有就跳过并说明）
+if command -v firefox >/dev/null 2>&1; then
+  if AGENTDESK_BROWSER_CONFIG=/tmp/agentdesk_selftest_browser.json \
+       "$BIN_SELF" browser use firefox >/dev/null 2>&1 && \
+     AGENTDESK_BROWSER_CONFIG=/tmp/agentdesk_selftest_browser.json \
+       "$BIN_SELF" browser doctor 2>&1 | grep -q '^PASS'; then
+    echo "PASS browser doctor（Firefox / BiDi）"
+  else
+    echo "FAIL browser doctor（Firefox / BiDi）"
+    exit 1
+  fi
+else
+  echo "SKIP browser doctor（Firefox 未安装）"
+fi
+rm -f /tmp/agentdesk_selftest_browser.json
 echo "==== 全部通过 ===="

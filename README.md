@@ -11,7 +11,97 @@
 - 键盘投递定向到焦点控件、鼠标投递定向到命中的最内层窗口；
 - 多任务互不串台（自检回读每个任务自己的文本验证）。
 
-## -1. Skill / MCP 接入（别人拉取即用）
+## 0. 快速开始（浏览器 / 无 Xvfb / 事故记录）
+
+### 一键切换浏览器（推荐入口）
+
+不用记路径、协议参数、wrapper 陷阱——脚本全包：
+
+```bash
+./agentdesk browser list                 # 看本机有哪些浏览器、什么内核
+./agentdesk browser use firefox          # 选 Firefox（或 edge / chrome / 360se…）
+./agentdesk browser start https://x.com  # 一键启动：协议/headless 自动
+./agentdesk browser doctor               # 冒烟自检：起→snapshot→click→关
+./agentdesk browser current              # 当前选了谁
+```
+
+自动化的三件事：
+1. **内核**：Gecko 自动走 WebDriver BiDi，Chromium 自动走 CDP，无需 `--engine`
+2. **headless**：默认 `--headless`，不碰用户桌面、不依赖 Xvfb（`AGENTDESK_HEADLESS=0` 可关）
+3. **wrapper**：检测到 `~/bin/firefox` 这类强制 `-profile` 的 wrapper 时，自动用真实二进制绕过
+
+`list` 会标出每个候选的内核和 wrapper 状态；`doctor` 两端都实测通过。
+
+**纯 Rust 实现**：发现/内核判定/wrapper 解析/启动/冒烟都在 `src/linux/browser.rs`，
+与核心共用一份候选表（`mod.rs` 的 `spawn_browser` 复用 `browser::discover()`）。
+Python 只保留既有控制端 `tools/agentdesk.py`。
+
+### 无 Xvfb：--headless 纯 CDP 模式
+
+不需要装 Xvfb。前提：机器上有 Chromium 系浏览器（edge/chrome/chromium）和 Python 3。
+
+```bash
+./agentdesk --session web --headless --browser https://example.com --no-gui
+```
+
+`--headless` 跳过 Xvfb/X11，浏览器用 `--headless=new` 起，所有页面操作走 CDP：
+
+| 能用 | 不能用（明确报错，不崩溃） |
+|---|---|
+| `snapshot` `click @eN` `type @eN` `goto` `url` `net` `har` `trace` `fctx` `policy` `allow` `vclick` | `state` `read` `key` `vshot` `frame` `pin`（依赖 X11 桌面） |
+
+`--headless` 必须配 `--browser`；没有 X 桌面时窗口程序（xterm 等）起不来。
+
+### 内核级探测（不是名字白名单）
+
+浏览器发现走**行为判据**：把 `--remote-debugging-port=0 --user-data-dir=...` 传给候选，
+**写出 DevToolsActivePort 才算 Chromium 内核通过**。实测把 edge 软链成 `360se` 后照样通过，
+说明 360/搜狗/QQ/傲游这类 Chromium 系套壳都能用，不需要逐个加名字。
+
+三层机制：
+
+1. **正向**：候选名覆盖主流 + 国产 Chromium 系；显式 `AGENTDESK_BROWSER=/path/to/browser` 优先。
+2. **反向**：识别到 Gecko/WebKit（firefox / librewolf / waterfox / safari）时**立即判死**——
+   它们不写 DevToolsActivePort，CDP 接不上；日志直说"协议不兼容"并给可操作建议，
+   不白等 12 秒，也不静默失败。
+3. **兜底**：全部失败时列出每个候选的失败原因，并提示显式指定 Chromium 系浏览器。
+   用户显式指定的路径失败时**硬失败不降级**——避免"指定的没起来、偷偷用了别的"这种误导。
+
+### Firefox：--engine bidi（WebDriver BiDi）
+
+Firefox 的 `--remote-debugging-port` 是 **WebDriver BiDi**，不是 CDP——同端口、不同协议。
+本版有独立客户端 `src/linux/bidi.rs`，复用同一个 JS_BOOT，输出格式与 CDP 一致：
+
+```bash
+AGENTDESK_BROWSER=/home/rosary/firefox/firefox \
+  ./agentdesk --session ff --engine bidi --browser https://example.com --no-gui
+```
+
+已验证对齐：`snapshot` / `click @eN` / `type @eN` / `url` / `goto` / `net` / `har` /
+`netclear` / `fctx` / `trace` / `tabs` / `policy` / `help`。
+X11 专属命令（`state` / `read` / `key` / `vshot` / `frame` / `pin`）仍明确拒绝。
+
+**两个坑**：① `~/bin/firefox` 这类 wrapper 会强制加 `-profile` 抢占你的 profile，
+必须用真实二进制路径；② BiDi 只允许一个活动 session，客户端必须复用，不能每次 new。
+
+
+探针已验证（无 DISPLAY）：snapshot 拿到 3 个 @eN，`type @e1 你好` 成功，`click @e2`
+让 title→SAFE，`har` 正常落盘，`Page.captureScreenshot` 拿到 5757 字节 PNG。
+
+### 两次误杀用户应用的事故（都已修）
+
+**Windows**：拿 `notepad.exe` 当测试靶子 → Win11 记事本单实例，启动被重定向到用户已有窗口，
+注入打进去、退出 `TerminateProcess` 连用户窗口一起杀。修法：`desktop::launch` 启动前枚举同名进程，
+只拦不在我们 Job 里的（`IsProcessInJob`）；默认靶子换 `mspaint`；DB 后续做了自带靶标 `editwin`。
+
+**Linux**：`tools/selftest.sh` / `tools/stress.sh` 里有 `pkill -x msedge`，不认实例不认 profile，
+把用户主桌面的 Edge 一起收掉。修法：删掉所有 `pkill -x`；残留检查按 `/proc/<pid>/cmdline`
+的 `agentdesk_browser_` profile 标记精确识别；`cleanup` 后等 1.5s 让 SIGTERM 收尾走完。
+
+** Neu 教训**：隔离 display/profile 不是万能的——"按进程名全局杀"和"单实例重定向"都绕过隔离层。
+判断"会不会误伤用户"要追到每一条清理路径，不能只看架构图。
+
+### Skill / MCP 接入（别人拉取即用）
 
 Release 里的 `agentdesk-skill.zip` 就是一份可直接放进 `~/.workbuddy/skills/` 的 skill：
 
@@ -28,7 +118,7 @@ unzip agentdesk-skill.zip -d ~/.workbuddy/skills/     # 得到 skills/agentdesk/
 
 两者都自动读 `/tmp/agentdesk/current.json` 找实例；启动实例见 `skills/agentdesk/SKILL.md`。
 
-## 0. Linux 发布包与压力测试
+## 0a. Linux 发布包与压力测试
 
 ```bash
 tools/pack-linux.sh                       # 产出 ../agentdesk-linux-<日期>.tar.gz
@@ -573,6 +663,11 @@ ok 3 个窗口（任务 0）
   走 `AttachConsole + WriteConsoleInputW`，中文/符号/管道都实测可行。Windows Terminal / `cascadia`
   走的还是同一个控制台句柄族，但类名匹配未在真机上验证过。
 - 游戏、带反作弊、只认 RawInput 的程序：必须上虚拟 HID / 驱动。
+- **校验"真实按键状态"的框架一律点不动**（W 的实测结论，2026-12-01）：Tk（tkinter）的 Button
+  在 `ButtonRelease` 里用 `GetKeyState`/`GetAsyncKeyState` 复查键态，`PostMessage` 只投消息、
+  不改真实键态，所以 9 次点击客户区命中正确但回调不触发。同理适用于任何"按物理键态判定"的框架。
+  目前消息注入可用范围：原生 Win32（notepad `Edit`、本项目靶标 `editwin` 的 `Edit`）、
+  Chromium/Electron（`typek` 走 KEYDOWN）；**不可用**：Tk、XAML 岛（UWP calc）、RawInput 类。
 - 抓帧是整窗 `PrintWindow`，成本随窗口分辨率线性涨；GPU 加速窗口偶发黑帧。
 - 自检覆盖键盘与单击；拖拽、双击、右键菜单、滚轮、多显示器坐标还没进自检。
 - 任务内窗口切换已做（F7 轮换，抓帧跟着换），但只按 Z 序过滤可见窗口，还没有窗口列表 UI。

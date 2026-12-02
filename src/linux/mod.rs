@@ -20,6 +20,8 @@
 
 pub mod a11y;
 pub mod cdp;
+pub mod bidi;
+pub mod browser;
 pub mod ctl;
 pub mod http;
 pub mod x11;
@@ -39,10 +41,11 @@ type DeskRef = Arc<Mutex<x11::Desk>>;
 pub struct Task {
     pub id: usize,
     pub label: String,
-    pub desk: xvfb::Desk,
+    /// headless 模式下没有 Xvfb/X11，这里是 None。CDP 命令照常工作。
+    pub desk: Option<xvfb::Desk>,
     /// `Arc` 而不是裸 `Mutex`：ctl 线程要在**不持有 App 锁**的情况下抓帧/注入。
     /// 早先版本在持有 App 锁时做 X 往返，一次慢请求就能把整个进程锁死（实测过）。
-    pub xs: DeskRef,
+    pub xs: Option<DeskRef>,
     pub child: Option<Child>,
     pub spawns: Vec<Child>,
     /// 最近一帧（ctl frame 直接落盘这个，不额外抓）
@@ -50,6 +53,8 @@ pub struct Task {
     /// 浏览器任务的 CDP 端口（`--browser` 模式才有）。有它时 snapshot/click/type 走页面语义。
     pub browser: Option<u16>,
     pub cdp: Arc<Mutex<Option<cdp::Cdp>>>,
+    /// Firefox BiDi 任务：有值时页面语义走 bidi，不走 CDP
+    pub bidi: Option<Arc<Mutex<bidi::Bidi>>>,
 }
 
 impl Task {
@@ -67,7 +72,10 @@ impl Task {
     }
 
     pub fn size(&self) -> (u16, u16) {
-        (self.desk.size.0 as u16, self.desk.size.1 as u16)
+        self.desk
+            .as_ref()
+            .map(|d| (d.size.0 as u16, d.size.1 as u16))
+            .unwrap_or((DESK_W.load(Ordering::Relaxed) as u16, DESK_H.load(Ordering::Relaxed) as u16))
     }
 }
 
@@ -100,6 +108,11 @@ unsafe extern "C" {
 pub fn run() {
     // --help 不该先写日志、更不该建桌面。放在 init 之前。
     let argv0: Vec<String> = std::env::args().skip(1).collect();
+    // browser 子命令：浏览器发现/切换/启动/冒烟，纯 Rust 实现，先于 init 处理。
+    if argv0.first().map(String::as_str) == Some("browser") {
+        let code = browser::cmd(&argv0[1..]);
+        std::process::exit(code);
+    }
     if argv0.iter().any(|a| a == "--help" || a == "-h") {
         println!("AgentDesk 0.1.0 (Linux)\n\
   --session NAME        实例隔离（帧/轨迹/凭据分目录，端口顺延）\n\
@@ -107,6 +120,8 @@ pub fn run() {
   --launch EXE          目标程序（默认 xterm）\n\
   --browser URL         用 Edge 打开页面，启用 CDP 语义层\n\
   --no-gui              不建 PiP 窗口、不抓热键，纯后台 ctl 通道\n\
+  --headless            不建 Xvfb/X11；浏览器用 --headless=new + 纯 CDP（需配 --browser）\n\
+  --engine bidi         强制 BiDi 模式（可选：Gecko 内核已自动推断）\n\
   --serve PORT           HTTP 无窗口预览（MJPEG）\n\
   --selftest             端到端自检\n\
   --ctltest / --envtest  控制通道 / 环境隔离自检\n\
@@ -130,6 +145,8 @@ pub fn run() {
     let mut selftest = false;
     let mut size: Option<(u32, u32)> = None;
     let mut no_gui = false;
+    let mut headless = false;
+    let mut bidi_engine = false;
     let mut front = false;
     let mut serve: Option<u16> = None;
     let mut a11y_on = std::env::var("AGENTDESK_A11Y").ok().as_deref() == Some("1");
@@ -201,6 +218,16 @@ pub fn run() {
                 }
             }
             "--no-gui" => no_gui = true,
+            "--headless" => headless = true,
+            "--engine" => {
+                if argv.get(i + 1).map(|s| s.as_str()) == Some("bidi") {
+                    bidi_engine = true;
+                    i += 1;
+                } else {
+                    log("[main] --engine 只接受 bidi；忽略");
+                }
+                // 注：Gecko 内核现在自动推断，这个参数只是显式覆盖/向后兼容。
+            }
             // 无窗口预览：主桌面上一个窗口都不出现，浏览器/手机打开看和操作
             "--serve" => {
                 let next = argv.get(i + 1).and_then(|v| v.parse::<u16>().ok());
@@ -301,7 +328,7 @@ pub fn run() {
 
     let mut tasks = Vec::new();
     for id in 0..task_count {
-        match spawn_task(id, &exe, &extra, &spawns, browser_url.as_deref()) {
+        match spawn_task(id, &exe, &extra, &spawns, browser_url.as_deref(), headless, bidi_engine) {
             Some(t) => tasks.push(t),
             None => log(&format!("[task{id}] 起不来，跳过")),
         }
@@ -385,7 +412,7 @@ pub fn run() {
                 let a = app.lock().unwrap();
                 a.tasks.get(active).map(|t| (t.xs.clone(), t.last.clone()))
             };
-            if let Some((xs, last_cell)) = t {
+            if let Some((Some(xs), last_cell)) = t {
                 let force = last_capture.elapsed() >= Duration::from_secs(1);
                 let grabbed = xs.lock().ok().and_then(|mut d| {
                     // XDamage：没变化就别做 5.7MB 的 XGetImage。
@@ -564,7 +591,7 @@ fn with_desk<F: FnOnce(&x11::Desk)>(app: &Arc<Mutex<App>>, f: F) {
         let idx = ACTIVE.load(Ordering::Relaxed).min(a.tasks.len().saturating_sub(1));
         a.tasks.get(idx).map(|t| t.xs.clone())
     };
-    if let Some(xs) = xs {
+    if let Some(Some(xs)) = xs {
         if let Ok(d) = xs.lock() {
             f(&d);
         }
@@ -593,61 +620,234 @@ fn forward_key(app: &Arc<Mutex<App>>, gui: &x11::Gui, code: u8, state: u16, down
     });
 }
 
-/// 起一个 Chromium 系浏览器并等它就绪，返回 (进程, CDP 端口)。
-fn spawn_browser(id: usize, url: &str, size: (u32, u32), display: &str) -> Option<(Child, u16)> {
-    // 血案：第一版忘了设 DISPLAY，浏览器直接开到了用户的 :0 上——
-    // 这等于把"绝不碰主桌面"的承诺当场破掉。这里必须有 display 参数，空值直接拒绝。
-    if display.is_empty() {
-        log(&format!("[task{id}] 内部错误：没有传 DISPLAY，拒绝启动浏览器"));
-        return None;
-    }
-    let exe = ["microsoft-edge", "google-chrome", "chromium", "chromium-browser"]
-        .iter()
-        .find(|b| {
-            std::process::Command::new("which")
-                .arg(b)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
-        .map(|s| s.to_string())?;
-    let profile = std::env::temp_dir().join(format!(
-        "agentdesk_browser_{}_{}_{}",
-        crate::util::session(),
-        std::process::id(),
-        id
-    ));
+/// 非 Chromium 内核：不写 DevToolsActivePort，CDP 客户端接不上。
+fn is_non_chromium(exe: &str) -> bool {
+    let n = exe.to_ascii_lowercase();
+    ["firefox", "librewolf", "waterfox", "safari", "webkit"].iter().any(|k| n.contains(k))
+}
+
+/// 浏览器候选/发现统一在 browser.rs；这里只把发现结果转成 (路径, 是否显式)。
+/// 两份实现曾经漂移过（Python 侧修了 wrapper 误判、Rust 侧没有），现在只有一份。
+fn browser_candidates() -> Vec<(String, bool)> {
+    let explicit = std::env::var("AGENTDESK_BROWSER")
+        .map(|v| !v.trim().is_empty()).unwrap_or(false);
+    browser::discover()
+        .into_iter()
+        .map(|b| (b.real.to_string_lossy().into_owned(), explicit))
+        .collect()
+}
+
+/// 起 Firefox 的 WebDriver BiDi remote agent，返回 (进程, BiDi 端口)。
+fn spawn_firefox_bidi(id: usize, exe: &str, url: &str, headless: bool) -> Option<(Child, u16)> {
+    let tag = format!("agentdesk_bidi_{}_{}", std::process::id(), id);
+    let profile = std::env::temp_dir().join(&tag);
     let _ = std::fs::create_dir_all(&profile);
-    let mut cmd = std::process::Command::new(&exe);
-    xvfb::die_with_parent(&mut cmd); // 设进程组 + 父死子亡
-    let child = cmd
-        .env("DISPLAY", display)
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("XDG_SESSION_TYPE")
-        .arg("--remote-debugging-port=0")
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-gpu")
-        .arg("--disable-dev-shm-usage")
-        .arg(format!("--window-size={},{}", size.0, size.1))
-        .arg(url)
-        .spawn()
-        .ok()?;
-    // Chromium 会把真实端口写进 DevToolsActivePort（第一行）
-    let f = profile.join("DevToolsActivePort");
+    let log_path = std::env::temp_dir().join(format!("{tag}.log"));
+    let log_file = std::fs::File::create(&log_path).ok()?;
+    let log_err = log_file.try_clone().ok()?;
+    let mut cmd = std::process::Command::new(exe);
+    xvfb::die_with_parent(&mut cmd);
+    if headless { cmd.env_remove("DISPLAY").env("MOZ_HEADLESS", "1"); }
+    let mut child = cmd.arg("--headless").arg("--no-remote")
+        .arg("--remote-debugging-port=0").arg("--remote-allow-origins=*")
+        .arg(format!("--profile={}", profile.display())).arg(url)
+        .stdout(Stdio::from(log_file)).stderr(Stdio::from(log_err))
+        .spawn().ok()?;
     let t0 = std::time::Instant::now();
     while t0.elapsed() < std::time::Duration::from_secs(15) {
-        if let Ok(txt) = std::fs::read_to_string(&f) {
-            if let Some(p) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
-                log(&format!("[task{id}] 浏览器 CDP 端口 {p}（{exe}）"));
-                return Some((child, p));
+        if let Ok(txt) = std::fs::read_to_string(&log_path) {
+            if let Some(port) = parse_bidi_port(&txt) {
+                log(&format!("[task{id}] Firefox BiDi 端口 {port}（Gecko/WebDriver BiDi，非 CDP）"));
+                return Some((child, port));
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        if child.try_wait().ok().flatten().is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    log(&format!("[task{id}] 浏览器 15s 内没写出 DevToolsActivePort"));
-    Some((child, 0))
+    let _ = child.kill(); let _ = child.wait();
+    None
+}
+
+/// 从 Firefox 日志解析 BiDi 端口。
+fn parse_bidi_port(txt: &str) -> Option<u16> {
+    for line in txt.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(pos) = lower.find("webdriver bidi listening on") {
+            let rest = &line[pos + "webdriver bidi listening on".len()..];
+            if let Some(p) = rest.rsplit(':').next() {
+                if let Ok(port) = p.trim().trim_end_matches('/').parse::<u16>() {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 起一个 Chromium 系浏览器并等它就绪，返回 (进程, CDP 端口)。
+/// `display` 为空是**显式**的 headless 请求（--headless），不是忘了传。
+///
+/// 双向探测：
+/// - 正向：逐个候选启动，以"写出 DevToolsActivePort"为内核判据（不看名字）
+/// - 反向：命中非 Chromium 内核（firefox 等）时明确报协议不兼容 + 给出可操作建议
+/// - 兜底：全部失败时列清探测过的路径与失败原因，不静默
+fn spawn_browser(id: usize, url: &str, size: (u32, u32), display: &str, bidi_engine: bool) -> Option<(Child, u16, bool)> {
+    let headless = display.is_empty();
+    if headless {
+        log(&format!("[task{id}] headless 浏览器：不设 DISPLAY，用 --headless=new + CDP"));
+    }
+    let candidates = browser_candidates();
+    if candidates.is_empty() {
+        log(&format!(
+            "[task{id}] 没找到任何浏览器候选。设 AGENTDESK_BROWSER=/path/to/browser 显式指定，\
+             或安装 chromium/edge。注意：Firefox 是 Gecko 内核，不提供 CDP，本版不支持。"
+        ));
+        return None;
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "agentdesk_browser_{}_{}_{}",
+        crate::util::session(), std::process::id(), id
+    ));
+    let mut tried: Vec<String> = Vec::new();
+
+    for (idx, (exe, explicit)) in candidates.iter().enumerate() {
+        let profile = base.join(format!("candidate{idx}"));
+        let _ = std::fs::create_dir_all(&profile);
+
+        // 反向探测：非 Chromium 内核直接判死，不浪费 15 秒等一个永远不会来的端口
+        if is_non_chromium(&exe.to_ascii_lowercase()) {
+            // Firefox 有独立协议（WebDriver BiDi），走另一条路，不走 CDP 端口探测。
+            if browser::is_gecko(&exe.to_ascii_lowercase()) {
+                // 自动推断：Gecko 内核必然走 BiDi，不需要用户记 --engine bidi
+                if let Some((c, port)) = spawn_firefox_bidi(id, exe, url, headless) {
+                    return Some((c, port, true));
+                }
+                tried.push(format!("{exe}: BiDi remote agent 没起来"));
+                if *explicit { break; }
+                continue;
+            }
+            let reason = format!(
+                "{} 是 Gecko/WebKit 内核，不写 DevToolsActivePort；CDP 客户端接不上。\
+                 加 --engine bidi 走 WebDriver BiDi（Firefox 支持），或换 Chromium 系浏览器。",
+                exe
+            );
+            log(&format!("[task{id}] 内核不兼容：{reason}"));
+            tried.push(format!("{exe}: 内核不兼容（非 Chromium，未启用 --engine bidi）"));
+            if *explicit {
+                log(&format!("[task{id}] 用户显式指定的浏览器不兼容，硬失败（不跳到下一个）"));
+                break;
+            }
+            continue;
+        }
+
+        let mut cmd = std::process::Command::new(exe);
+        xvfb::die_with_parent(&mut cmd);
+        if headless {
+            cmd.env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("XDG_SESSION_TYPE")
+                .arg("--headless=new")
+                .arg("--no-sandbox");
+        } else {
+            cmd.env("DISPLAY", display)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("XDG_SESSION_TYPE");
+        }
+        let mut child = match cmd
+            .arg("--remote-debugging-port=0")
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-gpu")
+            .arg("--disable-dev-shm-usage")
+            .arg(format!("--window-size={},{}", size.0, size.1))
+            .arg(url)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tried.push(format!("{exe}: 启动失败 err={e}"));
+                log(&format!("[task{id}] 启动 {exe} 失败 err={e}"));
+                if *explicit { break; }
+                continue;
+            }
+        };
+
+        // 正向探测：端口文件出现 = Chromium 内核认了这套参数
+        let f = profile.join("DevToolsActivePort");
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(12) {
+            if let Ok(txt) = std::fs::read_to_string(&f) {
+                if let Some(p) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
+                    log(&format!("[task{id}] 浏览器 CDP 端口 {p}（{exe}，内核探测通过）"));
+                    return Some((child, p, false));
+                }
+            }
+            // 进程提前退出就不用等满 12 秒
+            if child.try_wait().ok().flatten().is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        tried.push(format!("{exe}: 12s 内没写出 DevToolsActivePort（非 Chromium 内核或启动参数被拒）"));
+        log(&format!("[task{id}] {exe} 内核探测失败，试下一个"));
+        // 这个候选的进程可能还活着（只是没开调试端口），收掉再试下一个
+        let _ = child.kill();
+        let _ = child.wait();
+        if *explicit { break; }
+    }
+
+    // 兜底：把探测过什么、为什么失败全列出来
+    let explicit_failed = candidates.first().map(|(_, e)| *e).unwrap_or(false);
+    log(&format!(
+        "[task{id}] {}。探测记录：{}。\
+         兜底：设 AGENTDESK_BROWSER=<chromium 系绝对路径> 指定一个 Chromium 内核浏览器；\
+         或检查该浏览器是否禁用了 --remote-debugging-port。",
+        if explicit_failed { "用户显式指定的浏览器探测失败，不降级到别的候选" } else { "所有浏览器候选都失败" },
+        tried.join(" | ")
+    ));
+    None
+}
+
+/// headless 任务：不建 Xvfb、不建 X 连接，只起一个 `--headless=new` 浏览器。
+/// 所有页面语义命令（snapshot/click/type/net/har/fctx…）走 CDP，与 X 无关；
+/// 依赖 X 的命令（state/read/key/vshot/frame…）在 ctl 层明确拒绝。
+fn spawn_task_headless(id: usize, url: &str, w: u32, h: u32, bidi_engine: bool) -> Option<Task> {
+    let (mut child, port, bidi_detected) = spawn_browser(id, url, (w, h), "", bidi_engine)?;
+    if port == 0 {
+        log(&format!("[task{id}] headless 浏览器调试端口没就绪"));
+        return None;
+    }
+    let bidi = if bidi_detected {
+        match bidi::Bidi::connect(port) {
+            Ok(b) => {
+                log(&format!("[task{id}] BiDi 客户端就绪（WebDriver BiDi，非 CDP）"));
+                Some(Arc::new(Mutex::new(b)))
+            }
+            Err(e) => {
+                log(&format!("[task{id}] BiDi 客户端连不上：{e}"));
+                let _ = child.kill();
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    log(&format!(
+        "[task{id}] headless 就绪：{} 端口 {port}，无 Xvfb / 无 X11 连接",
+        if bidi_detected { "BiDi" } else { "CDP" }
+    ));
+    Some(Task {
+        id,
+        label: format!("headless-{id}"),
+        desk: None,
+        xs: None,
+        child: Some(child),
+        spawns: Vec::new(),
+        last: Arc::new(Mutex::new(None)),
+        browser: Some(port),
+        cdp: Arc::new(Mutex::new(None)),
+        bidi,
+    })
 }
 
 fn spawn_task(
@@ -656,8 +856,22 @@ fn spawn_task(
     extra: &[String],
     spawns: &[String],
     browser_url_for_task: Option<&str>,
+    headless: bool,
+    bidi_engine: bool,
 ) -> Option<Task> {
     let (w, h) = desk_size();
+    // AGENTDESK_BROWSER 指向 Gecko 时自动视为 headless+BiDi：
+    // Firefox 不需要 Xvfb，也不该被 Xvfb 缺失挡住（实测事故）。
+    let gecko_selected = std::env::var("AGENTDESK_BROWSER")
+        .map(|p| browser::is_gecko(&p.to_ascii_lowercase())).unwrap_or(false);
+    let auto_bidi = gecko_selected || bidi_engine;
+    if (headless || auto_bidi) && browser_url_for_task.is_none() {
+        log(&format!("[task{id}] headless/BiDi 模式需要 --browser；没有 X 桌面时窗口程序起不来"));
+        return None;
+    }
+    if headless || auto_bidi {
+        return spawn_task_headless(id, browser_url_for_task.unwrap(), w, h, auto_bidi);
+    }
     let desk = match xvfb::Desk::start(w, h) {
         Ok(d) => d,
         Err(e) => {
@@ -692,8 +906,8 @@ fn spawn_task(
     let mut browser_port: Option<u16> = None;
     let child = if let Some(url) = browser_url_for_task {
         // 浏览器模式：进程换成 Chromium 系，并开 CDP
-        match spawn_browser(id, url, (w, h), &desk.name) {
-            Some((c, port)) => {
+        match spawn_browser(id, url, (w, h), &desk.name, bidi_engine) {
+            Some((c, port, _bidi)) => {
                 browser_port = if port > 0 { Some(port) } else { None };
                 Some(c)
             }
@@ -756,13 +970,14 @@ fn spawn_task(
     Some(Task {
         id,
         label,
-        desk,
-        xs: Arc::new(Mutex::new(xs)),
+        desk: Some(desk),
+        xs: Some(Arc::new(Mutex::new(xs))),
         child,
         spawns: sp,
         last: Arc::new(Mutex::new(None)),
         browser: browser_port,
         cdp: Arc::new(Mutex::new(None)),
+        bidi: None,
     })
 }
 

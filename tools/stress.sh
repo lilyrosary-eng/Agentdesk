@@ -13,10 +13,11 @@ HOST_DISPLAY="${DISPLAY:-:0}"
 
 PIDS=()
 cleanup() {
+  # 绝不按进程名全局杀。用户主桌面上可能正跑着 agentdesk 或 msedge，
+  # pkill -x 会连它们一起收掉（实测把用户的 Edge 关了）。
+  # 只杀本脚本记录下来的 PID；进程组留给 agentdesk 自己的 die_with_parent。
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  pkill -x agentdesk 2>/dev/null || true
-  pkill -x msedge 2>/dev/null || true
-  pkill -x Xvfb 2>/dev/null || true
+  PIDS=()
   sleep 0.5
 }
 trap cleanup EXIT

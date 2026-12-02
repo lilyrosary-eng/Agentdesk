@@ -47,6 +47,32 @@ with Desk() as d:                 # 自动读 /tmp/agentdesk/current.json
     results = d.batch(["state", "snapshot", "url"])   # 一条连接多命令
 ```
 
+## 没有 Xvfb 的机器
+
+```bash
+./agentdesk --session web --headless --browser https://example.com --no-gui
+```
+
+`--headless` 不需要 Xvfb，浏览器用 `--headless=new` + CDP。
+可用：`snapshot` / `click @eN` / `type @eN` / `goto` / `net` / `har` / `fctx` / `policy`。
+不可用（会明确报错）：`state` / `read` / `key` / `vshot` / `frame` / `pin`（依赖 X11）。
+
+浏览器发现按**内核行为**而非名字：以 DevToolsActivePort 是否出现判定 Chromium 内核，
+所以 360/搜狗/QQ/傲游等 Chromium 套壳都能用。显式指定用 `AGENTDESK_BROWSER=/path/to/browser`。
+Firefox 走 WebDriver BiDi（另一套协议）：`--engine bidi` + `AGENTDESK_BROWSER=<真实二进制路径>`，
+已对齐 snapshot/click/type/goto/net/har/fctx 等命令。注意 wrapper 脚本会抢你的 profile，必须指定真实二进制。
+
+## 一键浏览器切换（推荐）
+
+```bash
+./agentdesk browser list       # 发现 + 标内核/wrapper
+./agentdesk browser use firefox
+./agentdesk browser start https://example.com
+./agentdesk browser doctor     # 冒烟自检
+```
+
+自动选协议（Gecko→BiDi，Chromium→CDP）、默认 headless、自动绕过 wrapper 陷阱。
+
 ## 启动实例（后台）
 
 ```bash

@@ -383,6 +383,17 @@ fn cdp_of(app: &Arc<Mutex<App>>) -> Result<Arc<Mutex<Option<super::cdp::Cdp>>>, 
 }
 
 fn cdp_eval(app: &Arc<Mutex<App>>, expr: &str) -> Result<String, String> {
+    // Firefox BiDi 任务：同一个 JS_BOOT，走 script.evaluate，不碰 CDP。
+    // 放在这里做透明分流，16 个调用点一行都不用改。
+    let bidi = {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        a.tasks.get(idx).and_then(|t| t.bidi.clone())
+    };
+    if let Some(cell) = bidi {
+        let mut g = cell.lock().map_err(|_| "BiDi 连接锁住了".to_string())?;
+        return g.evaluate(expr);
+    }
     let port = {
         let a = app.lock().unwrap();
         let idx = active_index().min(a.tasks.len().saturating_sub(1));
@@ -405,24 +416,40 @@ fn active_of(app: &Arc<Mutex<App>>) -> Option<(Arc<Mutex<super::x11::Desk>>, (u1
     }
     let idx = active_index().min(a.tasks.len() - 1);
     let t = &a.tasks[idx];
-    Some((t.xs.clone(), t.size(), idx))
+    t.xs.clone().map(|xs| (xs, t.size(), idx))
+}
+
+/// 依赖 X11 的命令在 headless 模式下给明确提示，而不是误导性的"没有任务"。
+fn headless_hint(app: &Arc<Mutex<App>>, cmd: &str) -> Option<String> {
+    let a = app.lock().unwrap();
+    if a.tasks.is_empty() { return None; }
+    let idx = active_index().min(a.tasks.len() - 1);
+    if a.tasks[idx].xs.is_none() {
+        return Some(format!(
+            "err {cmd} 需要 X11 桌面；headless 模式请用 CDP 命令（snapshot/click/type/net/har/goto/fctx）"
+        ));
+    }
+    None
 }
 
 fn tabs(app: &Arc<Mutex<App>>) -> String {
     // 先在锁内把需要的东西抄出来（label / 桌面连接），出锁再问 X。
-    let items: Vec<(usize, String, String, Arc<Mutex<super::x11::Desk>>)> = {
+    let items: Vec<(usize, String, String, Option<Arc<Mutex<super::x11::Desk>>>)> = {
         let a = app.lock().unwrap();
         a.tasks
             .iter()
-            .map(|t| (t.id, t.label.clone(), t.desk.name.clone(), t.xs.clone()))
+            .map(|t| {
+                let d = t.desk.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "headless".into());
+                (t.id, t.label.clone(), d, t.xs.clone())
+            })
             .collect()
     };
     let act = active_index();
     let mut s = format!("共 {} 个任务（* = 当前）", items.len());
     for (i, (id, label, name, xs)) in items.iter().enumerate() {
         let title = xs
-            .lock()
-            .ok()
+            .as_ref()
+            .and_then(|x| x.lock().ok())
             .and_then(|d| d.windows().into_iter().next())
             .map(|(_, n, _)| n)
             .unwrap_or_else(|| label.clone());
@@ -594,6 +621,17 @@ fn goto(arg: &str, app: &Arc<Mutex<App>>) -> String {
             if !allow.iter().any(|h| h == &host || h == &format!("*.{host}") || host.ends_with(&format!(".{h}"))) {
                 return format!("err 域名 {host} 不在白名单里（allow 查看当前设置）");
             }
+        }
+    }
+    // Firefox BiDi 任务：browsingContext.navigate 直接走，不碰 CDP
+    {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        if let Some(b) = a.tasks.get(idx).and_then(|t| t.bidi.clone()) {
+            drop(a);
+            let mut g = b.lock().unwrap();
+            if let Err(e) = g.goto(&url) { return format!("err {e}"); }
+            return format!("ok goto {url}（BiDi）");
         }
     }
     let port = {
@@ -956,6 +994,14 @@ fn net_log(arg: &str, app: &Arc<Mutex<App>>) -> String {
     // 不做这一步会看到 `-> …`（请求发出去了但状态还没读进来），要再问一次才准。
     std::thread::sleep(std::time::Duration::from_millis(120));
     let _ = cdp_eval(app, "1");
+    // Firefox BiDi：网络事件从 Bidi.net 读，格式与 CDP 相同
+    {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        if let Some(b) = a.tasks.get(idx).and_then(|t| t.bidi.clone()) {
+            return b.lock().unwrap().net_log(n);
+        }
+    }
     let r = with_cdp(app, |c| c.net_log(n));
     if r.is_empty() {
         "err 读不到网络日志".into()
@@ -975,6 +1021,17 @@ fn har_export(arg: &str, app: &Arc<Mutex<App>>) -> String {
     }
     std::thread::sleep(std::time::Duration::from_millis(100));
     let _ = cdp_eval(app, "1");
+    {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        if let Some(b) = a.tasks.get(idx).and_then(|t| t.bidi.clone()) {
+            let json = b.lock().unwrap().har_json();
+            return match std::fs::write(path, json) {
+                Ok(_) => format!("ok HAR 已写入 {path}（BiDi）"),
+                Err(e) => format!("err 写 HAR 失败：{e}"),
+            };
+        }
+    }
     let json = with_cdp(app, |c| c.har_json());
     match std::fs::write(path, json) {
         Ok(_) => format!("ok HAR 已写入 {path}"),
@@ -985,6 +1042,14 @@ fn har_export(arg: &str, app: &Arc<Mutex<App>>) -> String {
 fn net_clear(app: &Arc<Mutex<App>>) -> String {
     if cdp_of(app).is_err() {
         return "err netclear 只对浏览器任务有效".into();
+    }
+    {
+        let a = app.lock().unwrap();
+        let idx = active_index().min(a.tasks.len().saturating_sub(1));
+        if let Some(b) = a.tasks.get(idx).and_then(|t| t.bidi.clone()) {
+            b.lock().unwrap().net_clear();
+            return "ok 网络日志已清空（BiDi）".into();
+        }
     }
     with_cdp(app, |c| {
         c.net_clear();
@@ -1274,6 +1339,14 @@ fn click_xy(x: i32, y: i32, app: &Arc<Mutex<App>>, what: String) -> String {
 }
 
 fn type_text(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    // 浏览器走 CDP（不依赖 X），headless 下照常可用；只有非浏览器才需要 X 桌面。
+    let is_browser = {
+        let a = app.lock().unwrap();
+        a.tasks.get(active_index()).and_then(|t| t.browser).is_some()
+    };
+    if !is_browser {
+        if let Some(h) = headless_hint(app, "type") { return h; }
+    }
     // 浏览器任务：type @e3 文字 —— 让页面自己填
     if let Some((head, rest)) = arg.split_once(' ') {
         if head.starts_with('@') && cdp_of(app).is_ok() {
@@ -1328,6 +1401,7 @@ fn type_text(arg: &str, app: &Arc<Mutex<App>>) -> String {
 }
 
 fn key(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "key") { return h; }
     let name = arg.trim();
     if name.is_empty() {
         return "err 用法：key <enter|tab|esc|back|up|down|left|right|f1..>".into();
@@ -1363,6 +1437,7 @@ fn windows(app: &Arc<Mutex<App>>) -> String {
 }
 
 fn read(app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "read") { return h; }
     let Some((xs, _, _)) = active_of(app) else {
         return "err 没有任务".into();
     };
@@ -1382,6 +1457,7 @@ fn read(app: &Arc<Mutex<App>>) -> String {
 }
 
 fn state(app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "state") { return h; }
     let total = app.lock().unwrap().tasks.len();
     let Some((xs, (dw, dh), idx)) = active_of(app) else {
         return "err 没有任务".into();
@@ -1392,7 +1468,9 @@ fn state(app: &Arc<Mutex<App>>) -> String {
     };
     let name = {
         let a = app.lock().unwrap();
-        a.tasks.get(idx).map(|t| t.desk.name.clone()).unwrap_or_default()
+        a.tasks.get(idx)
+            .map(|t| t.desk.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| "headless".into()))
+            .unwrap_or_default()
     };
     let (pw, ph) = pip_client();
     let ptr = xs.lock().map(|d| d.pointer()).unwrap_or((0, 0));
@@ -1412,6 +1490,7 @@ fn state(app: &Arc<Mutex<App>>) -> String {
 }
 
 fn frame(tag: &str, app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "frame") { return h; }
     let tag = if tag.is_empty() { "live" } else { tag };
     let (last, idx) = {
         let a = app.lock().unwrap();
@@ -1437,6 +1516,7 @@ fn frame(tag: &str, app: &Arc<Mutex<App>>) -> String {
 /// agent 看一眼快照就知道该点哪个格子，不用在文本里传像素坐标。
 /// 纯色格子（背景）不编号，省 token 也避免误点。
 fn vshot(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "vshot") { return h; }
     let parts: Vec<&str> = arg.split_whitespace().collect();
     let cols: usize = parts.first().and_then(|x| x.parse().ok()).unwrap_or(8).clamp(2, 24);
     let rows: usize = parts.get(1).and_then(|x| x.parse().ok()).unwrap_or(6).clamp(2, 18);
@@ -1506,6 +1586,7 @@ fn vshot(arg: &str, app: &Arc<Mutex<App>>) -> String {
 }
 
 fn vclick(arg: &str, app: &Arc<Mutex<App>>) -> String {
+    if let Some(h) = headless_hint(app, "vclick") { return h; }
     let a = arg.trim();
     let n = if let Some(x) = a.strip_prefix("@g").and_then(|x| x.parse::<usize>().ok()) {
         x
@@ -1574,6 +1655,30 @@ fn unquote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 钉死 BMP 通道顺序：Windows 侧曾把 R 写进 B 位（粉色变紫），
+    /// Linux 侧必须保证 BGRA 缓冲按原字节落盘、不被交换。
+    #[test]
+    fn bmp_bytes_preserves_bgra_channel_order() {
+        // 已知色 rgb(255,128,64) → 内存 BGRA = [64,128,255,255]
+        let (w, h) = (2usize, 1usize);
+        let data = vec![64u8, 128, 255, 255, 64, 128, 255, 255];
+        let bmp = bmp_bytes(w, h, &data);
+        assert_eq!(&bmp[..2], b"BM");
+        let off = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
+        // BMP 存 B,G,R,A；第一个像素必须是 64,128,255（不是 255,128,64）
+        assert_eq!(&bmp[off..off + 4], &[64, 128, 255, 255]);
+        // 全尺寸写回，不留半截
+        assert_eq!(bmp.len(), 54 + w * h * 4);
+    }
+
+    /// 负高度 = 自上而下，检查元数据没被误改（改了会导致画面上下翻转）
+    #[test]
+    fn bmp_bytes_uses_top_down_height() {
+        let bmp = bmp_bytes(1, 1, &[0, 0, 0, 255]);
+        let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
+        assert_eq!(height, -1, "高度必须是负数（自上而下），否则画面会上下颠倒");
+    }
 
     #[test]
     fn snap_line_tolerates_1px_jitter() {
