@@ -10,7 +10,8 @@
 //! key enter|tab|back|esc|up|down|left|right
 //! read                      读回活动任务里焦点控件/目标窗口的文本
 //! state                     活动任务状态（标题/句柄/尺寸/光标）
-//! quit                      关掉连接（服务继续跑）
+//! quit                      只断开当前连接（实例继续跑）
+//! exit                      真正退出实例（走 WM_CLOSE → 正常收尾）
 //! ```
 //!
 //! 安全边界：只 bind `127.0.0.1`，不监听外网；协议无鉴权（本机同用户即可用）。
@@ -205,6 +206,9 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             if text.is_empty() {
                 return ("err type 后面没有内容".into(), false);
             }
+            if active_hwnd() == 0 {
+                return ("err target_not_ready：当前任务窗口还没就绪，拒绝注入（防止打进上一个任务）；先看 state/tabs".into(), false);
+            }
             for ch in text.chars() {
                 let mut buf = [0u16; 2];
                 for u in ch.encode_utf16(&mut buf).iter() {
@@ -220,6 +224,9 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             let text = unquote(rest);
             if text.is_empty() {
                 return ("err typek 后面没有内容".into(), false);
+            }
+            if active_hwnd() == 0 {
+                return ("err target_not_ready：当前任务窗口还没就绪，拒绝注入（防止打进上一个任务）".into(), false);
             }
             for ch in text.chars() {
                 let mut buf = [0u16; 2];
@@ -370,10 +377,18 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             ),
             None => ("err shotpw 拿不到（合成层内容，PrintWindow 抓不到）".into(), false),
         },
-        "read" => match read_active() {
-            Some(t) => (format!("ok {t}"), false),
-            None => ("err 读不到文本（活动任务的焦点控件不可读）".into(), false),
-        },
+        "read" => {
+            if active_hwnd() == 0 {
+                return ("err target_not_ready：当前任务窗口还没就绪，拒绝读取（避免读到上一个任务）".into(), false);
+            }
+            // 紧跟 type 时 WM_CHAR 是异步注入（8ms/字符），目标控件可能还没处理完最后几个字。
+            // 有界等 60ms 再读，消掉"缺字"假红；不无限等，正常读的往返仍很低。
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            match read_active() {
+                Some(t) => (format!("ok {t}"), false),
+                None => ("err 读不到文本（活动任务的焦点控件不可读）".into(), false),
+            }
+        }
         "state" => match state() {
             Some(s) => (format!("ok {s}"), false),
             None => ("err 没有活动任务".into(), false),
@@ -426,13 +441,31 @@ pub(crate) fn dispatch(cmd: &str) -> (String, bool) {
             }
         }
         "help" => (HELP.into(), false),
-        "quit" => ("ok bye".into(), true),
+        // 【2026-12-02 修】quit 只断连接，但旧回执 "ok bye" 让 agent 以为进程退了
+        // （实测 5s 后 pid 还在）。回执说清楚；要真退出用 exit。
+        "quit" => (
+            "ok bye（仅断开本连接，实例继续运行；要关闭实例请发 exit）".into(),
+            true,
+        ),
+        "exit" => {
+            // 走正常窗口退出链：WM_CLOSE → WM_DESTROY → PostQuitMessage，
+            // 任务桌面子进程由 Job 随进程退出一起回收（desktop::Job 的设计）。
+            // 不在 ctl 线程直接 TerminateProcess——那会跳过收尾、留下桌面句柄。
+            let pip = pip_hwnd();
+            if pip.is_null() {
+                ("err exit 找不到主窗口（--no-gui 模式请用进程管理器）".into(), false)
+            } else {
+                log("[ctl] exit：请求主窗口 WM_CLOSE，实例即将退出");
+                unsafe { PostMessageW(pip, WM_CLOSE, 0, 0) };
+                ("ok exiting（实例正在退出）".into(), true)
+            }
+        }
         _ => (format!("err 未知命令 {head}（help 看列表）"), false),
     }
 }
 
 const HELP: &str =
-    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | show | hide | quit";
+    "命令：tabs | use N | win [N] | click X Y | move X Y | type 文本 | key 名字 | read | state | frame [tag] | shot [tag] | show | hide | quit(仅断开连接) | exit(退出实例)";
 
 /// `WINDOWPLACEMENT`：`SetWindowPlacement` 用它恢复窗口位置，**不会激活窗口**。
 /// 这是 `SW_SHOWNOACTIVATE` 失灵时的兜底（实测 `--tasks 2` 时稳定失灵）。
@@ -854,6 +887,19 @@ pub fn snapshot_bmp(tag: &str) -> Option<(std::path::PathBuf, i32, i32, bool)> {
     got.map(|(p, w, h)| (p, w as i32, h as i32, fresh))
 }
 
+/// 当前活动任务的目标窗口。切任务后新窗口未就绪时为 0（app_win::switch_task 清零），
+/// 此时必须拒绝注入，绝不能回退到旧帧 hwnd —— 那会把文本打进上一个任务。
+fn active_hwnd() -> usize {
+    with_app(|a| {
+        a.tasks
+            .get(a.active)
+            .and_then(|t| t.shared.lock().ok())
+            .map(|s| s.hwnd)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
 fn active_seq() -> u64 {    with_app(|a| {
         a.tasks
             .get(a.active)
@@ -1021,7 +1067,15 @@ static CLICK_ARMED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 
 fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
     let pip = pip_hwnd();
-    let Some((x, y)) = map_pointer(pip, cx, cy) else {
+    // 没帧就先叫一次抓帧再等一会儿：冷启动时 mspaint 这类程序窗口出来得比首帧晚，
+    // 7 秒时 map_pointer 会因为"还没有帧"直接报"不在画面区"，看着像坐标错，其实是时机。
+    let mut mapped = map_pointer(pip, cx, cy);
+    if mapped.is_none() {
+        crate::capture::demand();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        mapped = map_pointer(pip, cx, cy);
+    }
+    let Some((x, y)) = mapped else {
         return (format!("err ({cx},{cy}) 不在画面区（或还没有帧/窗口）"), false);
     };
     let (task_id, target) = with_app(|a| {
@@ -1059,9 +1113,29 @@ fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
         send(Action::Button { right: false, down: false });
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
+    // 兼容性提示：**静态判断，不做像素判定**。
+    // 实测新版画图（窗口类 `Afx:...`）和 UWP/XAML 窗口完全不处理 PostMessage 鼠标消息——
+    // 单击、甚至完整 down+move+up 拖拽序列都毫无反应，画面一个像素都不变。
+    // 曾经试过"点击前后比像素"，但单次点击画面不变是正常的（焦点转移、插入符移动不一定出像素），
+    // 在自家靶标 editwin 上就误报过一次 —— 那种判据不能进产品。
+    // 现在只按窗口类给一句提示，宁可少说，不说错。
+    let warn = {
+        let cls = crate::win::class_of(target as HWND);
+        let low = cls.to_ascii_lowercase();
+        if low.starts_with("afx:")
+            || cls == "Windows.UI.Core.CoreWindow"
+            || cls == "ApplicationFrameWindow"
+        {
+            format!(
+                "；注意：目标窗口类 {cls} 常忽略合成鼠标消息，点了可能没反应（已知边界，见 README 13.19）"
+            )
+        } else {
+            String::new()
+        }
+    };
     (
         format!(
-            "ok click ({cx},{cy}) → 目标窗口 ({x},{y})，点击 {rounds} 次{}",
+            "ok click ({cx},{cy}) → 目标窗口 ({x},{y})，点击 {rounds} 次{}{warn}",
             if rounds > 1 { "（该窗口首次点击，补一次激活）" } else { "" }
         ),
         false,

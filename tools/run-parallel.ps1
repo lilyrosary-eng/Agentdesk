@@ -9,7 +9,7 @@
 #   .\tools\run-parallel.ps1 -Cmd "..." -Name "前端", "训练", "服务" -Stop   # 先清掉旧实例再起
 #
 # 注意：命令跑在隐藏桌面里，你看不到它们的窗口，只能通过各自的 PiP 小窗看。
-#       标题栏 F1..F6 切任务，Ctrl+N 新建任务，Alt+F4 退出该实例。
+#       标题栏 F1..F6 切任务，Ctrl+F1 新建任务，Alt+F4 退出该实例。
 
 param(
     [Parameter(Mandatory = $true)][string[]]$Cmd,

@@ -773,9 +773,15 @@ pub(crate) fn switch_task(idx: usize) {
         let shared = a.tasks[idx].shared.clone();
         let label = a.tasks[idx].label.clone();
         let desk = a.tasks[idx].desk_name.clone();
+        // 【2026-12-02 修】切任务后新任务窗口还没起来时，shared.hwnd 可能还是旧任务的
+        // （或上一次的残留）。send() 会按 frame::active().hwnd 补发 Target —— 于是 type/read
+        // 会把文本打进上一个任务（实测 BBB 落进 task0）。这里显式清零，send() 见 0 就不补发。
+        if let Ok(mut s) = shared.lock() {
+            s.hwnd = 0;
+        }
         frame::set_active(shared);
         LAST_TARGET.store(0, Ordering::Relaxed);
-        util::log(&format!("[main] 切到 {label}（{desk}），其余任务暂停抓帧"));
+        util::log(&format!("[main] 切到 {label}（{desk}），其余任务暂停抓帧；目标 hwnd 清零，等新窗口就绪"));
         true
     })
     .unwrap_or(false);
@@ -2105,6 +2111,39 @@ pub(crate) fn map_pointer(hwnd: HWND, cx: i32, cy: i32) -> Option<(i32, i32)> {
                     s.hwnd = h;
                 }
                 Some((h, p, sw))
+            } else if cy < ch_area && !s.views.is_empty() {
+                // 留边（letterbox 黑边）：画面只占 dest=(66,0 1949x1258)，客户区是 2080x1368，
+                // 点左右留白/画面外沿原本直接"不命中"——用户体感就是"点了没反应"。
+                // 这里把点**贴合到最近的视图边缘**再算，让"点在画面外侧一点点"仍然生效。
+                // 注意任务栏带（cy >= ch_area）不贴合：那块是保留区，不能当成点击画面。
+                let mut best: Option<(usize, i32)> = None;
+                for (i, v) in s.views.iter().enumerate() {
+                    let dx = (cx.clamp(v.dest.left, (v.dest.right - 1).max(v.dest.left)) - cx).abs();
+                    let dy = (cy.clamp(v.dest.top, (v.dest.bottom - 1).max(v.dest.top)) - cy).abs();
+                    let d = dx + dy;
+                    if best.map_or(true, |(_, bd)| d < bd) {
+                        best = Some((i, d));
+                    }
+                }
+                let picked = best.map(|(i, _)| s.views[i].clone());
+                if let Some(v) = picked {
+                    let px = cx.clamp(v.dest.left, (v.dest.right - 1).max(v.dest.left));
+                    let py = cy.clamp(v.dest.top, (v.dest.bottom - 1).max(v.dest.top));
+                    let fx = (px - v.dest.left) as f64 / v.dest.width().max(1) as f64;
+                    let fy = (py - v.dest.top) as f64 / v.dest.height().max(1) as f64;
+                    let dx = v.rect.left + (fx * v.rect.width() as f64) as i32;
+                    let dy = v.rect.top + (fy * v.rect.height() as f64) as i32;
+                    util::log(&format!(
+                        "[map] ({cx},{cy}) 在留边 → 贴合到 ({px},{py}) 再算 = 目标({dx},{dy})"
+                    ));
+                    s.cursor = POINT { x: dx, y: dy };
+                    if s.hwnd != v.hwnd {
+                        s.hwnd = v.hwnd;
+                    }
+                    Some((v.hwnd, POINT { x: dx, y: dy }, true))
+                } else {
+                    None
+                }
             } else {
                 // 关键诊断：点不中时把几何原样打出来，否则"最小化点不了"只能靠猜
                 util::log(&format!(
@@ -2685,7 +2724,9 @@ unsafe fn paint_into(hwnd: HWND, hdc: HDC) {
         SetBkMode(hdc, TRANSPARENT as i32);
         let (items, active, target) = bar_snapshot();
         let cells = taskbar::layout(&items, cw, dpi_scale(), active);
-        taskbar::draw(hdc, &cells, &items, active, target, cw, th, dpi_scale());
+        // 现场 DC 是整个客户区，bar 从 ch-th 开始 —— 必须把偏移传给 draw，
+        // 否则按钮画在窗口顶部、随后被画面 FillRect 整块盖掉（P0，实测条带内只有 4 色）。
+        taskbar::draw(hdc, &cells, &items, active, target, cw, th, dpi_scale(), ch - th);
         // ---- 画面 ----
         // 缩略图模式下画面是 DWM 合成的，GDI 这里不能盖（一画画就盖住缩略图）
         if thumb::mode() {

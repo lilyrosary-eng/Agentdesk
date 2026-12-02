@@ -216,7 +216,11 @@ pub fn layout(items: &[Item], cw: i32, sc: f64, active: usize) -> Vec<Cell> {
     cells
 }
 
-/// 绘制。hdc 来自 PiP 的 BeginPaint；bar_h 是任务栏高度，sc 是 DPI 缩放。
+/// 绘制。`y0` = 任务栏顶部在 hdc 里的 y 坐标：
+/// - 现场 paint_into 传的是**整个客户区 DC**，bar 在 `ch-th`，所以 y0=ch-th；
+/// - render_bmp 的内存位图原点就在 bar 上，y0=0（自检图因此一直是对的）。
+/// 旧版没有 y0，top/bot 被当客户区绝对坐标 → 按钮画在窗口顶部、随后被画面盖掉，
+/// 现场只剩底色（实测 2080 宽条带内只有 4 种颜色）。
 pub fn draw(
     hdc: HDC,
     cells: &[Cell],
@@ -226,13 +230,14 @@ pub fn draw(
     cw: i32,
     bar_h: i32,
     sc: f64,
+    y0: i32,
 ) {
     // 整个绘制过程都是 Win32 GDI 调用，统一包在 unsafe 里
     unsafe {
     let pad = (8.0 * sc) as i32;
     let gap = (4.0 * sc) as i32;
-    let top = (6.0 * sc) as i32;
-    let bot = bar_h - (6.0 * sc) as i32;
+    let top = y0 + (6.0 * sc) as i32;
+    let bot = y0 + bar_h - (6.0 * sc) as i32;
     let isz = (bar_h - (14.0 * sc) as i32).min((44.0 * sc) as i32);
 
     for c in cells {
@@ -404,7 +409,7 @@ pub fn render_bmp(path: &std::path::Path, cw: i32, sc: f64) -> bool {
         DeleteObject(lb as HANDLE);
         SetBkMode(mem, TRANSPARENT as i32);
     }
-    draw(mem, &cells, &items, active, target, cw, th, sc);
+    draw(mem, &cells, &items, active, target, cw, th, sc, 0);
 
     let mut bmi = BITMAPINFO::default();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;

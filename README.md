@@ -140,7 +140,7 @@ cargo build --release --manifest-path "D:\新建文件夹 (9)\agentdesk\Cargo.to
 .\target\release\agentdesk.exe --tasks 2 --selftest     # 自检：逐任务打字 + 点击，再核对不串台
 .\target\release\agentdesk.exe --tasks 3 --envtest      # 自检：每任务环境变量独立、系统目录共享
 .\target\release\agentdesk.exe --selftest --extra-win mspaint.exe   # 同一桌面再开一个窗口，测窗口切换
-.\target\release\agentdesk.exe --launch notepad.exe --spawn mspaint.exe --spawn notepad.exe  # 一块桌面 3 个进程
+.\target\release\agentdesk.exe --launch mspaint.exe --spawn mspaint.exe --spawn mspaint.exe  # 一块桌面 3 个进程（notepad 是单实例，会被保护拦下）
 .\target\release\agentdesk.exe --tasks 2 --thumb --ctltest          # 自检：控制接口全链路（tabs/use/type/read/click/key）
 .\target\release\agentdesk.exe --tasks 2 --cursortest               # 自检：光标跟随延迟（含覆盖层窗口是否真挪）
 .\target\release\agentdesk.exe --geomtest --focustest               # 自检：映射↔绘制同源 / 全程不抢前台
@@ -615,7 +615,7 @@ FreeConsole → AttachConsole(目标 pid) → GetStdHandle(STD_INPUT_HANDLE)
 只是 `--launch` 入口的便利假设，不是架构限制。
 
 ```powershell
-agentdesk.exe --launch notepad.exe --spawn mspaint.exe --spawn notepad.exe
+agentdesk.exe --launch mspaint.exe --spawn mspaint.exe --spawn mspaint.exe
 ```
 
 实测同一任务桌面里 3 个窗口，`ctl win` 能列出来并逐个切过去：
@@ -699,6 +699,9 @@ ok 3 个窗口（任务 0）
 | `shot [tag]` | 与 `frame` **完全同源**（早期是"读屏幕像素"，会把压在 PiP 上的窗口一起截进来，已废弃）；两个名字只是为了脚本兼容，落盘文件名不同 |
 | `show` / `hide` | 显示 PiP（**不激活、不抢前台、不改 Z 序**）/ 最小化。要后台验收用 `show off`（窗口停在屏幕外，DWM 仍合成、frame 仍取真像素） |
 | `help` / `quit` | 帮助 / 关连接（服务继续跑） |
+
+**任务号口径**：ctl 的 `tabs` 输出与 `use N` 都是 **0 基**（`task 0`、`use 0`）；
+PiP 标签栏上显示的"任务1/任务2"是 1 基 UI 文案。F1→任务0、F2→任务1。
 
 回复格式：`ok ...` 或 `err ...`，多行用 `\n` 分隔，**最后单独一行 `.`** 作为结束符。
 安全边界：只监听回环、无鉴权（同机同用户即可用），不对外暴露、不做远程调用。
@@ -835,7 +838,7 @@ pid 29360 → 实例C
 
 ### 10.4 一个实例内部：多任务 + 多窗口
 
-- 一个实例内可以用 `--tasks N`（最多 6）开多块桌面，F1–F6 切、Ctrl+N 新建；**只有活动任务抓帧**，
+- 一个实例内可以用 `--tasks N`（最多 6）开多块桌面，F1–F6 切、**Ctrl+F1** 新建（代码实际绑定见 `app_win.rs:1970`）；**只有活动任务抓帧**，
   所以 N 块桌面同时跑，CPU 仍按"只开一个"计。
 - 一块桌面里可以塞多个进程（`--spawn` 可重复），PiP 以**所有窗口并集取景**、按真实 Z 序堆叠，
   点击按命中的那扇窗反算坐标并自动切焦点。
