@@ -289,6 +289,10 @@ fn needs_conhost_wrap(exe: &str) -> bool {
         exe_base(exe).as_str(),
         "cmd.exe" | "cmd" | "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh" | "bash.exe"
             | "bash" | "wsl.exe" | "wsl"
+            // 这些宿主启动后也会拿一个控制台窗口（REPL / 脚本输出），同样会被委派到主桌面。
+            // pythonw.exe 是 GUI 版，不在此列。
+            | "python.exe" | "python" | "python3.exe" | "python3" | "py.exe" | "py"
+            | "node.exe" | "node" | "npm.exe" | "npm" | "npx.exe" | "npx"
     )
 }
 

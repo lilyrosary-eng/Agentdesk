@@ -42,11 +42,40 @@ if (-not $SkipBuild) {
 $exe = Join-Path $repo 'target\release\agentdesk.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "[pack] 找不到 $exe" }
 
-if (Test-Path -LiteralPath $Out) { Remove-Item -LiteralPath $Out -Recurse -Force }
+# 【2026-12-02 修】发布包里的 agentdesk.exe 如果正在运行，Remove-Item/Copy-Item 都会失败。
+# 旧版脚本不校验失败、继续往下压 zip，会打出"README 是新的、exe 是旧的"的半新半旧包
+# （实测踩过一次：zip 里 exe 还是 16:04 的）。现在：
+#   1) 先按**路径**关掉发布包里自己的实例（绝不按名杀，避免误伤别的会话）；
+#   2) 清空目录失败就硬失败，不继续；
+#   3) 复制完再核对大小，对不上同样硬失败。
+if (Test-Path -LiteralPath $Out) {
+    $outExe = Join-Path $Out 'agentdesk.exe'
+    Get-Process agentdesk -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $outExe } |
+        ForEach-Object {
+            Write-Host "[pack] 关闭发布包里的运行实例 pid=$($_.Id)（只动 $outExe）" -ForegroundColor Yellow
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
+    Start-Sleep -Milliseconds 900
+    try {
+        Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Host "[pack] 失败：清空 $Out 时被占用——$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "        关掉占用该目录的程序后重试，或用 -Out 换一个输出目录。脚本不会继续（防止打出半新半旧的包）。" -ForegroundColor Red
+        throw
+    }
+}
 New-Item -ItemType Directory -Path $Out -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $Out 'tools') -Force | Out-Null
 
-Copy-Item -LiteralPath $exe -Destination (Join-Path $Out 'agentdesk.exe')
+$dstExe = Join-Path $Out 'agentdesk.exe'
+Copy-Item -LiteralPath $exe -Destination $dstExe -Force -ErrorAction Stop
+$srcLen = (Get-Item -LiteralPath $exe).Length
+$dstLen = (Get-Item -LiteralPath $dstExe).Length
+if ($srcLen -ne $dstLen) {
+    throw "[pack] 复制后大小不一致（目标 $dstLen / 源 $srcLen），发布包里是坏 exe，已中止"
+}
+Write-Host ("[pack] exe 校验通过：{0:N0} B / {1}" -f $dstLen, (Get-Item -LiteralPath $dstExe).LastWriteTime.ToString('HH:mm:ss')) -ForegroundColor Green
 Copy-Item -LiteralPath (Join-Path $repo 'tools\run-parallel.ps1') -Destination (Join-Path $Out 'tools\run-parallel.ps1')
 Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $Out 'README.md')
 
@@ -57,19 +86,19 @@ AgentDesk 快速开始
 ===================
 
 1. 单个程序跑在独立桌面（PiP 小窗里操作，不抢你的键鼠/前台）：
-   .\agentdesk.exe --launch notepad.exe
+   .\agentdesk.exe --launch mspaint.exe
    .\agentdesk.exe --launch powershell.exe            # 交互式命令行
 
 2. 多个项目同时并行（每个一个独立桌面，互不干扰）：
    .\tools\run-parallel.ps1 -Cmd "cargo run --release","python train.py" -Name "前端","训练"
 
 3. 一个桌面里塞多个程序（窗口堆叠显示）：
-   .\agentdesk.exe --launch notepad.exe --spawn mspaint.exe
+   .\agentdesk.exe --launch mspaint.exe --spawn mspaint.exe
 
-4. 一个实例内开多块桌面（F1-F6 切换，Ctrl+N 新建）：
-   .\agentdesk.exe --tasks 3 --launch notepad.exe
+4. 一个实例内开多块桌面（F1-F6 切换，Ctrl+F1 新建）：
+   .\agentdesk.exe --tasks 3 --launch mspaint.exe
 
-按键：F1-F6 切任务 / Ctrl+N 新任务 / F7 任务内窗口轮换 / F9 存帧 / Alt+F4 退出
+按键：F1-F6 切任务 / Ctrl+F1 新任务 / F7 任务内窗口轮换 / F9 存帧 / Alt+F4 退出
 控制接口：默认 tcp://127.0.0.1:47821，被占会自动顺延，实际端口见
           %TEMP%\agentdesk\ctl_port_<pid>.txt
 日志：%TEMP%\agentdesk\agentdesk_<pid>.log（每个实例一份）

@@ -388,9 +388,12 @@ fn post_apply(st: &mut Inj, a: Action) -> Result<(), u32> {
                 if down {
                     // 每次按下都留一条账：点在哪 → 命中哪个类 → 客户区坐标是多少。
                     // 点击频率低，不会淹日志；出问题时这一行就是"尺子"。
+                    let cls = crate::win::class_of(h);
+                    if let Ok(mut g) = LAST_HIT_CLASS.lock() {
+                        *g = cls.clone();
+                    }
                     log(&format!(
-                        "[input] 点击：屏幕({x},{y}) → {} 客户区({},{}) msg=0x{msg:x}",
-                        crate::win::class_of(h),
+                        "[input] 点击：屏幕({x},{y}) → {cls} 客户区({},{}) msg=0x{msg:x}",
                         pt.x,
                         pt.y
                     ));
@@ -533,8 +536,23 @@ unsafe fn hit_in_tree(top: HWND, x: i32, y: i32) -> HWND {
     cur
 }
 
+/// 最近一次点击**实际命中**的窗口类名（由注入线程写、ctl 线程读）。
+///
+/// 为什么不能由 ctl 自己去查：滚动/点击的命中是在**绑定到隐藏桌面**的注入线程里算的，
+/// ctl 线程不在那块桌面上，`ChildWindowFromPointEx` 只能拿到顶层窗口，
+/// 拿不到真正吃消息的那个子窗口（画图就是顶层普通窗口 + 内部 `Afx:...` 客户区）。
+pub(crate) static LAST_HIT_CLASS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub(crate) fn last_hit_class() -> String {
+    LAST_HIT_CLASS.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
 /// 命中窗口 + 打一次对账日志（把"尺子"也摆出来：点在哪、落到哪个类、客户区坐标是多少）
-unsafe fn hit_window(top: HWND, x: i32, y: i32) -> Option<HWND> {
+///
+/// 对外可见：`ctl click` 用它来判断"这次点击实际落到了哪类窗口"，
+/// 从而给出"这类程序常忽略合成消息"的提示（判据必须是**最内层**窗口，
+/// 顶层窗口的类名看不出问题——画图的顶层是普通窗口，真正吃消息的是里面的 `Afx:...` 客户区）。
+pub(crate) unsafe fn hit_window(top: HWND, x: i32, y: i32) -> Option<HWND> {
     let h = hit_in_tree(top, x, y);
     if h.is_null() {
         log(&format!("[input] 命中失败：WindowFromPoint/树内查找都没拿到 hwnd，点=({x},{y})"));

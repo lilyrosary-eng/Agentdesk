@@ -1120,14 +1120,16 @@ fn click(cx: i32, cy: i32, times: Option<usize>) -> (String, bool) {
     // 在自家靶标 editwin 上就误报过一次 —— 那种判据不能进产品。
     // 现在只按窗口类给一句提示，宁可少说，不说错。
     let warn = {
-        let cls = crate::win::class_of(target as HWND);
+        // 类名取注入线程实际命中的那个窗口（最内层子窗口），不是顶层 ——
+        // 画图的顶层是普通框架窗口，真正吃消息的是里面的 `Afx:...` 客户区。
+        let cls = crate::input::last_hit_class();
         let low = cls.to_ascii_lowercase();
         if low.starts_with("afx:")
             || cls == "Windows.UI.Core.CoreWindow"
             || cls == "ApplicationFrameWindow"
         {
             format!(
-                "；注意：目标窗口类 {cls} 常忽略合成鼠标消息，点了可能没反应（已知边界，见 README 13.19）"
+                "；注意：点击落到的窗口类 {cls} 常忽略合成鼠标消息，点了可能没反应（已知边界，见 README 13.19）"
             )
         } else {
             String::new()
