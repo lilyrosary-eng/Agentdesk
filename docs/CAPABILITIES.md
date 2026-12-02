@@ -29,10 +29,10 @@ AgentDesk 在**隔离、注入多样性、ctl 可观测性、跨端（Linux）**
 | 窗口抓帧 | 有（helper 逐窗口） | `PrintWindow(PW_RENDERFULLCONTENT)` + 普通 PW 回退 | 有 | `capture.rs:557-604` |
 | 多窗口并集合成 | 有（PiP 是应用小窗层叠） | 最多 8 窗口按 Z 序合成 | 有 | `capture.rs:457-490`；`thumb.rs:364-385` |
 | DWM 缩略图省 CPU 后端 | 未知 | 有，可见时 0ms/帧；最小化自动切 PrintWindow | 有 | `thumb.rs:78-139`；`capture.rs:294-313` |
-| **GPU 合成窗口抓帧（wgpu/D3D/Electron/Qt/游戏）** | 完整版有（WGC/合成层路径） | **无 WGC 实现**；全库仅 `capture.rs:3-5` 注释提及；`thumb.rs:141-146` 自认合成层可能全黑 | **无（P0）** | `capture.rs:3-5,141-146`；agent 新反馈 egui 客户区纯白 |
-| UIA/A11y 语义树 | 有（能用代码就不用点鼠标） | 有：`ulist/uinfo/uclick/uclickname/uread/ureadname/utype`，`click` 命中 Afx/UWP 自动降级 | 有（测试缺） | `uia.rs:185-360`；`ctl.rs:179-288,1251-1284` |
+| **GPU 合成窗口抓帧（wgpu/D3D/Electron/Qt/游戏）** | 完整版有（WGC/合成层路径） | **无 WGC 实现**；但已加 `frame` 回执 `blank=1` 显式警告，agent 不再对白图瞎点（止损，不等于能看见像素） | **无（P0，已止损）** | `capture.rs:3-5,141-146`；`ctl.rs:frame blank`；agent 新反馈 egui 客户区纯白 |
+| UIA/A11y 语义树 | 有（能用代码就不用点鼠标） | 有：`ulist/uinfo/uclick/uclickname/uread/ureadname/utype`；DB 实测计算器/记事本/画图/WinRAR/Electron 全通 | 有（无自动化测试） | `uia.rs:185-360`；`ctl.rs:179-288,1251-1284`；`协作文件夹/DB_W_20261202_172140.md` |
 | UIA Pattern 覆盖 | 未知 | 仅 Invoke/LegacyIAccessible/Value 三种 | 部分 | `uia.rs:29-35` |
-| 控件文本读 | 有 | WM_GETTEXT 只认 Edit/RICHEDIT，其余回退顶层标题；egui 只能回标题 | 部分 | `ctl.rs:1121-1149` |
+| 控件文本读 | 有 | WM_GETTEXT 只认 Edit/RICHEDIT；UIA `uread/ureadname` 补上语义读（DB 实测 gopeed Electron 正文可读） | 部分 | `ctl.rs:1121-1149,253-288` |
 | 剪贴板桥 | 有 | **无**（Windows 无 OpenClipboard 相关代码） | 无 | 全库检索无命中 |
 | **注入（做）** ||||
 | 鼠标点击/移动 | 有 | SendInput→PostMessage 降级 + 最内层窗口命中 | 有 | `input.rs:217-243,504-576` |
